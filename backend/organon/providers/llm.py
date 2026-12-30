@@ -1,0 +1,417 @@
+"""Dual-engine LLM abstraction: Direct API + compliant Headless CLI + web search."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from openai import AsyncOpenAI
+
+from organon.config import get_env_secret
+from organon.models.settings import APIProviderConfig, AppSettings
+
+logger = logging.getLogger(__name__)
+
+TaskRole = Literal["chat", "outline", "chapter"]
+
+
+@dataclass
+class LLMMessage:
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class BaseLLMProvider:
+    async def complete(
+        self, messages: list[LLMMessage], temperature: float = 0.3
+    ) -> str:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    async def stream(
+        self, messages: list[LLMMessage], temperature: float = 0.4
+    ) -> AsyncIterator[str]:  # pragma: no cover - abstract
+        raise NotImplementedError
+        yield ""
+
+
+class DirectAPIProvider(BaseLLMProvider):
+    """OpenAI-compatible Direct API provider (DeepSeek / OpenAI / Ollama / custom)."""
+
+    def __init__(self, config: APIProviderConfig, model: str) -> None:
+        self.config = config
+        self.model = model
+        direct_key = config.api_key.strip() if config.api_key else ""
+        env_key = get_env_secret(config.api_key_env) if config.api_key_env else None
+        api_key = direct_key or env_key or ("ollama" if config.kind == "ollama" else None)
+        if config.kind != "ollama" and not api_key:
+            raise RuntimeError(
+                f"未配置 {config.name} 的 API Key，"
+                "请在「设置 → 模型注册」中直接填入 API Key 或切换为本机 CLI 引擎。"
+            )
+        self._client = AsyncOpenAI(
+            api_key=api_key or "not-needed",
+            base_url=config.base_url.rstrip("/"),
+            timeout=120.0,
+        )
+
+    async def complete(self, messages: list[LLMMessage], temperature: float = 0.3) -> str:
+        resp = await self._client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": m.role, "content": m.content} for m in messages],
+            temperature=temperature,
+        )
+        return resp.choices[0].message.content or ""
+
+    async def stream(
+        self, messages: list[LLMMessage], temperature: float = 0.4
+    ) -> AsyncIterator[str]:
+        stream = await self._client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": m.role, "content": m.content} for m in messages],
+            temperature=temperature,
+            stream=True,
+        )
+        async for chunk in stream:
+            delta = chunk.choices[0].delta.content if chunk.choices else None
+            if delta:
+                yield delta
+
+
+def _format_cli_prompt(messages: list[LLMMessage]) -> str:
+    parts: list[str] = []
+    for m in messages:
+        if m.role == "system":
+            parts.append(f"[SYSTEM INSTRUCTIONS]\n{m.content}")
+        elif m.role == "assistant":
+            parts.append(f"[ASSISTANT]\n{m.content}")
+        else:
+            parts.append(f"[USER]\n{m.content}")
+    return "\n\n".join(parts)
+
+
+class NativeCLIAgentProvider(BaseLLMProvider):
+    """Compliant standalone Headless CLI provider (`agy -p` / `claude -p` / `codex exec`).
+
+    Works without requiring any Direct API key. Supports both `complete()` and incremental
+    `stream()` output directly from the native CLI subprocess.
+    """
+
+    def __init__(
+        self,
+        cli_command: str,
+        fallback: BaseLLMProvider | None = None,
+        timeout_seconds: float = 300.0,
+        invocation_style: str | None = None,
+        prompt_args: list[str] | None = None,
+        binary_path: str | None = None,
+        extra_args: list[str] | None = None,
+    ) -> None:
+        self.cli_command = cli_command
+        self.fallback = fallback
+        self.timeout_seconds = timeout_seconds
+        self.invocation_style = invocation_style or cli_command
+        self.prompt_args = list(prompt_args) if prompt_args else []
+        self.binary_path = binary_path or ""
+        self.extra_args = list(extra_args) if extra_args else []
+
+    def _build_invocation(
+        self, prompt: str, codex_out_path: Path | None = None
+    ) -> tuple[list[str], bytes | None]:
+        resolved = shutil.which(self.cli_command)
+        if not resolved and self.binary_path and Path(self.binary_path).is_file():
+            resolved = self.binary_path
+        if not resolved:
+            raise RuntimeError(
+                f"未在本机 PATH 中检测到 CLI「{self.cli_command}」，"
+                "请先安装该 CLI 或在「设置 → 模型注册」中自动扫描/切换其他模型。"
+            )
+        style = self.invocation_style
+        if style == "agy":
+            return (
+                [
+                    resolved,
+                    "--output-format",
+                    "text",
+                    "--disable-slash-commands",
+                    *self.extra_args,
+                    "-p",
+                    prompt,
+                ],
+                None,
+            )
+        if style == "claude":
+            return ([resolved, "-p", "--output-format", "text"], prompt.encode("utf-8"))
+        if style == "codex":
+            args = [resolved, "exec"]
+            if codex_out_path is not None:
+                args.extend(["--output-last-message", str(codex_out_path)])
+            args.append("-")
+            return (args, prompt.encode("utf-8"))
+        if style == "gemini":
+            return ([resolved, "-p", prompt], None)
+        if style == "opencode":
+            return ([resolved, "run", prompt], None)
+        if style == "qwen":
+            return ([resolved, "-p", prompt], None)
+        if style == "aider":
+            return ([resolved, "--message", prompt, "--yes", "--no-git"], None)
+        if style == "goose":
+            return ([resolved, "run", "-t", prompt], None)
+        if style == "llm":
+            return ([resolved, prompt], None)
+        if self.prompt_args:
+            has_placeholder = any("{prompt}" in a for a in self.prompt_args)
+            expanded = [a.replace("{prompt}", prompt) for a in self.prompt_args]
+            return (
+                [resolved, *expanded],
+                None if has_placeholder else prompt.encode("utf-8"),
+            )
+        return ([resolved, "-p", prompt], None)
+
+    async def complete(self, messages: list[LLMMessage], temperature: float = 0.3) -> str:
+        prompt = _format_cli_prompt(messages)
+        codex_tmp: Path | None = None
+        if self.cli_command == "codex":
+            fd, tmp_name = tempfile.mkstemp(prefix="organon_codex_", suffix=".txt")
+            os.close(fd)
+            codex_tmp = Path(tmp_name)
+
+        try:
+            args, stdin_bytes = self._build_invocation(prompt, codex_out_path=codex_tmp)
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdin=(
+                    asyncio.subprocess.PIPE
+                    if stdin_bytes is not None
+                    else asyncio.subprocess.DEVNULL
+                ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(input=stdin_bytes), timeout=self.timeout_seconds
+                )
+            except TimeoutError as exc:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"CLI「{self.cli_command}」调用超时（>{int(self.timeout_seconds)}s）"
+                ) from exc
+            out = ""
+            if codex_tmp is not None and codex_tmp.is_file():
+                out = codex_tmp.read_text(encoding="utf-8", errors="replace").strip()
+            if not out:
+                out = stdout.decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0 and out:
+                return out
+            err_msg = (
+                stderr.decode("utf-8", errors="replace").strip()
+                or stdout.decode("utf-8", errors="replace").strip()
+                or f"exit {proc.returncode}"
+            )
+            raise RuntimeError(f"CLI「{self.cli_command}」调用失败：{err_msg[:300]}")
+        except Exception as exc:
+            if self.fallback is not None:
+                logger.warning(
+                    "CLI '%s' failed (%s); falling back to Direct API.",
+                    self.cli_command,
+                    exc,
+                )
+                return await self.fallback.complete(messages, temperature=temperature)
+            raise
+        finally:
+            if codex_tmp is not None:
+                codex_tmp.unlink(missing_ok=True)
+
+    async def stream(
+        self, messages: list[LLMMessage], temperature: float = 0.4
+    ) -> AsyncIterator[str]:
+        # For codex, --output-last-message isolates clean final text from CLI progress logs
+        if self.cli_command == "codex":
+            full = await self.complete(messages, temperature=temperature)
+            chunk_size = 64
+            for i in range(0, len(full), chunk_size):
+                yield full[i : i + chunk_size]
+                await asyncio.sleep(0)
+            return
+
+        prompt = _format_cli_prompt(messages)
+        try:
+            args, stdin_bytes = self._build_invocation(prompt)
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                stdin=(
+                    asyncio.subprocess.PIPE
+                    if stdin_bytes is not None
+                    else asyncio.subprocess.DEVNULL
+                ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            if stdin_bytes is not None and proc.stdin is not None:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+                proc.stdin.close()
+
+            emitted = False
+            assert proc.stdout is not None
+            while True:
+                raw_chunk = await asyncio.wait_for(
+                    proc.stdout.read(256), timeout=self.timeout_seconds
+                )
+                if not raw_chunk:
+                    break
+                text = raw_chunk.decode("utf-8", errors="replace")
+                if text:
+                    emitted = True
+                    yield text
+
+            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+            rc = await proc.wait()
+            if rc != 0 and not emitted:
+                err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() or f"exit {rc}"
+                raise RuntimeError(f"CLI「{self.cli_command}」执行失败：{err_msg[:300]}")
+        except Exception as exc:
+            if self.fallback is not None:
+                logger.warning(
+                    "CLI '%s' stream failed (%s); falling back to Direct API.",
+                    self.cli_command,
+                    exc,
+                )
+                async for token in self.fallback.stream(messages, temperature=temperature):
+                    yield token
+                return
+            raise
+
+
+def _find_provider(settings: AppSettings, provider_id: str) -> APIProviderConfig:
+    return next(
+        (p for p in settings.models.providers if p.id == provider_id),
+        settings.models.providers[0],
+    )
+
+
+def _try_build_direct_fallback(
+    settings: AppSettings, provider_id: str, model: str
+) -> BaseLLMProvider | None:
+    try:
+        return DirectAPIProvider(_find_provider(settings, provider_id), model=model)
+    except RuntimeError:
+        return None
+
+
+def _build_cli_provider(
+    settings: AppSettings,
+    cli_command: str,
+    fallback: BaseLLMProvider | None = None,
+) -> NativeCLIAgentProvider:
+    reg = next(
+        (
+            a
+            for a in settings.models.registered_cli_agents
+            if a.command == cli_command or a.id == cli_command
+        ),
+        None,
+    )
+    if reg is not None:
+        return NativeCLIAgentProvider(
+            reg.command,
+            fallback=fallback,
+            invocation_style=reg.invocation_style,
+            prompt_args=reg.prompt_args,
+            binary_path=reg.path,
+        )
+    return NativeCLIAgentProvider(cli_command, fallback=fallback)
+
+
+def resolve_llm_provider(settings: AppSettings, role: TaskRole) -> BaseLLMProvider:
+    bindings = settings.models.bindings
+
+    # 1. Unified Active Model Mode (default)
+    if not bindings.use_role_overrides:
+        if bindings.active_engine == "cli":
+            if role == "chat" and bindings.chat_override_api:
+                cfg = _find_provider(settings, bindings.chat_provider_id)
+                return DirectAPIProvider(cfg, model=bindings.chat_model)
+            return _build_cli_provider(settings, bindings.active_cli, fallback=None)
+
+        cfg = _find_provider(settings, bindings.active_provider_id)
+        return DirectAPIProvider(cfg, model=bindings.active_model)
+
+    # 2. Advanced Per-Role Overrides Mode
+    if role == "outline":
+        provider_id, model = bindings.outline_provider_id, bindings.outline_model
+    elif role == "chapter":
+        provider_id, model = bindings.chapter_provider_id, bindings.chapter_model
+    else:
+        provider_id, model = bindings.chat_provider_id, bindings.chat_model
+
+    if role in {"outline", "chapter"} and bindings.prefer_cli_for_heavy_tasks:
+        fallback = _try_build_direct_fallback(settings, provider_id, model)
+        return _build_cli_provider(settings, bindings.preferred_cli, fallback=fallback)
+
+    return DirectAPIProvider(_find_provider(settings, provider_id), model=model)
+
+
+def extract_json_payload(text: str) -> Any:
+    """Extract JSON object or array from an LLM response (handling markdown fences)."""
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if fence:
+        cleaned = fence.group(1).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start_obj = cleaned.find("{")
+        start_arr = cleaned.find("[")
+        starts = [idx for idx in (start_obj, start_arr) if idx != -1]
+        if not starts:
+            raise
+        start = min(starts)
+        end = cleaned.rfind("}" if cleaned[start] == "{" else "]")
+        if end == -1:
+            raise
+        return json.loads(cleaned[start : end + 1])
+
+
+async def lightweight_web_search(query: str, max_results: int = 4) -> list[dict[str, str]]:
+    """Zero-key best-effort web search via DuckDuckGo HTML endpoint."""
+    try:
+        async with httpx.AsyncClient(
+            timeout=8.0,
+            headers={"User-Agent": "Mozilla/5.0 Organon/0.1"},
+            follow_redirects=True,
+        ) as client:
+            resp = await client.get("https://html.duckduckgo.com/html/", params={"q": query})
+            if resp.status_code != 200:
+                return []
+            html = resp.text
+    except Exception:
+        return []
+
+    matches = re.findall(
+        r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>[\s\S]*?'
+        r'<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>',
+        html,
+    )
+    results: list[dict[str, str]] = []
+    for href, title_raw, snippet_raw in matches[:max_results]:
+        title = re.sub(r"<[^>]+>", "", title_raw).strip()
+        snippet = re.sub(r"<[^>]+>", "", snippet_raw).strip()
+        if title or snippet:
+            results.append({"title": title, "url": href, "snippet": snippet})
+    return results

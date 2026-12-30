@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@import "@xterm/xterm/css/xterm.css";
+@import "./styles/themes.css";

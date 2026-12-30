@@ -1,0 +1,320 @@
+:root {
+  --org-bg: #fafafb;
+  --org-surface: #ffffff;
+  --org-surface-subtle: #f4f5f7;
+  --org-fg: #1f2328;
+  --org-muted: #656d76;
+  --org-border: #e5e7eb;
+  --org-border-strong: #d0d7de;
+  --org-hover: #f0f2f5;
+  --org-accent: #2f6feb;
+  --org-accent-fg: #ffffff;
+  --org-accent-soft: #eaf1fe;
+  --org-accent-ring: #93b4f5;
+  --org-idea-bg: rgba(31, 35, 40, 0.08);
+  --org-idea-underline: rgba(31, 35, 40, 0.42);
+  --org-font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
+  --org-font-reading: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", sans-serif;
+  --org-font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  --org-ui-scale: 100;
+  --org-content-max-width: min(100%, 768px);
+  --org-size-ui: 14px;
+  --org-size-reading: 16px;
+  --org-size-terminal: 14px;
+}
+
+html {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-size: calc(16px * var(--org-ui-scale) / 100);
+}
+
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--org-bg);
+  color: var(--org-fg);
+  font-family: var(--org-font-ui);
+  font-size: var(--org-size-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--org-border);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--org-accent) 26%, transparent);
+  color: inherit;
+}
+
+/* Crisp subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--org-border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--org-muted);
+}
+
+/* Markdown & KaTeX reading typography */
+.org-prose {
+  font-family: var(--org-font-reading);
+  font-size: var(--org-size-reading);
+  line-height: 1.75;
+  color: var(--org-fg);
+}
+
+.org-prose h1,
+.org-prose h2,
+.org-prose h3,
+.org-prose h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+  margin-top: 1.25em;
+  margin-bottom: 0.55em;
+}
+
+.org-prose h1 { font-size: 1.45em; }
+.org-prose h2 { font-size: 1.25em; }
+.org-prose h3 { font-size: 1.1em; }
+.org-prose p { margin: 0.65em 0; }
+.org-prose ul,
+.org-prose ol {
+  margin: 0.65em 0;
+  padding-left: 1.4em;
+}
+.org-prose ul { list-style-type: disc; }
+.org-prose ol { list-style-type: decimal; }
+.org-prose li { margin: 0.28em 0; }
+
+.org-prose blockquote {
+  margin: 0.9em 0;
+  padding: 0.5em 0.95em;
+  border-left: 3px solid var(--org-border-strong);
+  background: var(--org-surface-subtle);
+  border-radius: 0 6px 6px 0;
+  color: var(--org-muted);
+}
+
+.org-prose code:not(pre code) {
+  font-family: var(--org-font-mono);
+  font-size: 0.88em;
+  padding: 0.14em 0.38em;
+  border-radius: 5px;
+  background: var(--org-surface-subtle);
+  border: 1px solid var(--org-border);
+}
+
+.org-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1em 0;
+  font-size: 0.92em;
+}
+.org-prose th,
+.org-prose td {
+  border: 1px solid var(--org-border);
+  padding: 0.5em 0.75em;
+  text-align: left;
+}
+.org-prose th {
+  background: var(--org-surface-subtle);
+  font-weight: 600;
+}
+
+/* Markdown Tinted Mode (similar to screenshot 2 toggle) */
+:root[data-markdown-tinted="true"] .org-prose h1,
+:root[data-markdown-tinted="true"] .org-prose h2,
+:root[data-markdown-tinted="true"] .org-prose h3 {
+  color: color-mix(in srgb, var(--org-accent) 72%, var(--org-fg));
+}
+
+:root[data-markdown-tinted="true"] .org-prose strong {
+  color: color-mix(in srgb, var(--org-accent) 55%, var(--org-fg));
+}
+
+:root[data-markdown-tinted="true"] .org-prose blockquote {
+  border-left-color: var(--org-accent);
+  background: var(--org-accent-soft);
+  color: var(--org-fg);
+}
+
+/* Document Idea Highlight (dashed underline + light gray bg) */
+.org-idea-mark {
+  background-color: var(--org-idea-bg);
+  border-bottom: 1.5px dashed var(--org-idea-underline);
+  border-radius: 2px;
+  padding: 0 1px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.org-idea-mark:hover {
+  background-color: var(--org-accent-soft);
+  border-bottom-color: var(--org-accent);
+}
+
+/* Block highlight flash on Chat/CLI back-navigation */
+@keyframes org-flash-ring {
+  0% { box-shadow: 0 0 0 2px var(--org-accent); background-color: var(--org-accent-soft); }
+  100% { box-shadow: 0 0 0 0 transparent; background-color: transparent; }
+}
+
+.org-block-flash {
+  animation: org-flash-ring 1.8s ease-out;
+  border-radius: 10px;
+}
+
+/* Exact quoted-passage highlight flash (overlay rectangles, zero DOM mutation) */
+@keyframes org-quote-flash-anim {
+  0% {
+    background-color: color-mix(in srgb, var(--org-accent) 44%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--org-accent) 52%, transparent);
+    opacity: 1;
+  }
+  32% {
+    background-color: color-mix(in srgb, var(--org-accent) 24%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--org-accent) 30%, transparent);
+    opacity: 0.94;
+  }
+  58% {
+    background-color: color-mix(in srgb, var(--org-accent) 40%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--org-accent) 46%, transparent);
+    opacity: 1;
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+    opacity: 0;
+  }
+}
+
+.org-quote-flash {
+  animation: org-quote-flash-anim 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  border-radius: 4px;
+}
+
+/* Unified interactive hover & selected states (avoids inline-style specificity conflicts) */
+.org-nav-btn {
+  background: transparent;
+  color: var(--org-fg);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.org-nav-btn.org-nav-muted {
+  color: var(--org-muted);
+}
+
+.org-nav-btn:hover {
+  background: var(--org-accent-soft);
+  color: var(--org-accent);
+}
+
+.org-nav-btn[data-active="true"] {
+  background: var(--org-accent-soft);
+  color: var(--org-accent);
+  box-shadow: inset 0 0 0 1px var(--org-accent-ring);
+}
+
+.org-create-course-btn {
+  background: var(--org-surface);
+  color: var(--org-fg);
+  border: 1px solid var(--org-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.org-create-course-btn:hover,
+.org-create-course-btn[data-active="true"] {
+  background: var(--org-accent-soft);
+  color: var(--org-accent);
+  border-color: var(--org-accent-ring);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--org-accent) 18%, transparent);
+}
+
+/* Obsidian-inspired compact icon buttons for Right Dock tabs & sidebar toggles */
+.org-icon-btn {
+  background: transparent;
+  color: var(--org-muted);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.org-icon-btn:hover {
+  background: var(--org-hover);
+  color: var(--org-fg);
+}
+
+.org-icon-btn[data-active="true"] {
+  background: var(--org-accent-soft);
+  color: var(--org-accent);
+  box-shadow: inset 0 0 0 1px var(--org-accent-ring);
+}
+
+/* Hide scrollbars cleanly in compact icon bars */
+.org-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.org-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Dynamic content column: compresses side margins first as viewport shrinks */
+.org-content-container {
+  width: 100%;
+  max-width: var(--org-content-max-width);
+  margin-left: auto;
+  margin-right: auto;
+  transition: max-width 140ms ease;
+}
+
+/* Prevent embedded interactive iframes from capturing drag/resize pointer events */
+body.org-dragging-overlay iframe,
+body.org-resizing-col iframe,
+body.org-resizing-row iframe {
+  pointer-events: none !important;
+}
+
+body.org-resizing-col,
+body.org-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.org-resizing-row,
+body.org-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.org-resizing-col .org-content-container,
+body.org-resizing-row .org-content-container {
+  transition: none !important;
+}
+
+/* Shiki pre reset */
+.org-shiki pre.shiki {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  font-family: var(--org-font-mono);
+  font-size: 0.87em;
+  line-height: 1.6;
+  background: transparent !important;
+}

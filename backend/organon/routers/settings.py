@@ -1,0 +1,822 @@
+"""Settings, environment diagnostics, and About endpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import httpx
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from organon import __version__
+from organon.config import get_env_secret
+from organon.db.connection import Database
+from organon.models.settings import (
+    AboutResponse,
+    APIProviderConfig,
+    AppSettings,
+    CLIStatusItem,
+    GeneralSettings,
+    ProfileSettings,
+    ProviderApiKeyRequest,
+    ProviderRuntimeStatus,
+    RegisteredCLIAgent,
+    SettingsPatchRequest,
+    SettingsResponse,
+)
+from organon.providers.llm import (
+    LLMMessage,
+    NativeCLIAgentProvider,
+    extract_json_payload,
+    resolve_llm_provider,
+)
+from organon.storage.course_fs import atomic_write_text
+
+router = APIRouter(prefix="/api", tags=["settings"])
+
+SETTINGS_KEY = "app_settings_v1"
+SECRETS_FILENAME = "provider_secrets.json"
+MAX_AVATAR_BYTES = 1 * 1024 * 1024  # 1 MB
+ALLOWED_AVATAR_EXTS: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+CLI_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("Claude Code", "claude"),
+    ("Codex CLI", "codex"),
+    ("Antigravity CLI", "agy"),
+)
+
+# Comprehensive catalog of AI CLI tools automatically discovered on any fresh machine
+AI_CLI_DISCOVERY_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "agy",
+        "name": "Antigravity CLI",
+        "command": "agy",
+        "style": "agy",
+        "prompt_args": ["-p", "{prompt}", "--output-format", "text"],
+    },
+    {
+        "id": "claude",
+        "name": "Claude Code",
+        "command": "claude",
+        "style": "claude",
+        "prompt_args": ["-p", "--output-format", "text"],
+    },
+    {
+        "id": "codex",
+        "name": "Codex CLI",
+        "command": "codex",
+        "style": "codex",
+        "prompt_args": ["exec", "-"],
+    },
+    {
+        "id": "gemini",
+        "name": "Gemini CLI",
+        "command": "gemini",
+        "style": "gemini",
+        "prompt_args": ["-p", "{prompt}"],
+    },
+    {
+        "id": "opencode",
+        "name": "OpenCode CLI",
+        "command": "opencode",
+        "style": "opencode",
+        "prompt_args": ["run", "{prompt}"],
+    },
+    {
+        "id": "qwen",
+        "name": "Qwen Code CLI",
+        "command": "qwen",
+        "style": "qwen",
+        "prompt_args": ["-p", "{prompt}"],
+    },
+    {
+        "id": "aider",
+        "name": "Aider CLI",
+        "command": "aider",
+        "style": "aider",
+        "prompt_args": ["--message", "{prompt}", "--yes", "--no-git"],
+    },
+    {
+        "id": "goose",
+        "name": "Goose CLI",
+        "command": "goose",
+        "style": "goose",
+        "prompt_args": ["run", "-t", "{prompt}"],
+    },
+    {
+        "id": "llm",
+        "name": "LLM CLI",
+        "command": "llm",
+        "style": "llm",
+        "prompt_args": ["{prompt}"],
+    },
+)
+
+
+class DiscoverCLIAgentsRequest(BaseModel):
+    verify: bool = True
+    custom_commands: list[str] = Field(default_factory=list)
+
+
+def _resolve_binary_in_shell(command: str) -> str | None:
+    direct = shutil.which(command)
+    if direct:
+        return direct
+    shell = os.environ.get("SHELL", "/bin/zsh")
+    if not Path(shell).exists():
+        shell = "/bin/sh"
+    try:
+        res = subprocess.run(
+            [shell, "-lc", f"command -v {shlex.quote(command)}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            cand = res.stdout.strip().splitlines()[-1].strip()
+            if cand and Path(cand).is_file():
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _probe_binary_version(binary_path: str) -> str:
+    try:
+        res = subprocess.run(
+            [binary_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        text = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        if text:
+            return text.splitlines()[0].strip()[:80]
+    except Exception:
+        pass
+    return ""
+
+
+def _probe_binary_help(binary_path: str) -> str:
+    try:
+        res = subprocess.run(
+            [binary_path, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        return ((res.stdout or "") + "\n" + (res.stderr or "")).strip()[:1600]
+    except Exception:
+        return ""
+
+
+def discover_installed_cli_agents_sync(
+    existing: list[RegisteredCLIAgent],
+    custom_commands: list[str] | None = None,
+) -> list[RegisteredCLIAgent]:
+    """Scan local machine PATH for known & custom AI CLI binaries."""
+    existing_by_cmd = {a.command: a for a in existing}
+    discovered: list[RegisteredCLIAgent] = []
+    seen: set[str] = set()
+
+    for entry in AI_CLI_DISCOVERY_CATALOG:
+        cmd = str(entry["command"])
+        seen.add(cmd)
+        resolved = _resolve_binary_in_shell(cmd)
+        if not resolved:
+            continue
+        prev = existing_by_cmd.get(cmd)
+        ver = _probe_binary_version(resolved)
+        discovered.append(
+            RegisteredCLIAgent(
+                id=str(entry["id"]),
+                name=str(entry["name"]),
+                command=cmd,
+                path=resolved,
+                version=ver,
+                invocation_style=str(entry["style"]),
+                prompt_args=list(entry["prompt_args"]),
+                verified=prev.verified if prev else False,
+                verified_ok=prev.verified_ok if prev else None,
+                verify_output=prev.verify_output if prev else "",
+                auto_discovered=True,
+            )
+        )
+
+    # Preserve previously registered custom CLIs that are still installed + check new custom cmds
+    extra_cmds: list[str] = []
+    for a in existing:
+        if a.command not in seen:
+            extra_cmds.append(a.command)
+    for raw in custom_commands or []:
+        c = raw.strip().split()[0] if raw.strip() else ""
+        if c and c not in seen and c not in extra_cmds:
+            extra_cmds.append(c)
+
+    for cmd in extra_cmds:
+        resolved = _resolve_binary_in_shell(cmd)
+        if not resolved:
+            continue
+        prev = existing_by_cmd.get(cmd)
+        ver = _probe_binary_version(resolved)
+        discovered.append(
+            RegisteredCLIAgent(
+                id=prev.id if prev else cmd,
+                name=prev.name if prev else f"{cmd} CLI",
+                command=cmd,
+                path=resolved,
+                version=ver,
+                invocation_style=prev.invocation_style if prev else "generic_prompt",
+                prompt_args=(
+                    list(prev.prompt_args) if prev and prev.prompt_args else ["-p", "{prompt}"]
+                ),
+                verified=prev.verified if prev else False,
+                verified_ok=prev.verified_ok if prev else None,
+                verify_output=prev.verify_output if prev else "",
+                auto_discovered=False,
+            )
+        )
+
+    return discovered
+
+
+async def _infer_custom_cli_args_with_ai(
+    settings: AppSettings, agent: RegisteredCLIAgent
+) -> None:
+    """Use configured AI (if available) to infer non-interactive prompt flags from --help."""
+    if agent.invocation_style != "generic_prompt":
+        return
+    help_text = await asyncio.to_thread(_probe_binary_help, agent.path or agent.command)
+    if not help_text:
+        return
+    try:
+        llm = resolve_llm_provider(settings, role="chat")
+        raw = await llm.complete(
+            [
+                LLMMessage(
+                    "system",
+                    "根据 CLI 工具的 --help 输出，判断如何以非交互单次问答模式传入 prompt。"
+                    '只返回 JSON：{"prompt_args": ["-p", "{prompt}"], "name": "简短展示名"}。',
+                ),
+                LLMMessage(
+                    "user",
+                    f"CLI 命令：{agent.command}\n--help 输出：\n{help_text[:1200]}",
+                ),
+            ],
+            temperature=0.1,
+        )
+        parsed = extract_json_payload(raw)
+        if isinstance(parsed, dict):
+            args = parsed.get("prompt_args")
+            if isinstance(args, list) and all(isinstance(x, str) for x in args) and args:
+                agent.prompt_args = args
+            if isinstance(parsed.get("name"), str) and parsed["name"].strip():
+                agent.name = parsed["name"].strip()[:40]
+    except Exception:
+        pass
+
+
+async def _verify_single_cli_agent(agent: RegisteredCLIAgent) -> tuple[bool, str]:
+    """Run a real non-interactive smoke test against the CLI to confirm auth & executability."""
+    attempts: list[list[str]] = (
+        [["--effort", "low"], []] if agent.invocation_style == "agy" else [[]]
+    )
+    last_err = ""
+    for extra_args in attempts:
+        provider = NativeCLIAgentProvider(
+            cli_command=agent.command,
+            fallback=None,
+            timeout_seconds=45.0,
+            invocation_style=agent.invocation_style,
+            prompt_args=agent.prompt_args,
+            binary_path=agent.path,
+            extra_args=extra_args,
+        )
+        try:
+            reply = await provider.complete(
+                [LLMMessage("user", "Reply with only OK")],
+                temperature=0.0,
+            )
+            snippet = reply.strip().replace("\n", " ")[:120]
+            agent.verified = True
+            agent.verified_ok = True
+            agent.verify_output = f"实测通过：{snippet or 'OK'}"
+            return (True, agent.verify_output)
+        except Exception as exc:
+            last_err = (str(exc).strip() or f"{type(exc).__name__}（请检查登录态或网络）")[:240]
+            if extra_args and "effort" in last_err.lower():
+                continue
+            break
+
+    agent.verified = False
+    agent.verified_ok = False
+    agent.verify_output = last_err
+    return (False, last_err)
+
+
+def _secrets_path(db: Database) -> Path:
+    return db.db_path.parent / SECRETS_FILENAME
+
+
+def load_provider_secrets(db: Database) -> dict[str, str]:
+    path = _secrets_path(db)
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                str(k): str(v).strip()
+                for k, v in raw.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+    except Exception:
+        return {}
+    return {}
+
+
+def save_provider_secret(db: Database, provider_id: str, api_key: str) -> None:
+    secrets = load_provider_secrets(db)
+    cleaned = api_key.strip()
+    if cleaned:
+        secrets[provider_id] = cleaned
+    else:
+        secrets.pop(provider_id, None)
+    path = _secrets_path(db)
+    atomic_write_text(path, json.dumps(secrets, ensure_ascii=False, indent=2) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def mask_api_key(key: str) -> str:
+    cleaned = key.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def resolve_provider_api_key(
+    provider: APIProviderConfig,
+) -> tuple[str | None, Literal["direct", "env", "none"]]:
+    if provider.api_key.strip():
+        return provider.api_key.strip(), "direct"
+    if provider.api_key_env.strip():
+        secret = get_env_secret(provider.api_key_env.strip())
+        if secret:
+            return secret, "env"
+    return None, "none"
+
+
+def load_settings(db: Database, default_general: GeneralSettings | None = None) -> AppSettings:
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = ?", (SETTINGS_KEY,)
+        ).fetchone()
+    settings = (
+        AppSettings()
+        if row is None
+        else AppSettings.model_validate(json.loads(row["value_json"]))
+    )
+    if default_general is not None:
+        if not settings.general.courses_dir.strip():
+            settings.general.courses_dir = default_general.courses_dir
+        if not settings.general.kb_dir.strip():
+            settings.general.kb_dir = default_general.kb_dir
+        if not settings.general.questions_dir.strip():
+            settings.general.questions_dir = default_general.questions_dir
+    secrets = load_provider_secrets(db)
+    for provider in settings.models.providers:
+        provider.api_key = secrets.get(provider.id, "")
+    return settings
+
+
+def default_general_from_config(cfg: object) -> GeneralSettings:
+    return GeneralSettings(
+        courses_dir=str(getattr(cfg, "courses_dir", "")),
+        kb_dir=str(getattr(cfg, "kb_dir", "")),
+        questions_dir=str(getattr(cfg, "questions_dir", "")),
+    )
+
+
+def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
+    """Hot-apply user-configured storage paths to running services."""
+    state = getattr(app, "state", None)
+    if state is None:
+        return
+    cfg = state.config
+    if general.courses_dir.strip():
+        c_dir = Path(general.courses_dir).expanduser().resolve()
+        c_dir.mkdir(parents=True, exist_ok=True)
+        cfg.courses_dir = c_dir
+        state.course_fs.courses_dir = c_dir
+    if general.kb_dir.strip():
+        k_dir = Path(general.kb_dir).expanduser().resolve()
+        k_dir.mkdir(parents=True, exist_ok=True)
+        cfg.kb_dir = k_dir
+        state.kb.kb_dir = k_dir
+    if general.questions_dir.strip():
+        q_dir = Path(general.questions_dir).expanduser().resolve()
+        q_dir.mkdir(parents=True, exist_ok=True)
+        cfg.questions_dir = q_dir
+        if hasattr(state, "question_service"):
+            state.question_service.questions_dir = q_dir
+
+
+def save_settings(db: Database, settings: AppSettings) -> AppSettings:
+    payload = settings.model_dump(mode="json")
+    with db.session() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings(key, value_json) VALUES (?, ?)",
+            (SETTINGS_KEY, json.dumps(payload, ensure_ascii=False)),
+        )
+    return settings
+
+
+def detect_cli_agents() -> list[CLIStatusItem]:
+    items: list[CLIStatusItem] = []
+    for label, cmd in CLI_CANDIDATES:
+        resolved = shutil.which(cmd)
+        items.append(
+            CLIStatusItem(
+                name=label,
+                command=cmd,
+                available=resolved is not None,
+                path=resolved,
+            )
+        )
+    return items
+
+
+def build_provider_status(settings: AppSettings) -> list[ProviderRuntimeStatus]:
+    statuses: list[ProviderRuntimeStatus] = []
+    for p in settings.models.providers:
+        key, source = resolve_provider_api_key(p)
+        configured = key is not None or (p.kind == "ollama" and not p.api_key_env.strip())
+        statuses.append(
+            ProviderRuntimeStatus(
+                id=p.id,
+                api_key_env=p.api_key_env,
+                api_key_configured=configured,
+                key_source=source,
+                masked_key=mask_api_key(key) if (key and source == "direct") else "",
+            )
+        )
+    return statuses
+
+
+@router.get("/health")
+async def health(request: Request) -> dict[str, object]:
+    db: Database = request.app.state.db
+    return {
+        "status": "ok",
+        "version": __version__,
+        "vec_available": db.vec_available,
+    }
+
+
+@router.get("/settings", response_model=SettingsResponse)
+async def get_settings(request: Request) -> SettingsResponse:
+    db: Database = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    settings = load_settings(db, default_general=default_gen)
+    # On a fresh machine with no registered CLI agents yet, auto-detect installed AI CLIs
+    if not settings.models.registered_cli_agents:
+        auto_found = await asyncio.to_thread(discover_installed_cli_agents_sync, [], None)
+        if auto_found:
+            settings.models.registered_cli_agents = auto_found
+            save_settings(db, settings)
+    return SettingsResponse(
+        settings=settings,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(settings),
+        vec_available=db.vec_available,
+    )
+
+
+@router.post("/models/cli/discover")
+async def discover_cli_models(
+    payload: DiscoverCLIAgentsRequest, request: Request
+) -> dict[str, Any]:
+    """Auto-scan machine for AI CLI tools, optionally infer args & run real smoke verification."""
+    db: Database = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    settings = load_settings(db, default_general=default_gen)
+
+    discovered = await asyncio.to_thread(
+        discover_installed_cli_agents_sync,
+        settings.models.registered_cli_agents,
+        payload.custom_commands,
+    )
+
+    for agent in discovered:
+        if agent.invocation_style == "generic_prompt":
+            await _infer_custom_cli_args_with_ai(settings, agent)
+
+    verified_count = 0
+    if payload.verify and discovered:
+        results = await asyncio.gather(
+            *(_verify_single_cli_agent(a) for a in discovered),
+            return_exceptions=False,
+        )
+        verified_count = sum(1 for ok, _ in results if ok)
+
+    settings.models.registered_cli_agents = discovered
+    save_settings(db, settings)
+    reloaded = load_settings(db, default_general=default_gen)
+    resp = SettingsResponse(
+        settings=reloaded,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(reloaded),
+        vec_available=db.vec_available,
+    )
+    return {
+        "discovered_count": len(discovered),
+        "verified_count": verified_count,
+        "agents": [a.model_dump() for a in discovered],
+        "settings_response": resp.model_dump(),
+    }
+
+
+@router.post("/models/cli/{agent_id}/verify")
+async def verify_cli_model(agent_id: str, request: Request) -> dict[str, Any]:
+    """Run real smoke-test verification on a registered CLI AI engine."""
+    db: Database = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    settings = load_settings(db, default_general=default_gen)
+    agent = next(
+        (
+            a
+            for a in settings.models.registered_cli_agents
+            if a.id == agent_id or a.command == agent_id
+        ),
+        None,
+    )
+    if agent is None:
+        raise HTTPException(status_code=404, detail=f"CLI agent '{agent_id}' not found")
+
+    ok, output = await _verify_single_cli_agent(agent)
+    save_settings(db, settings)
+    reloaded = load_settings(db, default_general=default_gen)
+    resp = SettingsResponse(
+        settings=reloaded,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(reloaded),
+        vec_available=db.vec_available,
+    )
+    return {
+        "ok": ok,
+        "output": output,
+        "agent": agent.model_dump(),
+        "settings_response": resp.model_dump(),
+    }
+
+
+@router.patch("/settings", response_model=SettingsResponse)
+async def patch_settings(payload: SettingsPatchRequest, request: Request) -> SettingsResponse:
+    db: Database = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    current = load_settings(db, default_general=default_gen)
+    existing_secrets = load_provider_secrets(db)
+    updated = current.model_copy(
+        update={
+            k: v
+            for k, v in (
+                ("general", payload.general),
+                ("profile", payload.profile),
+                ("appearance", payload.appearance),
+                ("models", payload.models),
+            )
+            if v is not None
+        }
+    )
+    if payload.profile is not None:
+        updated.profile = ProfileSettings(
+            display_name=payload.profile.display_name.strip()[:60],
+            email=payload.profile.email.strip()[:120],
+            avatar_filename=current.profile.avatar_filename,
+        )
+    if payload.general is not None:
+        updated.general = GeneralSettings(
+            courses_dir=str(
+                Path(payload.general.courses_dir or default_gen.courses_dir).expanduser().resolve()
+            ),
+            kb_dir=str(
+                Path(payload.general.kb_dir or default_gen.kb_dir).expanduser().resolve()
+            ),
+            questions_dir=str(
+                Path(payload.general.questions_dir or default_gen.questions_dir)
+                .expanduser()
+                .resolve()
+            ),
+        )
+        apply_general_paths_to_app(request.app, updated.general)
+        watcher_mgr = getattr(request.app.state, "watcher_manager", None)
+        if watcher_mgr is not None:
+            await watcher_mgr.restart_if_paths_changed()
+    if payload.models is not None:
+        for provider in updated.models.providers:
+            if provider.api_key.strip():
+                save_provider_secret(db, provider.id, provider.api_key)
+            else:
+                provider.api_key = existing_secrets.get(provider.id, "")
+    save_settings(db, updated)
+    reloaded = load_settings(db, default_general=default_gen)
+    return SettingsResponse(
+        settings=reloaded,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(reloaded),
+        vec_available=db.vec_available,
+    )
+
+
+def _profile_dir(request: Request) -> Path:
+    p_dir = Path(request.app.state.config.data_dir) / "profile"
+    p_dir.mkdir(parents=True, exist_ok=True)
+    return p_dir
+
+
+@router.post("/settings/profile/avatar", response_model=SettingsResponse)
+async def upload_profile_avatar(
+    request: Request, file: Annotated[UploadFile, File(...)]
+) -> SettingsResponse:
+    raw = await file.read()
+    if len(raw) == 0:
+        raise HTTPException(status_code=400, detail="头像文件不能为空")
+    if len(raw) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="头像图片不能大于 1MB")
+
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_AVATAR_EXTS:
+        ctype = (file.content_type or "").lower()
+        inv = {v: k for k, v in ALLOWED_AVATAR_EXTS.items()}
+        suffix = inv.get(ctype, "")
+    if suffix not in ALLOWED_AVATAR_EXTS:
+        raise HTTPException(status_code=400, detail="仅支持 PNG、JPG、WebP 或 GIF 图片")
+
+    db: Database = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    settings = load_settings(db, default_general=default_gen)
+
+    p_dir = _profile_dir(request)
+    if settings.profile.avatar_filename:
+        old_path = p_dir / Path(settings.profile.avatar_filename).name
+        old_path.unlink(missing_ok=True)
+
+    import time
+
+    fname = f"avatar_{int(time.time() * 1000)}{suffix}"
+    target = p_dir / fname
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(target)
+
+    settings.profile.avatar_filename = fname
+    save_settings(db, settings)
+    reloaded = load_settings(db, default_general=default_gen)
+    return SettingsResponse(
+        settings=reloaded,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(reloaded),
+        vec_available=db.vec_available,
+    )
+
+
+@router.get("/settings/profile/avatar")
+async def get_profile_avatar(request: Request) -> FileResponse:
+    db: Database = request.app.state.db
+    settings = load_settings(db)
+    fname = settings.profile.avatar_filename.strip()
+    if not fname:
+        raise HTTPException(status_code=404, detail="未设置头像")
+    target = _profile_dir(request) / Path(fname).name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="头像文件不存在")
+    media_type = ALLOWED_AVATAR_EXTS.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(target, media_type=media_type)
+
+
+@router.delete("/settings/profile/avatar", response_model=SettingsResponse)
+async def delete_profile_avatar(request: Request) -> SettingsResponse:
+    db: Database = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    settings = load_settings(db, default_general=default_gen)
+    if settings.profile.avatar_filename:
+        target = _profile_dir(request) / Path(settings.profile.avatar_filename).name
+        target.unlink(missing_ok=True)
+    settings.profile.avatar_filename = ""
+    save_settings(db, settings)
+    reloaded = load_settings(db, default_general=default_gen)
+    return SettingsResponse(
+        settings=reloaded,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(reloaded),
+        vec_available=db.vec_available,
+    )
+
+
+@router.put("/settings/providers/{provider_id}/api-key", response_model=SettingsResponse)
+async def set_provider_api_key(
+    provider_id: str, payload: ProviderApiKeyRequest, request: Request
+) -> SettingsResponse:
+    db: Database = request.app.state.db
+    settings = load_settings(db)
+    provider = next((p for p in settings.models.providers if p.id == provider_id), None)
+    if provider is None:
+        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
+    save_provider_secret(db, provider_id, payload.api_key)
+    reloaded = load_settings(db)
+    return SettingsResponse(
+        settings=reloaded,
+        cli_agents=detect_cli_agents(),
+        provider_status=build_provider_status(reloaded),
+        vec_available=db.vec_available,
+    )
+
+
+@router.post("/settings/test-provider/{provider_id}")
+async def test_provider(provider_id: str, request: Request) -> dict[str, object]:
+    db: Database = request.app.state.db
+    settings = load_settings(db)
+    provider = next((p for p in settings.models.providers if p.id == provider_id), None)
+    if provider is None:
+        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found")
+
+    api_key, key_source = resolve_provider_api_key(provider)
+    if provider.kind != "ollama" and not api_key:
+        return {
+            "ok": False,
+            "provider_id": provider_id,
+            "message": "未配置 API Key，请直接填入 API Key 或在系统中设置对应环境变量",
+        }
+
+    url = provider.base_url.rstrip("/") + "/models"
+    headers: dict[str, str] = {}
+    if api_key:
+        if provider.kind == "anthropic":
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code < 400:
+            source_label = (
+                "手动 Key"
+                if key_source == "direct"
+                else "环境变量"
+                if key_source == "env"
+                else "免鉴权"
+            )
+            return {
+                "ok": True,
+                "provider_id": provider_id,
+                "message": f"连接成功（{source_label} · HTTP {resp.status_code}）",
+            }
+        return {
+            "ok": False,
+            "provider_id": provider_id,
+            "message": f"接口返回异常 (HTTP {resp.status_code})",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "provider_id": provider_id,
+            "message": f"连接失败: {exc}",
+        }
+
+
+@router.get("/about", response_model=AboutResponse)
+async def get_about(request: Request) -> AboutResponse:
+    cfg = request.app.state.config
+    db: Database = request.app.state.db
+    return AboutResponse(
+        version=__version__,
+        description=(
+            "Organon 是面向硬核自学（数学推导、论文精读、课程复习）的本地优先、"
+            "按需式交互学习工作台，融合全局知识库混合检索、双引擎（Direct API + "
+            "原生 CLI Agent）协作、块级流式教材生成与真实终端联动。"
+        ),
+        data_dir=str(cfg.data_dir),
+        python_version=platform.python_version(),
+        vec_available=db.vec_available,
+    )

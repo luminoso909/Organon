@@ -1,0 +1,475 @@
+"""Real interactive POSIX PTY terminal over WebSocket with foreground-process busy detection."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import os
+import platform
+import pty
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import termios
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from organon.providers.llm import LLMMessage, extract_json_payload, resolve_llm_provider
+from organon.routers.settings import load_settings
+
+router = APIRouter(tags=["terminal"])
+
+KNOWN_INSTALL_RECIPES: dict[str, dict[str, Any]] = {
+    "codex": {
+        "summary": "Codex CLI（OpenAI）可通过 npm 全局安装。",
+        "install_commands": ["npm install -g @openai/codex", "codex --version"],
+        "recommended_command": "codex",
+        "notes": "安装完成后在终端执行 codex 即可启动并按提示完成登录。",
+    },
+    "claude": {
+        "summary": "Claude Code CLI（Anthropic）可通过 npm 全局安装。",
+        "install_commands": ["npm install -g @anthropic-ai/claude-code", "claude --version"],
+        "recommended_command": "claude",
+        "notes": "安装完成后执行 claude 按引导登录或配置 ANTHROPIC_API_KEY。",
+    },
+    "aider": {
+        "summary": "Aider 终端编程助手可通过 uv tool 或 pip 安装。",
+        "install_commands": ["uv tool install aider-chat", "aider --version"],
+        "recommended_command": "aider",
+        "notes": "可搭配 DeepSeek / OpenAI / Anthropic API Key 使用。",
+    },
+}
+
+
+class TerminalShortcutTestRequest(BaseModel):
+    label: str = ""
+    command: str
+
+
+class TerminalShortcutAssistRequest(BaseModel):
+    label: str = ""
+    command: str
+    probe_output: str = ""
+    user_feedback: str = ""
+
+
+def resolve_terminal_root(app: Any) -> Path:
+    """Default terminal cwd: the client's local file storage root."""
+    cfg = app.state.config
+    c_parent = Path(cfg.courses_dir).expanduser().resolve().parent
+    k_parent = Path(cfg.kb_dir).expanduser().resolve().parent
+    q_parent = Path(cfg.questions_dir).expanduser().resolve().parent
+    if c_parent == k_parent == q_parent:
+        root = c_parent
+    else:
+        root = Path(cfg.data_dir).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _extract_primary_binary(command: str) -> str:
+    try:
+        tokens = shlex.split(command.strip())
+    except ValueError:
+        tokens = command.strip().split()
+    for tok in tokens:
+        if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+            continue
+        return tok
+    return ""
+
+
+def _detect_package_managers() -> list[str]:
+    candidates = ("brew", "npm", "pnpm", "uv", "pip3", "pip", "cargo", "python3")
+    return [m for m in candidates if shutil.which(m) is not None]
+
+
+def _probe_command_sync(command: str, cwd: Path) -> dict[str, Any]:
+    binary = _extract_primary_binary(command)
+    if not binary:
+        return {
+            "ok": False,
+            "binary": "",
+            "resolved_path": None,
+            "platform": f"{platform.system()} ({platform.machine()})",
+            "available_managers": _detect_package_managers(),
+            "cwd": str(cwd),
+            "probe_output": "命令为空，请先填写要执行的终端命令。",
+            "diagnosis": "命令为空",
+        }
+
+    shell = os.environ.get("SHELL", "/bin/zsh")
+    if not Path(shell).exists():
+        shell = "/bin/sh"
+
+    resolved_path = shutil.which(binary)
+    if not resolved_path:
+        try:
+            res = subprocess.run(
+                [shell, "-lc", f"command -v {shlex.quote(binary)}"],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                resolved_path = res.stdout.strip().splitlines()[-1].strip()
+        except Exception:
+            resolved_path = None
+
+    if not resolved_path:
+        return {
+            "ok": False,
+            "binary": binary,
+            "resolved_path": None,
+            "platform": f"{platform.system()} ({platform.machine()})",
+            "available_managers": _detect_package_managers(),
+            "cwd": str(cwd),
+            "probe_output": f"zsh: command not found: {binary}",
+            "diagnosis": (
+                f"未在本机 PATH 中检测到 `{binary}`，"
+                "可点击「AI 安装与调试」自动给出安装与调试步骤。"
+            ),
+        }
+
+    # Try safe non-blocking --version check to confirm runnable binary
+    version_out = ""
+    try:
+        v_res = subprocess.run(
+            [shell, "-lc", f"{shlex.quote(binary)} --version"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=3.5,
+        )
+        combined = ((v_res.stdout or "") + "\n" + (v_res.stderr or "")).strip()
+        version_out = combined[:320]
+    except subprocess.TimeoutExpired:
+        version_out = "(已找到可执行程序，--version 检查超时，可能为交互式命令)"
+    except Exception as exc:
+        version_out = str(exc)
+
+    return {
+        "ok": True,
+        "binary": binary,
+        "resolved_path": resolved_path,
+        "platform": f"{platform.system()} ({platform.machine()})",
+        "available_managers": _detect_package_managers(),
+        "cwd": str(cwd),
+        "probe_output": version_out or f"已解析路径：{resolved_path}",
+        "diagnosis": f"命令 `{binary}` 已就绪（{resolved_path}），可在右侧终端一键启动。",
+    }
+
+
+@dataclass
+class ActiveTerminalSession:
+    master_fd: int
+    shell_pid: int
+
+
+def _set_winsize(fd: int, rows: int, cols: int) -> None:
+    winsize = struct.pack("HHHH", max(4, rows), max(20, cols), 0, 0)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+
+
+def _lookup_process_name(pgid: int) -> str:
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "comm=", "-g", str(pgid)],
+            stderr=subprocess.DEVNULL,
+            timeout=0.5,
+        )
+        names = [
+            Path(line.strip()).name
+            for line in out.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        # Prefer non-shell process names if multiple exist in the group
+        for n in names:
+            if n not in {"zsh", "-zsh", "bash", "-bash", "sh", "-sh", "ps"}:
+                return n
+        return names[0] if names else ""
+    except Exception:
+        return ""
+
+
+def inspect_pty_foreground(master_fd: int, shell_pid: int) -> tuple[bool, str]:
+    """Return (busy, foreground_process_name) by comparing PTY foreground PGID to shell PID."""
+    try:
+        fg_pgid = os.tcgetpgrp(master_fd)
+    except OSError:
+        return (False, "")
+    if fg_pgid <= 0 or fg_pgid == shell_pid:
+        return (False, "")
+    proc_name = _lookup_process_name(fg_pgid) or "active-process"
+    return (True, proc_name)
+
+
+def get_terminal_runtime_status(app: Any) -> dict[str, Any]:
+    session: ActiveTerminalSession | None = getattr(app.state, "active_terminal", None)
+    if session is None:
+        return {"connected": False, "busy": False, "process": ""}
+    busy, proc_name = inspect_pty_foreground(session.master_fd, session.shell_pid)
+    return {"connected": True, "busy": busy, "process": proc_name}
+
+
+@router.get("/api/terminal/status")
+async def terminal_status(request: Request) -> dict[str, Any]:
+    status = get_terminal_runtime_status(request.app)
+    status["default_cwd"] = str(resolve_terminal_root(request.app))
+    return status
+
+
+@router.post("/api/terminal/shortcuts/test")
+async def test_terminal_shortcut(
+    payload: TerminalShortcutTestRequest, request: Request
+) -> dict[str, Any]:
+    cwd = resolve_terminal_root(request.app)
+    return await asyncio.to_thread(_probe_command_sync, payload.command, cwd)
+
+
+@router.post("/api/terminal/shortcuts/ai-assist")
+async def ai_assist_terminal_shortcut(
+    payload: TerminalShortcutAssistRequest, request: Request
+) -> dict[str, Any]:
+    cwd = resolve_terminal_root(request.app)
+    probe = await asyncio.to_thread(_probe_command_sync, payload.command, cwd)
+    binary = str(probe.get("binary") or _extract_primary_binary(payload.command)).strip()
+    managers = probe.get("available_managers") or []
+    plat = probe.get("platform") or f"{platform.system()} ({platform.machine()})"
+    probe_text = payload.probe_output.strip() or str(probe.get("probe_output") or "")
+    settings = load_settings(request.app.state.db)
+
+    sys_prompt = (
+        "你是 macOS / Linux 命令行与 AI CLI 工具环境调试专家。\n"
+        "用户想在 Organon 内置交互终端里配置并运行一个自定义快捷命令。\n"
+        "请根据命令名、本机平台、可用包管理器和报错信息，给出精准、可直接复制在终端运行的"
+        "安装/依赖修复/调试命令（优先使用本机已安装的包管理器如 brew/npm/uv/pip3/cargo，"
+        "避免需要 sudo 的危险操作，不要捏造不存在的包名）。\n"
+        "严格只返回 JSON 对象：\n"
+        '{"summary": "一句话诊断与安装思路", '
+        '"install_commands": ["安装或调试命令1", "验证命令2"], '
+        '"recommended_command": "建议保存的最终启动命令", '
+        '"notes": "环境变量/登录提示或注意事项"}'
+    )
+    user_prompt = (
+        f"快捷名称：{payload.label.strip() or binary}\n"
+        f"用户输入命令：{payload.command.strip()}\n"
+        f"主程序名：{binary}\n"
+        f"本机平台：{plat}\n"
+        f"终端默认目录：{cwd}\n"
+        f"本机可用包管理器：{', '.join(managers) or '未知'}\n"
+        f"当前检测状态：{'可用' if probe['ok'] else '不可用'}\n"
+        f"检测/终端报错输出：\n{probe_text[:1200]}\n"
+        f"用户补充说明：{payload.user_feedback.strip() or '无'}"
+    )
+
+    plan: dict[str, Any] | None = None
+    try:
+        llm = resolve_llm_provider(settings, role="chat")
+        raw = await llm.complete(
+            [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)],
+            temperature=0.15,
+        )
+        parsed = extract_json_payload(raw)
+        if isinstance(parsed, dict) and parsed.get("summary"):
+            cmds = parsed.get("install_commands")
+            clean_cmds = (
+                [str(c).strip() for c in cmds if str(c).strip()][:6]
+                if isinstance(cmds, list)
+                else []
+            )
+            plan = {
+                "summary": str(parsed.get("summary", "")).strip(),
+                "install_commands": clean_cmds,
+                "recommended_command": str(
+                    parsed.get("recommended_command") or payload.command
+                ).strip(),
+                "notes": str(parsed.get("notes", "")).strip(),
+                "used_ai": True,
+            }
+    except Exception:
+        plan = None
+
+    if plan is None:
+        recipe = KNOWN_INSTALL_RECIPES.get(binary.lower())
+        if recipe:
+            plan = {**recipe, "used_ai": False}
+        elif probe["ok"]:
+            plan = {
+                "summary": f"`{binary}` 已存在于 {probe['resolved_path']}，可直接启动或检查参数。",
+                "install_commands": [f"{binary} --help"],
+                "recommended_command": payload.command.strip(),
+                "notes": "若启动报错，可将终端输出粘贴到下方再次让 AI 诊断。",
+                "used_ai": False,
+            }
+        else:
+            fallback_cmds = (
+                [f"brew search {binary}", f"npm search {binary}"]
+                if "brew" in managers and "npm" in managers
+                else [f"command -v {binary} || echo '请确认包名并配置 AI 模型以自动生成安装方案'"]
+            )
+            plan = {
+                "summary": (
+                    f"未检测到 `{binary}`，且当前未配置可用 AI API/CLI 进行在线诊断。"
+                    "请先在上方配置任意可用模型后再次点击「AI 安装与调试」。"
+                ),
+                "install_commands": fallback_cmds,
+                "recommended_command": payload.command.strip(),
+                "notes": (
+                    "配置 DeepSeek/OpenAI API Key 或启用已安装的本机 CLI 后，"
+                    "AI 可自动规划任意工具的安装与调试命令。"
+                ),
+                "used_ai": False,
+            }
+
+    script = " && ".join(plan["install_commands"]) if plan["install_commands"] else ""
+    return {
+        "probe": probe,
+        "summary": plan["summary"],
+        "install_commands": plan["install_commands"],
+        "recommended_command": plan["recommended_command"],
+        "notes": plan["notes"],
+        "script": script,
+        "used_ai": plan.get("used_ai", False),
+    }
+
+
+@router.websocket("/ws/terminal")
+async def ws_terminal(
+    websocket: WebSocket,
+    course_id: str | None = Query(default=None),
+) -> None:
+    await websocket.accept()
+
+    cfg = websocket.app.state.config
+    event_bus = getattr(websocket.app.state, "event_bus", None)
+
+    # Default terminal directory is always the client's local file storage root
+    cwd = resolve_terminal_root(websocket.app)
+
+    shell = os.environ.get("SHELL", "/bin/zsh")
+    if not Path(shell).exists():
+        shell = "/bin/sh"
+
+    master_fd, slave_fd = pty.openpty()
+    _set_winsize(master_fd, 24, 90)
+
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    env["ORGANON_API_URL"] = f"http://{cfg.host}:{cfg.port}"
+    if course_id:
+        env["ORGANON_COURSE_ID"] = course_id
+
+    proc = subprocess.Popen(
+        [shell, "-i"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        cwd=str(cwd),
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    session = ActiveTerminalSession(master_fd=master_fd, shell_pid=proc.pid)
+    websocket.app.state.active_terminal = session
+
+    loop = asyncio.get_running_loop()
+    read_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    def _on_pty_readable() -> None:
+        try:
+            chunk = os.read(master_fd, 4096)
+            if chunk:
+                read_queue.put_nowait(chunk)
+            else:
+                read_queue.put_nowait(None)
+        except OSError:
+            read_queue.put_nowait(None)
+
+    loop.add_reader(master_fd, _on_pty_readable)
+
+    async def pump_pty_to_ws() -> None:
+        while True:
+            data = await read_queue.get()
+            if data is None:
+                break
+            await websocket.send_text(data.decode("utf-8", errors="replace"))
+
+    async def monitor_foreground_process() -> None:
+        last_state: tuple[bool, str] | None = None
+        while proc.poll() is None:
+            busy, proc_name = inspect_pty_foreground(master_fd, proc.pid)
+            cur = (busy, proc_name)
+            if cur != last_state:
+                last_state = cur
+                if event_bus is not None:
+                    await event_bus.broadcast(
+                        "terminal_status",
+                        {"connected": True, "busy": busy, "process": proc_name},
+                    )
+            await asyncio.sleep(0.45)
+
+    pump_task = asyncio.create_task(pump_pty_to_ws())
+    monitor_task = asyncio.create_task(monitor_foreground_process())
+    try:
+        while True:
+            msg = await websocket.receive_text()
+            if msg.startswith("{"):
+                try:
+                    parsed = json.loads(msg)
+                    mtype = parsed.get("type")
+                    if mtype == "resize":
+                        _set_winsize(
+                            master_fd,
+                            int(parsed.get("rows", 24)),
+                            int(parsed.get("cols", 80)),
+                        )
+                        continue
+                    if mtype == "input":
+                        os.write(master_fd, str(parsed.get("data", "")).encode("utf-8"))
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            os.write(master_fd, msg.encode("utf-8"))
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        if getattr(websocket.app.state, "active_terminal", None) is session:
+            websocket.app.state.active_terminal = None
+        loop.remove_reader(master_fd)
+        pump_task.cancel()
+        monitor_task.cancel()
+        if event_bus is not None:
+            try:
+                await event_bus.broadcast(
+                    "terminal_status",
+                    {"connected": False, "busy": False, "process": ""},
+                )
+            except Exception:
+                pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGHUP)
+            except OSError:
+                proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()

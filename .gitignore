@@ -1,0 +1,23 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+backend/organon/static/
+
+# Organon local runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# OS / Editor
+.DS_Store
+.env
+.env.local

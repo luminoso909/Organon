@@ -1,0 +1,173 @@
+"""Step 4 tests: course isolation, HITL outline, block-by-block persistence, single-block regen."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+from organon.db.connection import Database
+from organon.db.schema import init_db
+from organon.kb.retriever import KBService
+from organon.models.settings import AppSettings
+from organon.providers.llm import BaseLLMProvider, LLMMessage
+from organon.services.chapter_service import ChapterService
+from organon.services.course_service import CourseService
+from organon.storage.course_fs import CourseFS, read_json
+
+
+class FakeLLM(BaseLLMProvider):
+    async def complete(self, messages: list[LLMMessage], temperature: float = 0.3) -> str:
+        sys_text = messages[0].content
+        if "课程架构师" in sys_text:
+            return json.dumps(
+                {
+                    "overview_md": "# 线性代数精研\n\n聚焦特征值、谱定理与 SVD。",
+                    "chapters": [
+                        {
+                            "chapter_number": 1,
+                            "title": "内积与正交空间",
+                            "summary_md": "掌握内积公理、Gram-Schmidt 正交化与投影矩阵。",
+                        },
+                        {
+                            "chapter_number": 2,
+                            "title": "谱定理与二次型",
+                            "summary_md": "推导实对称矩阵的正交对角化与瑞利商极值。",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        if "大纲编辑" in sys_text:
+            return "更新后的第 2 章概述：深入剖析 Hermitian 矩阵谱分解与几何意义。"
+        if "教材结构编排器" in sys_text:
+            return json.dumps(
+                [
+                    {"block_type": "markdown", "title": "核心定理", "goal": "阐述谱定理"},
+                    {
+                        "block_type": "code",
+                        "title": "NumPy 验算笔记",
+                        "goal": "验证特征分解",
+                        "language": "python",
+                    },
+                    {
+                        "block_type": "interactive",
+                        "title": "2D 线性变换演示",
+                        "goal": "交互展示特征方向",
+                    },
+                ],
+                ensure_ascii=False,
+            )
+        return "ok"
+
+    async def stream(
+        self, messages: list[LLMMessage], temperature: float = 0.4
+    ) -> AsyncIterator[str]:
+        sys_text = messages[0].content
+        user_text = messages[1].content
+        if "源代码" in sys_text:
+            yield "import numpy as np\n"
+            yield "vals, vecs = np.linalg.eigh(np.array([[3, 1], [1, 3]]))\n"
+        elif "HTML5" in sys_text:
+            yield "<!doctype html><html><body><h1>Interactive</h1></body></html>"
+        elif "重写并改进" in user_text:
+            yield "## 重写后的核心定理\n\n$A = Q \\Lambda Q^\\top$ 已强化几何直觉。"
+        else:
+            yield "## 核心定理\n\n实对称矩阵 $A = A^\\top$ 可正交对角化。"
+
+
+@pytest.mark.asyncio
+async def test_course_outline_and_block_streaming_persistence(tmp_path: Path) -> None:
+    db = Database(tmp_path / "organon.db")
+    init_db(db)
+    course_fs = CourseFS(tmp_path / "courses")
+    kb = KBService(db, tmp_path / "kb")
+    course_svc = CourseService(db, course_fs, kb)
+    chapter_svc = ChapterService(db, course_fs, kb, course_svc)
+    settings = AppSettings()
+    fake_llm = FakeLLM()
+
+    # 1. Create isolated course with tags and difficulty
+    course = course_svc.create_course(
+        title="线性代数精研",
+        brief="重点攻克谱定理与几何直觉",
+        tags=["#数学", "矩阵代数", "数学", "  "],
+        difficulty="research",
+    )
+    assert course["tags"] == ["数学", "矩阵代数"]
+    assert course["difficulty"] == "research"
+    slug = course["slug"]
+    assert (tmp_path / "courses" / slug / "course.json").is_file()
+    meta_disk = read_json(tmp_path / "courses" / slug / "course.json")
+    assert meta_disk["tags"] == ["数学", "矩阵代数"]
+    assert meta_disk["difficulty"] == "research"
+
+    updated_tags = course_svc.update_course(
+        course["id"],
+        {"tags": ["数学", "矩阵代数", "SVD", "深度学习"], "difficulty": "beginner"},
+    )
+    assert updated_tags is not None
+    assert updated_tags["tags"] == ["数学", "矩阵代数", "SVD", "深度学习"]
+    assert updated_tags["difficulty"] == "beginner"
+
+    # 2. Generate outline via HITL stream
+    events = [
+        evt
+        async for evt in course_svc.generate_outline_stream(
+            course["id"], settings=settings, llm_override=fake_llm
+        )
+    ]
+    assert events[-1][0] == "done"
+    generated_course = events[-1][1]["course"]
+    assert len(generated_course["chapters"]) == 2
+
+    # 3. Manual edit ch1 + AI regenerate ch2 summary + confirm outline
+    ch1_id = generated_course["chapters"][0]["id"]
+    ch2_id = generated_course["chapters"][1]["id"]
+    edited = course_svc.update_chapter(ch1_id, title="内积空间与正交投影")
+    assert edited is not None and edited["title"] == "内积空间与正交投影"
+
+    regen = await course_svc.regenerate_chapter_summary(
+        ch2_id, settings=settings, instruction="加强 Hermitian 视角", llm_override=fake_llm
+    )
+    assert regen is not None and "Hermitian" in regen["summary_md"]
+
+    confirmed = course_svc.confirm_outline(course["id"])
+    assert confirmed is not None and confirmed["outline_status"] == "confirmed"
+
+    # 4. Block-by-block streaming generation with immediate disk persistence
+    ch_events = [
+        evt
+        async for evt in chapter_svc.generate_chapter_stream(
+            ch1_id, settings=settings, llm_override=fake_llm
+        )
+    ]
+    saved_events = [payload for name, payload in ch_events if name == "block_saved"]
+    assert len(saved_events) == 3
+    assert [b["block_type"] for b in saved_events] == ["markdown", "code", "interactive"]
+
+    chapter_file = course_fs.find_chapter_file(slug, ch1_id)
+    assert chapter_file is not None
+    disk_data = read_json(chapter_file)
+    assert len(disk_data["blocks"]) == 3
+    # Interactive block also persisted into course html/ directory
+    html_files = course_fs.list_html_files(slug)
+    assert len(html_files) == 1
+
+    # 5. Single-block regeneration preserves all sibling blocks
+    first_block_id = saved_events[0]["id"]
+    second_block_content = saved_events[1]["content"]
+    regen_events = [
+        evt
+        async for evt in chapter_svc.regenerate_block_stream(
+            first_block_id, settings=settings, instruction="强化几何直觉", llm_override=fake_llm
+        )
+    ]
+    assert any(name == "block_saved" for name, _ in regen_events)
+
+    updated_detail = chapter_svc.get_chapter_detail(ch1_id)
+    assert updated_detail is not None
+    assert "重写后的核心定理" in updated_detail["blocks"][0]["content"]
+    assert updated_detail["blocks"][1]["content"] == second_block_content

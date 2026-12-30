@@ -1,0 +1,1063 @@
+"""On-demand block-by-block chapter streaming, strict format sanitization, audit & block CRUD."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any
+
+from organon.db.connection import Database
+from organon.kb.retriever import KBService
+from organon.models.settings import AppSettings
+from organon.providers.llm import (
+    BaseLLMProvider,
+    LLMMessage,
+    extract_json_payload,
+    resolve_llm_provider,
+)
+from organon.services.course_service import CourseService
+from organon.storage.course_fs import CourseFS
+
+
+def sanitize_code_content(raw: str) -> str:
+    """Extract pure source code, stripping outer markdown fences and trailing prose."""
+    text = raw.strip()
+    fence = re.search(r"```[a-zA-Z0-9_+-]*\s*\n([\s\S]*?)```", text)
+    if fence:
+        return fence.group(1).strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+    return text
+
+
+def sanitize_html_content(raw: str, title: str = "Interactive Demo") -> str:
+    """Strictly extract pure HTML5 document; strip any markdown fences or trailing prose."""
+    text = raw.strip()
+
+    # 1. If there is a fenced html block, extract it first
+    html_fence = re.search(r"```(?:html|htm)?\s*\n([\s\S]*?)```", text, flags=re.IGNORECASE)
+    if html_fence and ("<" in html_fence.group(1)):
+        text = html_fence.group(1).strip()
+
+    # 2. Slice strictly from <!doctype html or <html to the LAST </html>
+    start_match = re.search(r"<!doctype\s+html|<html[\s>]", text, flags=re.IGNORECASE)
+    end_matches = list(re.finditer(r"</html>", text, flags=re.IGNORECASE))
+    if start_match and end_matches:
+        return text[start_match.start() : end_matches[-1].end()].strip()
+
+    if start_match:
+        sliced = text[start_match.start() :].strip()
+        # Drop any trailing markdown fence + explanation after body/script if model forgot </html>
+        fence_cut = re.search(r"\n```[\s\S]*$", sliced)
+        if fence_cut:
+            sliced = sliced[: fence_cut.start()].strip()
+        if not sliced.lower().endswith("</html>"):
+            if "</body>" not in sliced.lower():
+                sliced += "\n</body>"
+            sliced += "\n</html>"
+        return sliced
+
+    # 3. Fallback: strip trailing markdown sections & wrap fragment into clean HTML5 shell
+    cleaned = re.sub(r"```[a-zA-Z0-9_+-]*", "", text).strip()
+    cleaned = re.sub(r"\n---\s*\n[\s\S]*$", "", cleaned).strip()
+    cleaned = re.sub(r"\n#{1,4}\s+[\s\S]*$", "", cleaned).strip()
+    return (
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n"
+        "<meta charset=\"UTF-8\" />\n"
+        f"<title>{title}</title>\n"
+        "<style>body{margin:0;padding:16px;font-family:-apple-system,sans-serif;"
+        "background:#ffffff;color:#1f2328;}</style>\n"
+        "</head>\n<body>\n"
+        f"{cleaned}\n"
+        "</body>\n</html>"
+    )
+
+
+def sanitize_markdown_content(raw: str) -> str:
+    """Strip accidental outer ```markdown wrapper and repair unmatched display $$ fences."""
+    text = raw.strip()
+    if re.match(r"^```(?:markdown|md)\s*\n", text, flags=re.IGNORECASE) and text.endswith("```"):
+        lines = text.splitlines()
+        text = "\n".join(lines[1:-1]).strip()
+    # Check balanced standalone $$ blocks (ignore inline inside code fences)
+    outside_code = re.sub(r"```[\s\S]*?```", "", text)
+    if outside_code.count("$$") % 2 == 1:
+        text = f"{text}\n$$"
+    return text
+
+
+def sanitize_block_content(block_type: str, raw: str, title: str = "") -> str:
+    if block_type == "interactive":
+        return sanitize_html_content(raw, title=title or "Interactive Demo")
+    if block_type == "code":
+        return sanitize_code_content(raw)
+    return sanitize_markdown_content(raw)
+
+
+def _derive_summary(block_type: str, content: str, fallback: str = "") -> str:
+    if fallback.strip():
+        return fallback.strip()
+    if block_type == "interactive":
+        return "交互式可视化演示块，可通过拖动或调节参数直观观察概念变化。"
+    if block_type == "code":
+        first_comment = next(
+            (
+                ln.lstrip("#/ ").strip()
+                for ln in content.splitlines()[:5]
+                if ln.strip().startswith(("#", "//"))
+            ),
+            "",
+        )
+        return first_comment or "代码示例与数值验证笔记，可一键复制或发送至右侧终端。"
+    plain = re.sub(r"[#*`>$_\\]+", " ", content)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    return plain[:110] + ("…" if len(plain) > 110 else "")
+
+
+def _format_block_row(
+    row: Any,
+    chapter_title: str = "",
+    course_id: str = "",
+) -> dict[str, Any]:
+    meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+    btype = str(row["block_type"])
+    content = str(row["content"])
+    title = str(meta.get("title") or meta.get("short_title") or f"Block {int(row['ord']) + 1}")
+    short_title = str(meta.get("short_title") or title).strip()
+    summary = _derive_summary(btype, content, str(meta.get("summary") or ""))
+    meta["title"] = title
+    meta["short_title"] = short_title
+    meta["summary"] = summary
+    return {
+        "id": row["id"],
+        "chapter_id": row["chapter_id"],
+        "course_id": course_id,
+        "chapter_title": chapter_title,
+        "ord": int(row["ord"]),
+        "block_type": btype,
+        "short_title": short_title,
+        "summary": summary,
+        "content": content,
+        "meta": meta,
+        "updated_at": row["updated_at"],
+    }
+
+
+def _build_prior_context_entry(
+    ord_idx: int,
+    block_type: str,
+    short_title: str,
+    summary: str,
+    content: str,
+) -> str:
+    """High-density context digest so subsequent blocks see prior definitions and notation."""
+    if block_type == "interactive":
+        snippet = f"(已生成交互 HTML 演示：{short_title}；摘要：{summary})"
+    elif block_type == "code":
+        snippet = content[:900]
+    else:
+        snippet = content[:1400]
+    return (
+        f"--- 前序块 #{ord_idx + 1} [{block_type}] {short_title} ---\n"
+        f"简介：{summary}\n"
+        f"内容摘录：\n{snippet}"
+    )
+
+
+class ChapterService:
+    def __init__(
+        self,
+        db: Database,
+        course_fs: CourseFS,
+        kb: KBService,
+        course_service: CourseService,
+    ) -> None:
+        self.db = db
+        self.course_fs = course_fs
+        self.kb = kb
+        self.course_service = course_service
+
+    def get_chapter_detail(self, chapter_id: str) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            ch = conn.execute("SELECT * FROM chapters WHERE id = ?", (chapter_id,)).fetchone()
+            if ch is None:
+                return None
+            course_row = conn.execute(
+                "SELECT difficulty FROM courses WHERE id = ?", (ch["course_id"],)
+            ).fetchone()
+            blocks = conn.execute(
+                "SELECT * FROM chapter_blocks WHERE chapter_id = ? ORDER BY ord ASC",
+                (chapter_id,),
+            ).fetchall()
+
+        formatted_blocks = [
+            _format_block_row(b, chapter_title=ch["title"], course_id=ch["course_id"])
+            for b in blocks
+        ]
+        raw_preset = (
+            json.loads(ch["quiz_preset_json"])
+            if "quiz_preset_json" in ch.keys() and ch["quiz_preset_json"]
+            else {}
+        )
+        course_diff = (
+            str(course_row["difficulty"])
+            if course_row is not None and "difficulty" in course_row.keys()
+            else "intermediate"
+        )
+        from organon.services.question_service import normalize_quiz_preset
+
+        quiz_preset = normalize_quiz_preset(
+            raw_preset, course_difficulty=course_diff, blocks=formatted_blocks
+        )
+
+        return {
+            "id": ch["id"],
+            "course_id": ch["course_id"],
+            "chapter_number": ch["chapter_number"],
+            "title": ch["title"],
+            "summary_md": ch["summary_md"],
+            "status": ch["status"],
+            "quiz_preset": quiz_preset,
+            "updated_at": ch["updated_at"],
+            "blocks": formatted_blocks,
+        }
+
+    def sync_chapter_disk(self, chapter_id: str) -> None:
+        detail = self.get_chapter_detail(chapter_id)
+        if detail is None:
+            return
+        course = self.course_service.get_course(detail["course_id"])
+        if course is None:
+            return
+        self.course_fs.write_chapter(course["slug"], detail)
+
+    def audit_chapter_blocks(self, chapter_id: str) -> dict[str, Any]:
+        """Post-generation deterministic audit & auto-repair of all blocks in a chapter."""
+        detail = self.get_chapter_detail(chapter_id)
+        if detail is None:
+            return {"fixed": 0, "issues": []}
+        course = self.course_service.get_course(detail["course_id"])
+        if course is None:
+            return {"fixed": 0, "issues": []}
+
+        fixed = 0
+        issues: list[str] = []
+        now = datetime.now(UTC).isoformat()
+
+        for blk in detail["blocks"]:
+            btype = blk["block_type"]
+            orig = blk["content"]
+            cleaned = sanitize_block_content(btype, orig, title=blk["short_title"])
+            if cleaned != orig:
+                fixed += 1
+                issues.append(f"已自动净化块「{blk['short_title']}」({btype}) 的格式残留")
+                with self.db.session() as conn:
+                    conn.execute(
+                        "UPDATE chapter_blocks SET content = ?, updated_at = ? WHERE id = ?",
+                        (cleaned, now, blk["id"]),
+                    )
+                if btype == "interactive" and blk["meta"].get("html_filename"):
+                    self.course_fs.write_chapter_html(
+                        course["slug"],
+                        detail["chapter_number"],
+                        detail["id"],
+                        str(blk["meta"]["html_filename"]),
+                        cleaned,
+                    )
+            elif btype == "interactive" and blk["meta"].get("html_filename"):
+                # Ensure html file exists inside this chapter's own html/ directory
+                fname = str(blk["meta"]["html_filename"])
+                ch_path = self.course_fs.resolve_html_path(
+                    course["slug"],
+                    fname,
+                    chapter_number=detail["chapter_number"],
+                    chapter_id=detail["id"],
+                    migrate_if_legacy=True,
+                )
+                if ch_path is None:
+                    self.course_fs.write_chapter_html(
+                        course["slug"],
+                        detail["chapter_number"],
+                        detail["id"],
+                        fname,
+                        cleaned,
+                    )
+
+        if fixed > 0:
+            self.sync_chapter_disk(chapter_id)
+        return {"fixed": fixed, "issues": issues}
+
+    # ---------- Block CRUD (Edit Mode: Update, Delete, Insert) ----------
+
+    def update_block(
+        self,
+        block_id: str,
+        short_title: str | None = None,
+        summary: str | None = None,
+        block_type: str | None = None,
+        content: str | None = None,
+        language: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute(
+                "SELECT * FROM chapter_blocks WHERE id = ?", (block_id,)
+            ).fetchone()
+        if row is None:
+            return None
+
+        detail = self.get_chapter_detail(row["chapter_id"])
+        if detail is None:
+            return None
+        course = self.course_service.require_course_folder(detail["course_id"])
+
+        meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+        next_type = (
+            block_type
+            if block_type in {"markdown", "code", "interactive"}
+            else str(row["block_type"])
+        )
+        next_short = (
+            short_title.strip()
+            if short_title is not None and short_title.strip()
+            else str(meta.get("short_title") or meta.get("title") or "内容块")
+        )
+        next_summary = (
+            summary.strip()
+            if summary is not None
+            else str(meta.get("summary") or "")
+        )
+        next_content = (
+            sanitize_block_content(next_type, content, title=next_short)
+            if content is not None
+            else str(row["content"])
+        )
+
+        meta["title"] = next_short
+        meta["short_title"] = next_short
+        meta["summary"] = next_summary
+        if next_type == "code":
+            meta["language"] = (language or str(meta.get("language") or "python")).strip()
+        elif next_type == "interactive":
+            fname = str(
+                meta.get("html_filename") or f"ch{detail['chapter_number']:02d}_{block_id}.html"
+            )
+            meta["html_filename"] = fname
+            self.course_fs.write_chapter_html(
+                course["slug"],
+                detail["chapter_number"],
+                detail["id"],
+                fname,
+                next_content,
+            )
+
+        now = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                UPDATE chapter_blocks
+                SET block_type = ?, content = ?, meta_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_type, next_content, json.dumps(meta, ensure_ascii=False), now, block_id),
+            )
+            conn.execute(
+                "UPDATE chapters SET updated_at = ? WHERE id = ?", (now, detail["id"])
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM chapter_blocks WHERE id = ?", (block_id,)
+            ).fetchone()
+
+        self.sync_chapter_disk(detail["id"])
+        self.course_service.sync_course_disk(course["id"])
+        return _format_block_row(updated_row, detail["title"], course["id"])
+
+    def delete_block(self, block_id: str) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute(
+                "SELECT * FROM chapter_blocks WHERE id = ?", (block_id,)
+            ).fetchone()
+        if row is None:
+            return None
+
+        detail = self.get_chapter_detail(row["chapter_id"])
+        if detail is None:
+            return None
+        course = self.course_service.require_course_folder(detail["course_id"])
+
+        meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+        if row["block_type"] == "interactive" and meta.get("html_filename"):
+            self.course_fs.delete_html(course["slug"], str(meta["html_filename"]))
+
+        now = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            conn.execute("DELETE FROM chapter_blocks WHERE id = ?", (block_id,))
+            remaining = conn.execute(
+                "SELECT id FROM chapter_blocks WHERE chapter_id = ? ORDER BY ord ASC",
+                (detail["id"],),
+            ).fetchall()
+            for new_ord, r in enumerate(remaining):
+                conn.execute(
+                    "UPDATE chapter_blocks SET ord = ? WHERE id = ?", (new_ord, r["id"])
+                )
+            conn.execute(
+                "UPDATE chapters SET updated_at = ? WHERE id = ?", (now, detail["id"])
+            )
+
+        self.sync_chapter_disk(detail["id"])
+        self.course_service.sync_course_disk(course["id"])
+        return self.get_chapter_detail(detail["id"])
+
+    async def insert_block_stream(
+        self,
+        chapter_id: str,
+        settings: AppSettings,
+        after_ord: int,
+        block_type: str,
+        prompt_text: str,
+        short_title: str = "",
+        mode: str = "ai",
+        language: str = "python",
+        llm_override: BaseLLMProvider | None = None,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        """Insert a new block at `after_ord + 1` (either AI-generated or blank manual)."""
+        detail = self.get_chapter_detail(chapter_id)
+        if detail is None:
+            yield ("error", {"message": "Chapter not found"})
+            return
+        course = self.course_service.require_course_folder(detail["course_id"])
+
+        btype = block_type if block_type in {"markdown", "code", "interactive"} else "markdown"
+        insert_ord = max(0, min(after_ord + 1, len(detail["blocks"])))
+        block_id = uuid.uuid4().hex[:12]
+
+        clean_title = short_title.strip() or (
+            prompt_text.strip()[:18] if prompt_text.strip() else f"新增{btype}块"
+        )
+        summary = prompt_text.strip()[:120] or f"插入于第 {insert_ord + 1} 位的 {btype} 内容块"
+
+        block_meta: dict[str, Any] = {
+            "title": clean_title,
+            "short_title": clean_title,
+            "summary": summary,
+        }
+        if btype == "code":
+            block_meta["language"] = language or "python"
+        elif btype == "interactive":
+            block_meta["html_filename"] = f"ch{detail['chapter_number']:02d}_{block_id}.html"
+
+        yield (
+            "block_start",
+            {
+                "id": block_id,
+                "ord": insert_ord,
+                "block_type": btype,
+                "short_title": clean_title,
+                "summary": summary,
+                "meta": block_meta,
+            },
+        )
+
+        if mode == "manual":
+            full_content = prompt_text if prompt_text.strip() else (
+                "## 新内容块\n\n在此编写内容..."
+                if btype == "markdown"
+                else "# 在此编写示例代码\n"
+                if btype == "code"
+                else sanitize_html_content("<div>交互演示区</div>", title=clean_title)
+            )
+        else:
+            prior_entries = [
+                _build_prior_context_entry(
+                    b["ord"], b["block_type"], b["short_title"], b["summary"], b["content"]
+                )
+                for b in detail["blocks"][:insert_ord]
+            ]
+            next_titles = [
+                f"#{b['ord'] + 1} [{b['block_type']}] {b['short_title']}"
+                for b in detail["blocks"][insert_ord : insert_ord + 2]
+            ]
+            cat_ids = course["mounted_category_ids"]
+            hits = (
+                await self.kb.search(
+                    query=f"{detail['title']} {prompt_text}".strip(),
+                    embedding_cfg=settings.models.embedding,
+                    category_ids=cat_ids,
+                    top_k=4,
+                )
+                if cat_ids
+                else []
+            )
+            rag_context = "\n\n".join(
+                f"[{h['doc_title']} p.{h['page_start']}] {h['content'][:400]}" for h in hits
+            )
+            msgs = self._build_block_prompt(
+                course_title=course["title"],
+                chapter_number=detail["chapter_number"],
+                chapter_title=detail["title"],
+                chapter_summary=detail["summary_md"],
+                block_spec={
+                    "block_type": btype,
+                    "title": clean_title,
+                    "short_title": clean_title,
+                    "summary": summary,
+                    "goal": prompt_text or clean_title,
+                    "language": language or "python",
+                },
+                prior_entries=prior_entries,
+                rag_context=rag_context,
+                extra_instruction=(
+                    f"这是插入在中间的新块，后续块为：{'、'.join(next_titles) or '无'}。"
+                    "请与前文记号保持一致，衔接自然。"
+                ),
+            )
+            llm = llm_override or resolve_llm_provider(settings, role="chapter")
+            buf: list[str] = []
+            async for delta in llm.stream(msgs, temperature=0.35):
+                buf.append(delta)
+                yield ("block_delta", {"id": block_id, "delta": delta})
+            full_content = sanitize_block_content(btype, "".join(buf), title=clean_title)
+
+        if btype == "interactive":
+            self.course_fs.write_chapter_html(
+                course["slug"],
+                detail["chapter_number"],
+                detail["id"],
+                str(block_meta["html_filename"]),
+                full_content,
+            )
+
+        now = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            # Shift ord of blocks at >= insert_ord
+            conn.execute(
+                """
+                UPDATE chapter_blocks
+                SET ord = ord + 1
+                WHERE chapter_id = ? AND ord >= ?
+                """,
+                (chapter_id, insert_ord),
+            )
+            conn.execute(
+                """
+                INSERT INTO chapter_blocks(
+                    id, chapter_id, ord, block_type, content, meta_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    block_id,
+                    chapter_id,
+                    insert_ord,
+                    btype,
+                    full_content,
+                    json.dumps(block_meta, ensure_ascii=False),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE chapters SET status = 'ready', updated_at = ? WHERE id = ?",
+                (now, chapter_id),
+            )
+            conn.execute(
+                "UPDATE courses SET updated_at = ? WHERE id = ?", (now, course["id"])
+            )
+
+        self.sync_chapter_disk(chapter_id)
+        self.course_service.sync_course_disk(course["id"])
+
+        updated_detail = self.get_chapter_detail(chapter_id)
+        saved_block = next(
+            (b for b in (updated_detail or {}).get("blocks", []) if b["id"] == block_id),
+            None,
+        )
+        yield ("block_saved", saved_block or {"id": block_id})
+        yield ("done", {"chapter": updated_detail})
+
+    # ---------- Full Chapter Serial Block Generation + Audit ----------
+
+    async def generate_chapter_stream(
+        self,
+        chapter_id: str,
+        settings: AppSettings,
+        instruction: str = "",
+        llm_override: BaseLLMProvider | None = None,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        detail = self.get_chapter_detail(chapter_id)
+        if detail is None:
+            yield ("error", {"message": "Chapter not found"})
+            return
+        course = self.course_service.get_course(detail["course_id"])
+        if course is None:
+            yield ("error", {"message": "Course not found"})
+            return
+        self.course_fs.require_course_dir(course["slug"], course["title"])
+
+        now = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            conn.execute(
+                "UPDATE chapters SET status = 'generating', updated_at = ? WHERE id = ?",
+                (now, chapter_id),
+            )
+            conn.execute("DELETE FROM chapter_blocks WHERE chapter_id = ?", (chapter_id,))
+
+        yield ("status", {"stage": "retrieving", "message": "正在检索本章相关知识库片段..."})
+
+        cat_ids = course["mounted_category_ids"]
+        query = f"{detail['title']} {detail['summary_md']}".strip()
+        hits = (
+            await self.kb.search(
+                query=query,
+                embedding_cfg=settings.models.embedding,
+                category_ids=cat_ids,
+                top_k=8,
+            )
+            if cat_ids
+            else []
+        )
+        rag_context = "\n\n".join(
+            f"[出处: {h['doc_title']} p.{h['page_start']} · {h['heading_path']}]\n{h['content']}"
+            for h in hits
+        ) or "（本章未挂载外部资料，请基于严谨的学科标准教材知识编写）"
+
+        llm = llm_override or resolve_llm_provider(settings, role="chapter")
+
+        # Phase 1: Plan structured block catalog (DeepTutor-style blueprint first)
+        yield (
+            "status",
+            {"stage": "blueprinting", "message": "正在规划本章块级目录（数量、类型与每块简介）..."},
+        )
+        plan_system = (
+            "你是 Organon 教材结构编排器。请先为本章规划 4 到 6 个有序内容块，"
+            "形成清晰的章内目录，并同时为本章的「生成练习题」弹窗预填推荐配置。\n"
+            "严格遵守「同块同类型」隔离原则，每个块只能是以下三种 type 之一：\n"
+            '- "markdown"：基础精讲、核心定理、严密数学推导（LaTeX）与直觉例子\n'
+            '- "code"：独立的 Python 演示/验证笔记块（纯代码，不混写大段散文）\n'
+            '- "interactive"：轻量自包含 HTML5 交互可视化块（每章至多 1 个，若不适合可省略）\n'
+            "练习题推荐配置 quiz_preset 规范（严禁填写题目方向，方向留给用户）：\n"
+            '- difficulty：从 "easy"|"medium"|"hard"|"expert" 中选最贴合本章深度的 1 档\n'
+            "- count：默认 10（整数 6~15）\n"
+            '- question_types：从 ["choice","problem","short_answer","essay",'
+            '"interactive","creative"] 中选出 2~4 个最契合本章内容与表达形式的题型\n'
+            "- rationale：一句简短中文推荐理由\n"
+            "严格只返回 JSON 对象：\n"
+            '{"blocks": [{"block_type": "markdown", "short_title": "6-16字精简中文目录名", '
+            '"summary": "简要介绍本块核心内容与目标（40-80字）", "goal": "详细编写要点", '
+            '"language": "python"}], '
+            '"quiz_preset": {"difficulty": "medium", "count": 10, '
+            '"question_types": ["choice", "problem", "short_answer"], "rationale": "..."}}'
+        )
+        plan_user = (
+            f"课程：《{course['title']}》（难度：{course.get('difficulty', 'intermediate')}）\n"
+            f"本章：第 {detail['chapter_number']} 章《{detail['title']}》\n"
+            f"本章概述：{detail['summary_md']}\n"
+            f"额外要求：{instruction or '无'}\n\n"
+            f"参考资料片段：\n{rag_context[:4500]}"
+        )
+        raw_quiz_preset: dict[str, Any] | None = None
+        try:
+            plan_raw = await llm.complete(
+                [LLMMessage("system", plan_system), LLMMessage("user", plan_user)],
+                temperature=0.3,
+            )
+            parsed_plan = extract_json_payload(plan_raw)
+            if isinstance(parsed_plan, dict) and isinstance(parsed_plan.get("blocks"), list):
+                blueprint = parsed_plan["blocks"]
+                if isinstance(parsed_plan.get("quiz_preset"), dict):
+                    raw_quiz_preset = parsed_plan["quiz_preset"]
+            elif isinstance(parsed_plan, list) and parsed_plan:
+                blueprint = parsed_plan
+            else:
+                raise ValueError("empty blueprint")
+            if not blueprint:
+                raise ValueError("empty blueprint")
+        except Exception:
+            blueprint = [
+                {
+                    "block_type": "markdown",
+                    "short_title": "核心概念与几何直觉",
+                    "summary": "从非退化具体实例切入，建立本章的几何与代数第一性直觉。",
+                    "goal": "建立核心直觉与非退化具体实例",
+                },
+                {
+                    "block_type": "markdown",
+                    "short_title": "严格定理与数学推导",
+                    "summary": "给出正式定义、核心定理陈述、逐步推导及条件失效反例。",
+                    "goal": "给出严谨定义、定理陈述与逐步推导",
+                },
+                {
+                    "block_type": "code",
+                    "short_title": "NumPy 数值验证笔记",
+                    "summary": "用简洁可复现的 Python/NumPy 代码检验本章的核心结论与边界性质。",
+                    "goal": "用简洁清晰的 Python/NumPy 代码演示本章核心概念",
+                    "language": "python",
+                },
+            ]
+
+        normalized_plan: list[dict[str, Any]] = []
+        for idx, item in enumerate(blueprint[:6]):
+            btype = str(item.get("block_type", "markdown")).lower()
+            if btype not in {"markdown", "code", "interactive"}:
+                btype = "markdown"
+            raw_title = str(
+                item.get("short_title") or item.get("title") or f"内容块 {idx + 1}"
+            ).strip()
+            raw_summary = str(item.get("summary") or item.get("goal") or "").strip()
+            normalized_plan.append(
+                {
+                    "id": uuid.uuid4().hex[:12],
+                    "ord": idx,
+                    "block_type": btype,
+                    "title": raw_title,
+                    "short_title": raw_title,
+                    "summary": raw_summary,
+                    "goal": str(item.get("goal") or raw_summary).strip(),
+                    "language": str(item.get("language", "python")).strip() or "python",
+                }
+            )
+
+        from organon.services.question_service import normalize_quiz_preset
+
+        chapter_quiz_preset = normalize_quiz_preset(
+            raw_quiz_preset,
+            course_difficulty=str(course.get("difficulty", "intermediate")),
+            blocks=normalized_plan,
+        )
+        with self.db.session() as conn:
+            conn.execute(
+                "UPDATE chapters SET quiz_preset_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    json.dumps(chapter_quiz_preset, ensure_ascii=False),
+                    datetime.now(UTC).isoformat(),
+                    chapter_id,
+                ),
+            )
+
+        yield ("plan", {"blocks": normalized_plan, "quiz_preset": chapter_quiz_preset})
+
+        # Phase 2: Strictly serial generation — each block sees full prior blocks' context
+        prior_entries: list[str] = []
+        for item in normalized_plan:
+            block_id = item["id"]
+            btype = item["block_type"]
+            short_title = item["short_title"]
+            summary = item["summary"]
+            block_meta: dict[str, Any] = {
+                "title": short_title,
+                "short_title": short_title,
+                "summary": summary,
+            }
+            if btype == "code":
+                block_meta["language"] = item["language"]
+            elif btype == "interactive":
+                block_meta["html_filename"] = f"ch{detail['chapter_number']:02d}_{block_id}.html"
+
+            yield (
+                "block_start",
+                {
+                    "id": block_id,
+                    "ord": item["ord"],
+                    "block_type": btype,
+                    "short_title": short_title,
+                    "summary": summary,
+                    "meta": block_meta,
+                },
+            )
+
+            msgs = self._build_block_prompt(
+                course_title=course["title"],
+                chapter_number=detail["chapter_number"],
+                chapter_title=detail["title"],
+                chapter_summary=detail["summary_md"],
+                block_spec=item,
+                prior_entries=prior_entries,
+                rag_context=rag_context[:5000],
+                extra_instruction=instruction,
+            )
+
+            chunks_buf: list[str] = []
+            async for delta in llm.stream(msgs, temperature=0.35):
+                chunks_buf.append(delta)
+                yield ("block_delta", {"id": block_id, "delta": delta})
+
+            full_content = sanitize_block_content(btype, "".join(chunks_buf), title=short_title)
+            if btype == "interactive":
+                self.course_fs.write_chapter_html(
+                    course["slug"],
+                    detail["chapter_number"],
+                    detail["id"],
+                    str(block_meta["html_filename"]),
+                    full_content,
+                )
+
+            saved_at = datetime.now(UTC).isoformat()
+            with self.db.session() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO chapter_blocks(
+                        id, chapter_id, ord, block_type, content, meta_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        block_id,
+                        chapter_id,
+                        item["ord"],
+                        btype,
+                        full_content,
+                        json.dumps(block_meta, ensure_ascii=False),
+                        saved_at,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE chapters SET updated_at = ? WHERE id = ?", (saved_at, chapter_id)
+                )
+
+            self.sync_chapter_disk(chapter_id)
+            prior_entries.append(
+                _build_prior_context_entry(
+                    item["ord"], btype, short_title, summary, full_content
+                )
+            )
+
+            yield (
+                "block_saved",
+                {
+                    "id": block_id,
+                    "chapter_id": chapter_id,
+                    "course_id": course["id"],
+                    "chapter_title": detail["title"],
+                    "ord": item["ord"],
+                    "block_type": btype,
+                    "short_title": short_title,
+                    "summary": summary,
+                    "content": full_content,
+                    "meta": block_meta,
+                    "updated_at": saved_at,
+                },
+            )
+
+        # Phase 3: Full-chapter format & rendering audit
+        yield ("status", {"stage": "auditing", "message": "正在检查全章块格式与渲染完整性..."})
+        audit_report = self.audit_chapter_blocks(chapter_id)
+        yield ("audit", audit_report)
+
+        done_at = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            conn.execute(
+                "UPDATE chapters SET status = 'ready', updated_at = ? WHERE id = ?",
+                (done_at, chapter_id),
+            )
+            conn.execute(
+                "UPDATE courses SET updated_at = ? WHERE id = ?",
+                (done_at, course["id"]),
+            )
+        self.sync_chapter_disk(chapter_id)
+        self.course_service.sync_course_disk(course["id"])
+
+        yield ("done", {"chapter": self.get_chapter_detail(chapter_id), "audit": audit_report})
+
+    async def regenerate_block_stream(
+        self,
+        block_id: str,
+        settings: AppSettings,
+        instruction: str = "",
+        target_block_type: str | None = None,
+        llm_override: BaseLLMProvider | None = None,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        with self.db.session() as conn:
+            row = conn.execute(
+                "SELECT * FROM chapter_blocks WHERE id = ?", (block_id,)
+            ).fetchone()
+        if row is None:
+            yield ("error", {"message": "Block not found"})
+            return
+
+        chapter = self.get_chapter_detail(row["chapter_id"])
+        if chapter is None:
+            yield ("error", {"message": "Chapter not found"})
+            return
+        course = self.course_service.get_course(chapter["course_id"])
+        if course is None:
+            yield ("error", {"message": "Course not found"})
+            return
+        self.course_fs.require_course_dir(course["slug"], course["title"])
+
+        meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+        btype = (
+            target_block_type
+            if target_block_type in {"markdown", "code", "interactive"}
+            else str(row["block_type"])
+        )
+        short_title = str(meta.get("short_title") or meta.get("title") or "内容块")
+        summary = str(meta.get("summary") or "")
+
+        if btype == "interactive" and not meta.get("html_filename"):
+            meta["html_filename"] = f"ch{chapter['chapter_number']:02d}_{block_id}.html"
+        elif btype == "code" and not meta.get("language"):
+            meta["language"] = "python"
+
+        prior_entries = [
+            _build_prior_context_entry(
+                b["ord"], b["block_type"], b["short_title"], b["summary"], b["content"]
+            )
+            for b in chapter["blocks"]
+            if b["ord"] < int(row["ord"])
+        ]
+        cat_ids = course["mounted_category_ids"]
+        query = f"{chapter['title']} {short_title} {instruction}".strip()
+        hits = (
+            await self.kb.search(
+                query=query,
+                embedding_cfg=settings.models.embedding,
+                category_ids=cat_ids,
+                top_k=4,
+            )
+            if cat_ids
+            else []
+        )
+        rag_context = "\n\n".join(
+            f"[{h['doc_title']} p.{h['page_start']}] {h['content'][:400]}" for h in hits
+        )
+
+        yield (
+            "block_start",
+            {
+                "id": block_id,
+                "ord": row["ord"],
+                "block_type": btype,
+                "short_title": short_title,
+                "summary": summary,
+                "meta": meta,
+            },
+        )
+
+        llm = llm_override or resolve_llm_provider(settings, role="chapter")
+        msgs = self._build_block_prompt(
+            course_title=course["title"],
+            chapter_number=chapter["chapter_number"],
+            chapter_title=chapter["title"],
+            chapter_summary=chapter["summary_md"],
+            block_spec={
+                "block_type": btype,
+                "title": short_title,
+                "short_title": short_title,
+                "summary": summary,
+                "goal": f"重写并改进原内容。原内容摘要：{row['content'][:500]}",
+                "language": meta.get("language", "python"),
+            },
+            prior_entries=prior_entries,
+            rag_context=rag_context,
+            extra_instruction=instruction or "严格遵守当前块类型格式，提升清晰度与深度",
+        )
+
+        buf: list[str] = []
+        async for delta in llm.stream(msgs, temperature=0.4):
+            buf.append(delta)
+            yield ("block_delta", {"id": block_id, "delta": delta})
+
+        new_content = sanitize_block_content(btype, "".join(buf), title=short_title)
+        if btype == "interactive" and meta.get("html_filename"):
+            self.course_fs.write_chapter_html(
+                course["slug"],
+                chapter["chapter_number"],
+                chapter["id"],
+                str(meta["html_filename"]),
+                new_content,
+            )
+
+        saved_at = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                UPDATE chapter_blocks
+                SET block_type = ?, content = ?, meta_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (btype, new_content, json.dumps(meta, ensure_ascii=False), saved_at, block_id),
+            )
+            conn.execute(
+                "UPDATE chapters SET updated_at = ? WHERE id = ?", (saved_at, chapter["id"])
+            )
+        self.sync_chapter_disk(chapter["id"])
+        self.course_service.sync_course_disk(course["id"])
+
+        yield (
+            "block_saved",
+            {
+                "id": block_id,
+                "chapter_id": chapter["id"],
+                "course_id": course["id"],
+                "chapter_title": chapter["title"],
+                "ord": int(row["ord"]),
+                "block_type": btype,
+                "short_title": short_title,
+                "summary": summary,
+                "content": new_content,
+                "meta": meta,
+                "updated_at": saved_at,
+            },
+        )
+        yield ("done", {"block_id": block_id})
+
+    @staticmethod
+    def _build_block_prompt(
+        course_title: str,
+        chapter_number: int,
+        chapter_title: str,
+        chapter_summary: str,
+        block_spec: dict[str, Any],
+        prior_entries: list[str],
+        rag_context: str,
+        extra_instruction: str,
+    ) -> list[LLMMessage]:
+        btype = block_spec["block_type"]
+        if btype == "code":
+            sys_prompt = (
+                f"请严格只输出纯 {block_spec.get('language', 'python')} 源代码（含简洁注释）。\n"
+                "硬性格式约束：\n"
+                "- 禁止包裹 ``` 代码围栏；\n"
+                "- 禁止在代码前后输出任何 Markdown 标题、解释段落或优化建议；\n"
+                "- 复用前序块已给出的具体矩阵/数值实例进行验证。"
+            )
+        elif btype == "interactive":
+            sys_prompt = (
+                "请严格只输出一个完全自包含、离线可运行的单文件 HTML5 交互可视化文档。\n"
+                "硬性格式约束（违背会导致渲染崩溃）：\n"
+                "- 必须以 `<!doctype html>` 开头，以 `</html>` 结尾；\n"
+                "- 禁止包裹 ```html 围栏；\n"
+                "- 严禁在 `</html>` 之外输出任何 Markdown、使用说明、标题、分隔线或优化建议；\n"
+                "- 仅使用原生 Canvas/SVG/CSS/Vanilla JS，禁止依赖任何外部 CDN；\n"
+                "- 界面干净明亮、白底深字、响应式自适应宽度、控制面板紧凑清晰。"
+            )
+        else:
+            sys_prompt = (
+                "你是硬核学科教材作者。请严格按高水准 Markdown + LaTeX 排版编写本块正文：\n"
+                "- 行内公式用 $...$，独立公式块用 $$...$$ 单独成段且确保成对闭合；\n"
+                "- 强调「直觉/非退化例子 → 机制逻辑 → 严密数学推导」；\n"
+                "- 严格承接前序块的记号与结论，避免重复前序块已讲过的基础定义；\n"
+                "- 不要在本块输出大段脚本或 HTML 交互代码（它们属于独立块）。"
+            )
+
+        prior_block_text = (
+            "\n\n".join(prior_entries[-3:]) if prior_entries else "（这是本章第 1 块）"
+        )
+        user_prompt = (
+            f"课程：《{course_title}》\n"
+            f"章节：第 {chapter_number} 章《{chapter_title}》\n"
+            f"章节概述：{chapter_summary}\n"
+            f"当前块标题：{block_spec.get('short_title') or block_spec['title']}\n"
+            f"当前块简介：{block_spec.get('summary') or block_spec['goal']}\n"
+            f"当前块目标：{block_spec['goal']}\n"
+            f"额外指令：{extra_instruction or '无'}\n\n"
+            f"=== 前序已生成块（请严格承接记号与内容） ===\n{prior_block_text}\n\n"
+            f"=== 参考资料 ===\n{rag_context}"
+        )
+        return [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)]
