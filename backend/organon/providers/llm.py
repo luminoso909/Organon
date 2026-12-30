@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 import httpx
 from openai import AsyncOpenAI
 
@@ -97,6 +100,39 @@ def _format_cli_prompt(messages: list[LLMMessage]) -> str:
         else:
             parts.append(f"[USER]\n{m.content}")
     return "\n\n".join(parts)
+
+
+async def _stop_cli(proc: asyncio.subprocess.Process, *tasks: asyncio.Task) -> None:
+    """Reap the entire invocation even when the SSE request is cancelled."""
+    with anyio.CancelScope(shield=True):
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            elif proc.returncode is None:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await proc.communicate()
+
+
+async def _drain_stderr(reader: asyncio.StreamReader) -> bytes:
+    preview = bytearray()
+    while data := await reader.read(8192):
+        preview.extend(data[: 4096 - len(preview)])
+    return bytes(preview)
+
+
+async def _send_prompt(writer: asyncio.StreamWriter, prompt: bytes) -> None:
+    try:
+        writer.write(prompt)
+        await writer.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        writer.close()
 
 
 class NativeCLIAgentProvider(BaseLLMProvider):
@@ -197,20 +233,19 @@ class NativeCLIAgentProvider(BaseLLMProvider):
                 ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
             try:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(input=stdin_bytes), timeout=self.timeout_seconds
                 )
-            except TimeoutError as exc:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
-                raise RuntimeError(
-                    f"CLI「{self.cli_command}」调用超时（>{int(self.timeout_seconds)}s）"
-                ) from exc
+            except BaseException as exc:
+                await _stop_cli(proc)
+                if isinstance(exc, TimeoutError):
+                    raise RuntimeError(
+                        f"CLI「{self.cli_command}」调用超时（>{self.timeout_seconds}s）"
+                    ) from exc
+                raise
             out = ""
             if codex_tmp is not None and codex_tmp.is_file():
                 out = codex_tmp.read_text(encoding="utf-8", errors="replace").strip()
@@ -250,6 +285,7 @@ class NativeCLIAgentProvider(BaseLLMProvider):
             return
 
         prompt = _format_cli_prompt(messages)
+        emitted = False
         try:
             args, stdin_bytes = self._build_invocation(prompt)
             proc = await asyncio.create_subprocess_exec(
@@ -261,32 +297,39 @@ class NativeCLIAgentProvider(BaseLLMProvider):
                 ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
-            if stdin_bytes is not None and proc.stdin is not None:
-                proc.stdin.write(stdin_bytes)
-                await proc.stdin.drain()
-                proc.stdin.close()
-
-            emitted = False
-            assert proc.stdout is not None
-            while True:
-                raw_chunk = await asyncio.wait_for(
-                    proc.stdout.read(256), timeout=self.timeout_seconds
-                )
-                if not raw_chunk:
-                    break
-                text = raw_chunk.decode("utf-8", errors="replace")
-                if text:
-                    emitted = True
-                    yield text
-
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-            rc = await proc.wait()
-            if rc != 0 and not emitted:
-                err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() or f"exit {rc}"
+            assert proc.stdout is not None and proc.stderr is not None
+            stderr = asyncio.create_task(_drain_stderr(proc.stderr))
+            tasks = [stderr]
+            if proc.stdin is not None and stdin_bytes is not None:
+                tasks.append(asyncio.create_task(_send_prompt(proc.stdin, stdin_bytes)))
+            deadline = asyncio.get_running_loop().time() + self.timeout_seconds
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            try:
+                while True:
+                    # Never keep a timeout context active across a consumer's yield.
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await proc.stdout.read(4096)
+                    text = decoder.decode(chunk, final=not chunk)
+                    if text:
+                        emitted = True
+                        yield text
+                    if not chunk:
+                        break
+                async with asyncio.timeout_at(deadline):
+                    rc = await proc.wait()
+                    await asyncio.gather(*tasks)
+            except BaseException as exc:
+                await _stop_cli(proc, *tasks)
+                if isinstance(exc, TimeoutError):
+                    raise RuntimeError(f"CLI「{self.cli_command}」调用超时") from exc
+                raise
+            if rc != 0:
+                err_msg = stderr.result().decode("utf-8", errors="replace").strip() or f"exit {rc}"
                 raise RuntimeError(f"CLI「{self.cli_command}」执行失败：{err_msg[:300]}")
         except Exception as exc:
-            if self.fallback is not None:
+            if self.fallback is not None and not emitted:
                 logger.warning(
                     "CLI '%s' stream failed (%s); falling back to Direct API.",
                     self.cli_command,
@@ -299,10 +342,10 @@ class NativeCLIAgentProvider(BaseLLMProvider):
 
 
 def _find_provider(settings: AppSettings, provider_id: str) -> APIProviderConfig:
-    return next(
-        (p for p in settings.models.providers if p.id == provider_id),
-        settings.models.providers[0],
-    )
+    provider = next((p for p in settings.models.providers if p.id == provider_id), None)
+    if provider is None or not provider.enabled:
+        raise RuntimeError(f"模型供应商「{provider_id}」不存在或已禁用，请重新选择")
+    return provider
 
 
 def _try_build_direct_fallback(
@@ -370,9 +413,9 @@ def resolve_llm_provider(settings: AppSettings, role: TaskRole) -> BaseLLMProvid
 def extract_json_payload(text: str) -> Any:
     """Extract JSON object or array from an LLM response (handling markdown fences)."""
     cleaned = text.strip()
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
-    if fence:
-        cleaned = fence.group(1).strip()
+    # Markdown fences inside a JSON string belong to the generated content.
+    if cleaned.startswith("```"):
+        cleaned = cleaned.removeprefix("```").removeprefix("json").strip()
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:

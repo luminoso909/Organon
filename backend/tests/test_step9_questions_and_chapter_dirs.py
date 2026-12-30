@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -379,3 +380,217 @@ async def test_multi_round_questions_review_and_dynamic_round_compaction(
     idea_blk = next(b for b in updated["blocks"] if b["type"] == "idea")
     assert "秩-零化度" in idea_blk["content"]
     assert os.path.isfile(q_svc.question_dir(first_id) / "question.json")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rounds_and_review_edits(tmp_path: Path) -> None:
+    state = create_app(tmp_path, enable_watcher=False).state
+    svc = state.question_service
+    cid = state.course_service.create_course("测试")["id"]
+    with state.db.session() as conn:
+        conn.execute(
+            "INSERT INTO chapters(id,course_id,chapter_number,title,updated_at) "
+            "VALUES('ch',?,1,'代数','2026-12-30')", (cid,)
+        )
+
+    def generate():
+        return svc.generate_chapter_questions_stream(
+            "ch", AppSettings(), count=2, question_types=["problem"],
+            llm_override=FakeQuizAndChapterLLM(),
+        )
+
+    async def until(stream, event):
+        async for name, data in stream:
+            if name == event:
+                return data
+        pytest.fail(f"missing {event}")
+
+    async for _ in generate():
+        pass
+    left, right = generate(), generate()
+    await until(left, "plan")
+    await until(right, "plan")
+    q = (await until(left, "question_saved"))["question"]
+    assert (await until(right, "question_saved"))["question"]["round_number"] == 3
+    # A failed compaction must roll back the deletion in the same transaction.
+    with state.db.session() as conn:
+        conn.execute(
+            "CREATE TRIGGER stop_repack BEFORE UPDATE OF round_number ON question_units "
+            "BEGIN SELECT RAISE(ABORT, 'repack failed'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="repack failed"):
+        svc.delete_round("ch", 1)
+    assert len(svc.list_questions(chapter_id="ch", round_number=1)) == 2
+    with state.db.session() as conn:
+        conn.execute("DROP TRIGGER stop_repack")
+    svc.delete_round("ch", 1)
+    svc.update_question(q["id"], idea_md="我的思路")
+    left_done = await until(left, "done")
+    right_done = await until(right, "done")
+    assert (left_done["round_number"], right_done["round_number"]) == (1, 2)
+    for number, result in enumerate((left_done, right_done), 1):
+        assert result["count"] == 2
+        for item in result["questions"]:
+            disk = read_json(svc.question_dir(item["id"]) / "question.json")
+            assert item["round_number"] == disk["round_number"] == number
+    corrected = svc.get_question(q["id"])
+    assert corrected["review"]["auto_fixed"] and not corrected["review"]["verified"]
+    assert any(b["content"] == "我的思路" for b in corrected["blocks"])
+    approved = next(x for x in left_done["questions"] if x["review"]["verified"])
+    qid = approved["id"]
+    assert svc.update_question(qid, idea_md="新笔记")["review"]["verified"]
+    assert not svc.update_question(qid, stem_md="修改题干")["review"]["verified"]
+    await svc._verify_question_batch(FakeQuizAndChapterLLM(), [approved])
+    edited = svc.get_question(qid)
+    assert not edited["review"]["verified"]
+    assert any(b["content"] == "修改题干" for b in edited["blocks"])
+
+    class Reviewer:
+        async def complete(self, *args, **kwargs):
+            if self.response is None:
+                raise TimeoutError
+            return json.dumps(self.response)
+
+    yes = {"id": qid, "ok": True}
+    for response in (None, [], [{"id": qid, "ok": False}], [yes, yes], [{"id": qid}]):
+        reviewer = Reviewer()
+        reviewer.response = response
+        await svc._verify_question_batch(reviewer, [edited])
+        review = svc.get_question(qid)["review"]
+        assert review["verified"] is False
+        assert "已通过" not in review["notes"]
+    await left.aclose()
+    await right.aclose()
+    numbers = {item["id"]: item["round_number"] for item in svc.list_questions()}
+    with state.db.session() as conn:
+        conn.execute("DELETE FROM question_units")
+    assert svc.refresh_from_disk()["imported_count"] == 4
+    assert {item["id"]: item["round_number"] for item in svc.list_questions()} == numbers
+    svc.questions_dir = tmp_path / "empty"
+    assert svc.refresh_from_disk(prune_missing=False)["removed_count"] == 0
+    assert len(svc.list_questions()) == 4
+    assert svc.refresh_from_disk()["removed_count"] == 4
+
+
+def test_same_filename_is_chapter_scoped(tmp_path: Path) -> None:
+    fs = CourseFS(tmp_path)
+    first = fs.write_chapter_html("course", 1, "a", "demo.html", "first")
+    second = fs.write_chapter_html("course", 2, "b", "demo.html", "second")
+    assert fs.read_html("course", "demo.html") is None
+    assert fs.read_html("course", "demo.html", 2, "b") == "second"
+    fs.delete_html("course", "demo.html", chapter_number=1, chapter_id="a")
+    assert not first.exists() and second.exists()
+    assert fs.read_html("course", "demo.html", 1, "a") is None
+
+
+def test_external_question_edit_cleanup_and_export(tmp_path: Path) -> None:
+    app = create_app(tmp_path, enable_watcher=False)
+    svc = app.state.question_service
+    cid = app.state.course_service.create_course("测试")["id"]
+    client = TestClient(app)
+    folder = svc.question_dir("abc")
+    path = folder / "question.json"
+    folder.mkdir()
+    data = {
+        "id": "abc", "title": "题目", "course_id": cid, "review": {"verified": True},
+        "blocks": [
+            {"type": "stem", "content": "原题"},
+            {"type": "idea", "content": "思路"},
+            {"type": "interactive", "content": "<html>chart</html>"},
+        ],
+    }
+    path.write_text(json.dumps(data))
+    assert svc.sync_question_file(path) == (True, None)
+    assert (folder / "interactive.html").exists()
+    data["blocks"] = [{"type": "stem", "content": "外部修改"}]
+    path.write_text(json.dumps(data))
+    result = client.post("/api/questions/refresh").json()
+    assert result["updated_count"] == 1
+    assert svc.sync_question_file(path) is None
+    updated = result["questions"][0]
+    assert [b["content"] for b in updated["blocks"]] == ["外部修改", "思路"]
+    assert updated["review"]["verified"] is False
+    assert not (folder / "interactive.html").exists()
+    assert client.get("/api/questions/abc/html").status_code == 404
+    svc.update_question("abc", interactive_html="<html>replacement</html>")
+    assert (folder / "interactive.html").exists()
+    svc.update_question("abc", interactive_html="")
+    assert not (folder / "interactive.html").exists()
+    assert svc.get_question_html("abc") is None
+    assert client.post(
+        "/api/questions/export", json={"scope": "selected", "question_ids": []}
+    ).status_code == 422
+    path.write_text('{"id": "abc",')
+    assert not svc.sync_question_file(path)
+    assert any(b["content"] == "思路" for b in svc.get_question("abc")["blocks"])
+    assert client.delete(f"/api/courses/{cid}").is_success
+    assert not folder.exists()
+
+
+@pytest.mark.asyncio
+async def test_replace_specific_round_atomically(tmp_path: Path) -> None:
+    app = create_app(data_dir=tmp_path, enable_watcher=False)
+    course_svc = app.state.course_service
+    q_svc = app.state.question_service
+    settings = AppSettings()
+
+    c = course_svc.create_course("Matrix Analysis", "Linear algebra")
+    with app.state.db.session() as conn:
+        conn.execute(
+            "INSERT INTO chapters(id, course_id, chapter_number, title, summary_md, status, "
+            "updated_at) VALUES ('ch_rep', ?, 1, 'SVD', 'Singular value decomposition', 'ready', "
+            "'2026-01-01')",
+            (c["id"],),
+        )
+
+    llm = FakeQuizAndChapterLLM()
+    async for _ in q_svc.generate_chapter_questions_stream(
+        chapter_id="ch_rep",
+        settings=settings,
+        difficulty_tier="easy",
+        count=2,
+        question_types=["choice", "problem"],
+        llm_override=llm,
+    ):
+        pass
+    async for _ in q_svc.generate_chapter_questions_stream(
+        chapter_id="ch_rep",
+        settings=settings,
+        difficulty_tier="medium",
+        count=1,
+        question_types=["short_answer"],
+        llm_override=llm,
+    ):
+        pass
+
+    r1_before = q_svc.list_questions(chapter_id="ch_rep", round_number=1)
+    r2_before = q_svc.list_questions(chapter_id="ch_rep", round_number=2)
+    assert len(r1_before) == 2 and len(r2_before) == 1
+    old_r1_ids = {q["id"] for q in r1_before}
+    old_r1_folders = [q_svc.question_dir(qid) for qid in old_r1_ids]
+    assert all(p.is_dir() for p in old_r1_folders)
+
+    # Replace round 1 in-place while preserving round 2
+    done_payload = None
+    async for evt, data in q_svc.generate_chapter_questions_stream(
+        chapter_id="ch_rep",
+        settings=settings,
+        difficulty_tier="hard",
+        count=2,
+        question_types=["problem", "essay"],
+        replace_round_number=1,
+        llm_override=llm,
+    ):
+        if evt == "done":
+            done_payload = data
+
+    assert done_payload is not None
+    assert done_payload["round_number"] == 1
+    r1_after = q_svc.list_questions(chapter_id="ch_rep", round_number=1)
+    r2_after = q_svc.list_questions(chapter_id="ch_rep", round_number=2)
+    assert len(r1_after) == 2
+    assert {q["id"] for q in r1_after}.isdisjoint(old_r1_ids)
+    assert [q["id"] for q in r2_after] == [q["id"] for q in r2_before]
+    assert all(not p.exists() for p in old_r1_folders)
+    assert [r["round_number"] for r in q_svc.get_chapter_rounds_summary("ch_rep")] == [1, 2]
+

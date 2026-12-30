@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -167,6 +168,49 @@ def normalize_quiz_preset(
     }
 
 
+def _review_input(q: dict[str, Any]) -> dict[str, Any]:
+    """Only authored content affects verification. Notes and practice state are independent."""
+    return {
+        "id": q["id"], "title": q["title"], "question_type": q["question_type"],
+        "difficulty": q["difficulty"],
+        **{
+            key: next((b["content"] for b in q["blocks"] if b.get("type") == kind), "")
+            for kind, key in (("stem", "stem_md"), ("answer", "answer_md"),
+                              ("interactive", "interactive_html"))
+        },
+    }
+
+
+def _round_number(
+    conn: sqlite3.Connection,
+    chapter_id: str,
+    round_id: str,
+    *,
+    first: bool = True,
+    imported: int | None = None,
+) -> int:
+    # Allocate on first INSERT. Later inserts follow the same batch across compactions.
+    row = conn.execute(
+        "SELECT round_number FROM question_units WHERE chapter_id = ? "
+        "AND json_extract(extra_meta_json, '$.round_id') = ? LIMIT 1",
+        (chapter_id, round_id),
+    ).fetchone()
+    if row:
+        return int(row[0])
+    if not first:
+        raise ValueError("本轮习题已删除，已停止继续写入")
+    # Restoring a library scans random question IDs, not rounds in chronological order.
+    if imported and not conn.execute(
+        "SELECT 1 FROM question_units WHERE chapter_id=? AND round_number=? LIMIT 1",
+        (chapter_id, imported),
+    ).fetchone():
+        return imported
+    return conn.execute(
+        "SELECT COALESCE(MAX(round_number), 0) + 1 FROM question_units WHERE chapter_id = ?",
+        (chapter_id,),
+    ).fetchone()[0]
+
+
 class QuestionService:
     def __init__(
         self,
@@ -183,6 +227,7 @@ class QuestionService:
         self.course_fs = course_fs
         self.kb = kb
         self.course_service = course_service
+        course_service.remove_question_files = self.remove_question_disk
         self.chapter_service = chapter_service
 
     # ---------- Disk Persistence Helpers ----------
@@ -265,11 +310,13 @@ class QuestionService:
         inter_blk = next((b for b in item["blocks"] if b.get("type") == "interactive"), None)
         if inter_blk and str(inter_blk.get("content", "")).strip():
             atomic_write_text(q_dir / "interactive.html", str(inter_blk["content"]))
+        else:
+            (q_dir / "interactive.html").unlink(missing_ok=True)
         payload = {k: v for k, v in item.items() if k not in {"local_path", "folder_exists"}}
         atomic_write_json(q_dir / "question.json", payload)
         return q_dir
 
-    def _remove_question_disk(self, question_id: str, course_slug: str | None = None) -> None:
+    def remove_question_disk(self, question_id: str, course_slug: str | None = None) -> None:
         q_name = ascii_question_folder(question_id)
         q_dir = self.questions_dir / q_name
         if q_dir.is_dir():
@@ -281,48 +328,41 @@ class QuestionService:
             c_dir = self.course_fs.course_dir(course_slug) / "questions" / q_name
             if c_dir.is_dir():
                 shutil.rmtree(c_dir, ignore_errors=True)
+            c_dir.with_suffix(".json").unlink(missing_ok=True)
 
     # ---------- Dynamic Contiguous Round Compaction ----------
 
     def compact_chapter_rounds(self, chapter_id: str) -> dict[int, int]:
-        """Re-pack remaining distinct round_number values in a chapter strictly to 1..K."""
-        if not chapter_id:
-            return {}
         with self.db.session() as conn:
-            distinct_rows = conn.execute(
-                """
-                SELECT DISTINCT round_number
-                FROM question_units
-                WHERE chapter_id = ?
-                ORDER BY round_number ASC
-                """,
-                (chapter_id,),
-            ).fetchall()
-        existing = [int(r["round_number"]) for r in distinct_rows]
-        mapping = {old_r: new_r for new_r, old_r in enumerate(existing, start=1)}
-        if all(k == v for k, v in mapping.items()):
-            return mapping
-
-        now = datetime.now(UTC).isoformat()
-        updated_ids: list[str] = []
-        with self.db.session() as conn:
-            rows = conn.execute(
-                "SELECT id, round_number FROM question_units WHERE chapter_id = ?",
-                (chapter_id,),
-            ).fetchall()
-            for r in rows:
-                old_r = int(r["round_number"])
-                new_r = mapping[old_r]
-                if new_r != old_r:
-                    conn.execute(
-                        "UPDATE question_units SET round_number = ?, updated_at = ? WHERE id = ?",
-                        (new_r, now, r["id"]),
-                    )
-                    updated_ids.append(str(r["id"]))
-
-        for qid in updated_ids:
+            conn.execute("BEGIN IMMEDIATE")
+            mapping, changed = self._compact_rounds(conn, chapter_id)
+        for qid in changed:
             self._sync_question_disk(qid)
         return mapping
+
+    @staticmethod
+    def _compact_rounds(
+        conn: sqlite3.Connection, chapter_id: str
+    ) -> tuple[dict[int, int], list[str]]:
+        if not chapter_id:
+            return {}, []
+        rows = conn.execute(
+            "SELECT id, round_number FROM question_units WHERE chapter_id=? ORDER BY round_number",
+            (chapter_id,),
+        ).fetchall()
+        mapping: dict[int, int] = {}
+        changed = []
+        now = datetime.now(UTC).isoformat()
+        for row in rows:
+            old = row["round_number"]
+            new = mapping.setdefault(old, len(mapping) + 1)
+            if old != new:
+                conn.execute(
+                    "UPDATE question_units SET round_number=?, updated_at=? WHERE id=?",
+                    (new, now, row["id"]),
+                )
+                changed.append(row["id"])
+        return mapping, changed
 
     def get_chapter_rounds_summary(self, chapter_id: str) -> list[dict[str, Any]]:
         with self.db.session() as conn:
@@ -430,10 +470,6 @@ class QuestionService:
         return self._format_row(row)
 
     def get_question_html(self, question_id: str) -> str | None:
-        q_dir = self.question_dir(question_id)
-        html_path = q_dir / "interactive.html"
-        if html_path.is_file():
-            return html_path.read_text(encoding="utf-8")
         item = self.get_question(question_id)
         if item is None:
             return None
@@ -514,16 +550,21 @@ class QuestionService:
             else:
                 blocks = [b for b in blocks if b.get("type") != "interactive"]
 
+        edited = dict(existing, title=next_title, difficulty=next_diff,
+                      question_type=next_qtype, blocks=blocks)
+        invalidate = _review_input(existing) != _review_input(edited)
         now = datetime.now(UTC).isoformat()
         with self.db.session() as conn:
             conn.execute(
                 """
                 UPDATE question_units
-                SET title = ?, difficulty = ?, question_type = ?, knowledge_points_json = ?,
+                SET review_json = CASE WHEN ? THEN '{"verified":false}' ELSE review_json END,
+                    title = ?, difficulty = ?, question_type = ?, knowledge_points_json = ?,
                     status = ?, flagged = ?, answer_revealed = ?, blocks_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
+                    invalidate,
                     next_title,
                     next_diff,
                     next_qtype,
@@ -620,7 +661,12 @@ class QuestionService:
             prior_titles=siblings,
         )
 
-        # Preserve user's existing idea block if any
+        latest = self.get_question(question_id)
+        if latest is None:
+            return None
+        if _review_input(latest) != _review_input(existing):
+            raise ValueError("生成期间原题已修改，已保留手动编辑")
+        existing = latest
         existing_idea = next(
             (str(b.get("content", "")) for b in existing["blocks"] if b.get("type") == "idea"),
             "",
@@ -653,7 +699,7 @@ class QuestionService:
                 UPDATE question_units
                 SET title = ?, difficulty = ?, question_type = ?,
                     knowledge_points_json = ?, extra_meta_json = ?,
-                    blocks_json = ?, updated_at = ?
+                    blocks_json = ?, review_json = '{"verified":false}', updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -698,8 +744,10 @@ class QuestionService:
             items = self.list_questions(chapter_id=chapter_id, round_number=int(round_number))
         elif scope == "chapter" and chapter_id:
             items = self.list_questions(chapter_id=chapter_id)
-        else:
+        elif scope == "all":
             items = self.list_questions(course_id=course_id)
+        else:
+            raise ValueError("导出范围缺少对应的题目、章节或轮次")
 
         exported_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
         type_zh = {
@@ -818,6 +866,7 @@ class QuestionService:
 
     def delete_question(self, question_id: str) -> dict[str, Any] | None:
         with self.db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT q.id, q.chapter_id, c.slug AS course_slug
@@ -833,8 +882,10 @@ class QuestionService:
             course_slug = str(row["course_slug"] or "") or None
             conn.execute("DELETE FROM question_units WHERE id = ?", (question_id,))
 
-        self._remove_question_disk(question_id, course_slug=course_slug)
-        round_mapping = self.compact_chapter_rounds(chapter_id) if chapter_id else {}
+            round_mapping, changed = self._compact_rounds(conn, chapter_id)
+        self.remove_question_disk(question_id, course_slug=course_slug)
+        for qid in changed:
+            self._sync_question_disk(qid)
         return {
             "deleted": True,
             "chapter_id": chapter_id,
@@ -844,6 +895,7 @@ class QuestionService:
 
     def delete_round(self, chapter_id: str, round_number: int) -> dict[str, Any]:
         with self.db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
                 SELECT q.id, c.slug AS course_slug
@@ -860,10 +912,11 @@ class QuestionService:
                     (chapter_id, int(round_number)),
                 )
 
+            round_mapping, changed = self._compact_rounds(conn, chapter_id)
         for qid, c_slug in deleted_ids:
-            self._remove_question_disk(qid, course_slug=c_slug)
-
-        round_mapping = self.compact_chapter_rounds(chapter_id)
+            self.remove_question_disk(qid, course_slug=c_slug)
+        for qid in changed:
+            self._sync_question_disk(qid)
         return {
             "deleted_count": len(deleted_ids),
             "chapter_id": chapter_id,
@@ -871,24 +924,33 @@ class QuestionService:
             "rounds": self.get_chapter_rounds_summary(chapter_id),
         }
 
-    def refresh_from_disk(self) -> dict[str, Any]:
+    def refresh_from_disk(self, *, prune_missing: bool = True) -> dict[str, Any]:
         """Scan global questions_dir & course-local questions/ to sync SQLite + compact rounds."""
         self.questions_dir.mkdir(parents=True, exist_ok=True)
         removed = 0
         imported = 0
-        touched_chapters: set[str] = set()
-        now = datetime.now(UTC).isoformat()
-
-        with self.db.session() as conn:
-            existing_rows = conn.execute("SELECT id, chapter_id FROM question_units").fetchall()
-        for row in existing_rows:
-            qid = str(row["id"])
-            if self.find_question_folder(qid) is None:
+        updated = 0
+        if prune_missing:
+            with self.db.session() as conn:
+                rows = conn.execute("SELECT id, updated_at FROM question_units").fetchall()
+            missing = [r for r in rows if self.find_question_folder(r["id"]) is None]
+            if missing:
                 with self.db.session() as conn:
-                    conn.execute("DELETE FROM question_units WHERE id = ?", (qid,))
-                removed += 1
-                if row["chapter_id"]:
-                    touched_chapters.add(str(row["chapter_id"]))
+                    conn.execute("BEGIN IMMEDIATE")
+                    affected = set()
+                    for r in missing:
+                        gone = conn.execute(
+                            "DELETE FROM question_units WHERE id=? AND updated_at=? "
+                            "RETURNING chapter_id", (r["id"], r["updated_at"]),
+                        ).fetchone()
+                        if gone:
+                            affected.add(gone[0])
+                            removed += 1
+                    changed = [
+                        qid for ch in affected if ch for qid in self._compact_rounds(conn, ch)[1]
+                    ]
+                for qid in changed:
+                    self._sync_question_disk(qid)
 
         candidate_files: list[Path] = []
         candidate_files.extend(sorted(self.questions_dir.glob("q_*/question.json")))
@@ -900,63 +962,127 @@ class QuestionService:
                     candidate_files.extend(sorted(q_root.glob("q_*/question.json")))
                     candidate_files.extend(sorted(q_root.glob("q_*.json")))
 
-        for q_file in candidate_files:
-            try:
-                data = read_json(q_file)
-            except Exception:
-                continue
-            if not isinstance(data, dict) or not data.get("id") or not data.get("course_id"):
-                continue
-            qid = str(data["id"])
-            cid = str(data["course_id"])
-            with self.db.session() as conn:
-                if conn.execute("SELECT id FROM courses WHERE id = ?", (cid,)).fetchone() is None:
-                    continue
-                if (
-                    conn.execute("SELECT id FROM question_units WHERE id = ?", (qid,)).fetchone()
-                    is None
-                ):
-                    conn.execute(
-                        """
-                        INSERT INTO question_units(
-                            id, course_id, chapter_id, chapter_number, round_number,
-                            question_type, title, difficulty, status, flagged,
-                            answer_revealed, knowledge_points_json, extra_meta_json,
-                            blocks_json, review_json, updated_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            qid,
-                            cid,
-                            data.get("chapter_id"),
-                            int(data.get("chapter_number", 0)),
-                            max(1, int(data.get("round_number", 1))),
-                            str(data.get("question_type", "problem")),
-                            str(data.get("title", "")),
-                            str(data.get("difficulty", "medium")),
-                            str(data.get("status", "todo")),
-                            1 if data.get("flagged") else 0,
-                            1 if data.get("answer_revealed") else 0,
-                            json.dumps(data.get("knowledge_points", []), ensure_ascii=False),
-                            json.dumps(data.get("extra_meta", {}), ensure_ascii=False),
-                            json.dumps(data.get("blocks", []), ensure_ascii=False),
-                            json.dumps(data.get("review", {}), ensure_ascii=False),
-                            str(data.get("updated_at") or now),
-                        ),
-                    )
-                    imported += 1
-                    if data.get("chapter_id"):
-                        touched_chapters.add(str(data["chapter_id"]))
-
-        for ch_id in touched_chapters:
-            self.compact_chapter_rounds(ch_id)
-
+        touched = set()
+        for path in candidate_files:
+            result = self.sync_question_file(path)
+            if result:
+                created, chapter_id = result
+                imported += int(created)
+                updated += int(not created)
+                if created and chapter_id:
+                    touched.add(chapter_id)
+        for chapter_id in touched:
+            self.compact_chapter_rounds(chapter_id)
         return {
             "questions": self.list_questions(),
             "removed_count": removed,
             "imported_count": imported,
+            "updated_count": updated,
         }
+
+    def sync_question_file(self, path: Path) -> tuple[bool, str | None] | None:
+        """Import a single complete question. Ignore partial files and our own unchanged writes."""
+        with self.db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                data = read_json(path)
+            except (OSError, ValueError):
+                return None
+            if not isinstance(data, dict) or not data.get("id") or not data.get("course_id"):
+                return None
+            qid, cid = str(data["id"]), str(data["course_id"])
+            course = conn.execute("SELECT slug FROM courses WHERE id=?", (cid,)).fetchone()
+            if not course:
+                return None
+            name = ascii_question_folder(qid)
+            roots = [self.questions_dir, self.course_fs.course_dir(course["slug"]) / "questions"]
+            candidates = [p for root in roots for p in (
+                root / name / "question.json", root / f"{name}.json"
+            )]
+            if next((p for p in candidates if p.is_file()), None) != path or path.is_symlink():
+                return None
+            blocks = data.get("blocks")
+            if not isinstance(blocks, list) or not blocks or any(
+                not isinstance(b, dict) or not isinstance(b.get("content"), str)
+                or b.get("type") not in ("stem", "answer", "interactive", "idea")
+                for b in blocks
+            ):
+                return None
+            kinds = {b["type"] for b in blocks}
+            if "stem" not in kinds or len(kinds) != len(blocks):
+                return None
+            row = conn.execute("SELECT * FROM question_units WHERE id=?", (qid,)).fetchone()
+            old = self._format_row(row) if row else {}
+            chapter_id = data.get("chapter_id", old.get("chapter_id"))
+            if row and (cid != row["course_id"] or chapter_id != row["chapter_id"]):
+                return None
+            if chapter_id and (not isinstance(chapter_id, str) or not conn.execute(
+                "SELECT 1 FROM chapters WHERE id=? AND course_id=?", (chapter_id, cid)
+            ).fetchone()):
+                return None
+            if row:
+                # A stale disk snapshot must not undo a newer edit or round compaction.
+                stamp = data.get("updated_at")
+                if isinstance(stamp, str) and stamp and stamp < old["updated_at"]:
+                    return None
+                for b in old["blocks"]:
+                    if b["type"] in ("idea", "answer") and b["type"] not in kinds:
+                        blocks.append(b)
+            item = {**old, **data, "blocks": blocks}
+            meta = item.get("extra_meta", {})
+            kps = item.get("knowledge_points", [])
+            if not isinstance(meta, dict) or not isinstance(kps, list):
+                return None
+            try:
+                number = max(1, int(item.get("round_number", 1)))
+                chapter_number = int(item.get("chapter_number", 0))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if row:
+                number = old["round_number"]
+                if "round_id" in old["extra_meta"]:
+                    meta["round_id"] = old["extra_meta"]["round_id"]
+                if all(item[k] == old[k] for k in (
+                    "title", "difficulty", "question_type", "status", "flagged",
+                    "answer_revealed", "blocks", "knowledge_points", "extra_meta",
+                )):
+                    return None
+                review = old["review"] if _review_input(item) == _review_input(old) else {
+                    "verified": False, "notes": "题目已从磁盘更新，待复核",
+                }
+            else:
+                batch_id = meta.get("round_id")
+                if chapter_id and isinstance(batch_id, str) and batch_id:
+                    number = _round_number(conn, chapter_id, batch_id, imported=number)
+                review = data.get("review", {})
+                if not isinstance(review, dict):
+                    return None
+            now = datetime.now(UTC).isoformat()
+            conn.execute(
+                """INSERT INTO question_units(
+                    id, course_id, chapter_id, chapter_number, round_number, question_type,
+                    title, difficulty, status, flagged, answer_revealed, knowledge_points_json,
+                    extra_meta_json, blocks_json, review_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    question_type=excluded.question_type, title=excluded.title,
+                    difficulty=excluded.difficulty, status=excluded.status,
+                    flagged=excluded.flagged,
+                    answer_revealed=excluded.answer_revealed, blocks_json=excluded.blocks_json,
+                    knowledge_points_json=excluded.knowledge_points_json,
+                    extra_meta_json=excluded.extra_meta_json, review_json=excluded.review_json,
+                    updated_at=excluded.updated_at""",
+                (qid, cid, chapter_id, chapter_number, number,
+                 str(item.get("question_type", "problem")), str(item.get("title", "")),
+                 str(item.get("difficulty", "medium")), str(item.get("status", "todo")),
+                 bool(item.get("flagged")), bool(item.get("answer_revealed")),
+                 json.dumps(kps, ensure_ascii=False), json.dumps(meta, ensure_ascii=False),
+                 json.dumps(blocks, ensure_ascii=False), json.dumps(review, ensure_ascii=False),
+                 now),
+            )
+        if path == self.question_dir(qid) / "question.json":
+            self._sync_question_disk(qid)
+        return row is None, chapter_id
 
     # ---------- Chapter Practice Question Generation + Precision Verification ----------
 
@@ -968,6 +1094,7 @@ class QuestionService:
         difficulty_tier: str = "medium",
         count: int = 10,
         question_types: list[str] | None = None,
+        replace_round_number: int | None = None,
         llm_override: BaseLLMProvider | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         detail = self.chapter_service.get_chapter_detail(chapter_id)
@@ -987,30 +1114,47 @@ class QuestionService:
 
         # Ensure existing rounds are tightly numbered before assigning next round
         self.compact_chapter_rounds(chapter_id)
+        replace_target: int | None = None
         with self.db.session() as conn:
+            if replace_round_number is not None:
+                exists_target = conn.execute(
+                    "SELECT 1 FROM question_units WHERE chapter_id = ? AND round_number = ? "
+                    "LIMIT 1",
+                    (chapter_id, int(replace_round_number)),
+                ).fetchone()
+                if exists_target:
+                    replace_target = int(replace_round_number)
             row = conn.execute(
                 "SELECT COALESCE(MAX(round_number), 0) AS max_r "
                 "FROM question_units WHERE chapter_id = ?",
                 (chapter_id,),
             ).fetchone()
-            next_round = int(row["max_r"]) + 1 if row else 1
-            prior_titles = [
-                str(r["title"])
-                for r in conn.execute(
+            next_round = replace_target if replace_target is not None else (
+                int(row["max_r"]) + 1 if row else 1
+            )
+            if replace_target is not None:
+                prior_rows = conn.execute(
+                    "SELECT title FROM question_units "
+                    "WHERE chapter_id = ? AND round_number != ? "
+                    "ORDER BY round_number DESC LIMIT 20",
+                    (chapter_id, replace_target),
+                ).fetchall()
+            else:
+                prior_rows = conn.execute(
                     "SELECT title FROM question_units WHERE chapter_id = ? "
                     "ORDER BY round_number DESC LIMIT 20",
                     (chapter_id,),
                 ).fetchall()
-                if r["title"]
-            ]
+            prior_titles = [str(r["title"]) for r in prior_rows if r["title"]]
 
+        action_verb = "重新生成" if replace_target is not None else "生成"
         yield (
             "status",
             {
                 "stage": "preparing",
                 "message": (
                     f"正在检索本章知识库与正文要点，"
-                    f"准备生成第 {next_round} 轮（共 {n} 题）..."
+                    f"准备{action_verb}第 {next_round} 轮（共 {n} 题）..."
                 ),
             },
         )
@@ -1085,6 +1229,10 @@ class QuestionService:
             if not isinstance(bp_data, list) or not bp_data:
                 raise ValueError("empty blueprint")
         except Exception:
+            yield ("status", {
+                "stage": "planning",
+                "message": "蓝图生成失败，改用默认题型计划。每道题仍需模型命制和审校。",
+            })
             bp_data = [
                 {
                     "index": i + 1,
@@ -1132,6 +1280,7 @@ class QuestionService:
         )
 
         # Stage 2: Author each question serially with atomic persistence
+        round_id = uuid.uuid4().hex
         created_questions: list[dict[str, Any]] = []
         authored_titles: list[str] = list(prior_titles)
 
@@ -1171,6 +1320,7 @@ class QuestionService:
                 "direction": direction.strip(),
                 "sub_question_count": q_payload["sub_question_count"],
                 "order_in_round": idx + 1,
+                "round_id": round_id,
             }
             if slot["question_type"] == "interactive" and q_payload.get("interactive_html"):
                 clean_html = sanitize_html_content(
@@ -1189,6 +1339,12 @@ class QuestionService:
             }
 
             with self.db.session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute(
+                    "SELECT 1 FROM chapters WHERE id=? AND course_id=?", (chapter_id, course["id"])
+                ).fetchone():
+                    raise ValueError("原章节已删除，已停止生成习题")
+                next_round = _round_number(conn, chapter_id, round_id, first=idx == 0)
                 conn.execute(
                     """
                     INSERT INTO question_units(
@@ -1236,12 +1392,53 @@ class QuestionService:
             fixed_in_batch = await self._verify_question_batch(llm, batch)
             review_fixed += fixed_in_batch
 
+        if replace_target is not None:
+            replaced_old_ids: list[str] = []
+            synced_ids: list[str] = []
+            with self.db.session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                old_rows = conn.execute(
+                    "SELECT id FROM question_units WHERE chapter_id = ? AND round_number = ? "
+                    "AND COALESCE(json_extract(extra_meta_json, '$.round_id'), '') != ?",
+                    (chapter_id, replace_target, round_id),
+                ).fetchall()
+                replaced_old_ids = [str(r["id"]) for r in old_rows]
+                if replaced_old_ids:
+                    marks = ",".join("?" for _ in replaced_old_ids)
+                    conn.execute(
+                        f"DELETE FROM question_units WHERE id IN ({marks})",
+                        replaced_old_ids,
+                    )
+                new_rows = conn.execute(
+                    "SELECT id FROM question_units WHERE chapter_id = ? "
+                    "AND json_extract(extra_meta_json, '$.round_id') = ?",
+                    (chapter_id, round_id),
+                ).fetchall()
+                new_ids = [str(r["id"]) for r in new_rows]
+                if new_ids:
+                    now_swap = datetime.now(UTC).isoformat()
+                    conn.execute(
+                        "UPDATE question_units SET round_number = ?, updated_at = ? "
+                        "WHERE chapter_id = ? "
+                        "AND json_extract(extra_meta_json, '$.round_id') = ?",
+                        (replace_target, now_swap, chapter_id, round_id),
+                    )
+                _, compacted_ids = self._compact_rounds(conn, chapter_id)
+                synced_ids = list(dict.fromkeys([*new_ids, *compacted_ids]))
+            for old_qid in replaced_old_ids:
+                self.remove_question_disk(old_qid, course_slug=course["slug"])
+            for sid in synced_ids:
+                self._sync_question_disk(sid)
+
+        with self.db.session() as conn:
+            next_round = _round_number(conn, chapter_id, round_id, first=False)
         refreshed_round = self.list_questions(chapter_id=chapter_id, round_number=next_round)
         yield (
             "review",
             {
                 "round_number": next_round,
-                "checked": len(refreshed_round),
+                "checked": sum("numerical_logic_review" in q["review"].get("checks", [])
+                               for q in refreshed_round),
                 "fixed": review_fixed,
             },
         )
@@ -1313,55 +1510,21 @@ class QuestionService:
             f"本章核心内容：\n{chapter_context[:2600]}\n\n"
             f"教材 RAG 参考：\n{rag_context[:2200]}"
         )
-        try:
-            raw = await llm.complete(
-                [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)],
-                temperature=0.35,
-            )
-            parsed = extract_json_payload(raw)
-            if not isinstance(parsed, dict) or not str(parsed.get("stem_md", "")).strip():
-                raise ValueError("invalid question json")
-        except Exception:
-            parsed = {
-                "title": slot["title"],
-                "knowledge_points": slot["knowledge_points"],
-                "source_mode": slot["source_mode"],
-                "source_citations": [],
-                "sub_question_count": 2,
-                "stem_md": (
-                    f"### {slot['title']}\n\n"
-                    f"围绕本章「{detail['title']}」的核心概念：\n\n"
-                    "1. 请结合一个三维非退化数值实例验证核心结论；\n"
-                    "2. 若去掉关键前提条件，请构造反例说明结论为何失效。"
-                ),
-                "answer_md": (
-                    "### 参考解析\n\n"
-                    "1. 选取三维非退化具体数值代入定理逐步验算；\n"
-                    "2. 放松关键假设后给出明确反例并指出哪一步推导依赖该条件。"
-                ),
-                "interactive_html": (
-                    "<!doctype html><html lang='zh-CN'><head><meta charset='UTF-8'/>"
-                    f"<title>{slot['title']}</title></head><body>"
-                    f"<div style='padding:16px;font-family:sans-serif'><h3>{slot['title']}</h3>"
-                    "<p>交互参数调节视图（请重新生成以获取定制交互画布）</p></div></body></html>"
-                    if qtype == "interactive"
-                    else ""
-                ),
-            }
-
-        stem_md = sanitize_markdown_content(str(parsed.get("stem_md", "")))
-        answer_md = sanitize_markdown_content(str(parsed.get("answer_md", "")))
+        raw = await llm.complete(
+            [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)],
+            temperature=0.35,
+        )
+        parsed = extract_json_payload(raw)
+        if not isinstance(parsed, dict) or any(
+            not isinstance(parsed.get(k), str) or not parsed[k].strip()
+            for k in ("stem_md", "answer_md")
+        ):
+            raise ValueError("模型未返回完整题干和答案")
+        stem_md = sanitize_markdown_content(parsed["stem_md"])
+        answer_md = sanitize_markdown_content(parsed["answer_md"])
         inter_html = str(parsed.get("interactive_html") or "").strip()
         if qtype == "interactive" and not inter_html:
-            inter_html = (
-                "<!doctype html><html lang='zh-CN'><head><meta charset='UTF-8'/>"
-                f"<title>{slot['title']}</title></head><body style='margin:0;padding:16px;"
-                "font-family:-apple-system,sans-serif'>"
-                f"<h4>{slot['title']}</h4><p>拖动滑杆观察数值变化：</p>"
-                "<input id='s' type='range' min='-5' max='5' value='2' "
-                "oninput='document.getElementById(\"v\").textContent=this.value'/>"
-                " <span id='v'>2</span></body></html>"
-            )
+            raise ValueError("模型未返回交互题所需的 HTML")
 
         kps = parsed.get("knowledge_points")
         kp_list = (
@@ -1401,20 +1564,7 @@ class QuestionService:
         """Verify numerical accuracy & logical soundness of a batch of questions."""
         if not batch:
             return 0
-        summary_items = []
-        for q in batch:
-            stem = next((b["content"] for b in q["blocks"] if b.get("type") == "stem"), "")
-            ans = next((b["content"] for b in q["blocks"] if b.get("type") == "answer"), "")
-            summary_items.append(
-                {
-                    "id": q["id"],
-                    "title": q["title"],
-                    "question_type": q["question_type"],
-                    "difficulty": q["difficulty"],
-                    "stem_md": stem[:1800],
-                    "answer_md": ans[:1800],
-                }
-            )
+        summary_items = [_review_input(q) for q in batch]
 
         sys_prompt = (
             "你是严谨的数学与理工科习题审校专家。请逐题验算每道题的数值计算、符号一致性、"
@@ -1439,54 +1589,60 @@ class QuestionService:
             parsed = extract_json_payload(raw)
             if isinstance(parsed, list):
                 for item in parsed:
-                    if isinstance(item, dict) and item.get("id"):
-                        results_by_id[str(item["id"])] = item
+                    if isinstance(item, dict) and isinstance(item.get("id"), str):
+                        key = item["id"]
+                        results_by_id[key] = {} if key in results_by_id else item
         except Exception:
             results_by_id = {}
 
         now = datetime.now(UTC).isoformat()
         for q in batch:
-            verdict = results_by_id.get(q["id"])
-            blocks = list(q["blocks"])
-            modified = False
-            note = "已通过自动数值与格式核验"
-            if verdict:
-                note = str(verdict.get("note") or note).strip()
-                if not verdict.get("ok", True):
-                    f_stem = str(verdict.get("fixed_stem_md") or "").strip()
-                    f_ans = str(verdict.get("fixed_answer_md") or "").strip()
-                    if f_stem:
-                        for b in blocks:
-                            if b.get("type") == "stem":
-                                b["content"] = sanitize_markdown_content(f_stem)
-                                modified = True
-                    if f_ans:
-                        for b in blocks:
-                            if b.get("type") == "answer":
-                                b["content"] = sanitize_markdown_content(f_ans)
-                                modified = True
-                    if modified:
-                        fixed_count += 1
-
-            review_obj = {
-                "verified": True,
-                "auto_fixed": modified,
-                "checks": ["format_sanitized", "numerical_logic_review"],
-                "notes": note,
-                "verified_at": now,
-            }
+            verdict = results_by_id.get(q["id"], {})
+            ok = verdict.get("ok")
             with self.db.session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM question_units WHERE id=?", (q["id"],)).fetchone()
+                if not row:
+                    continue
+                latest = self._format_row(row)
+                if _review_input(latest) != _review_input(q):
+                    continue  # A user edited the problem while the reviewer was running.
+                blocks = latest["blocks"]
+                modified = False
+                fixes = {"stem": verdict.get("fixed_stem_md"),
+                         "answer": verdict.get("fixed_answer_md")}
+                passed = ok is True and all(
+                    v is None or (isinstance(v, str) and not v.strip()) for v in fixes.values()
+                )
+                checks = ["format_sanitized"]
+                note = "未获得有效审校结论，待复核"
+                if passed or ok is False:
+                    checks.append("numerical_logic_review")
+                if passed:
+                    note = verdict.get("note") or "已通过自动数值与逻辑核验"
+                elif ok is False:
+                    for b in blocks:
+                        raw_fix = fixes.get(b.get("type"))
+                        if isinstance(raw_fix, str) and raw_fix.strip():
+                            fix = sanitize_markdown_content(raw_fix.strip())
+                            if fix and fix != b["content"]:
+                                b["content"] = fix
+                                modified = True
+                    fixed_count += int(modified)
+                    note = "已自动修正，待复核" if modified else "审校未通过，待修正"
+                    if verdict.get("note"):
+                        note += " · " + str(verdict["note"])
+                review_obj = {
+                    "verified": passed, "auto_fixed": modified, "checks": checks,
+                    "notes": note, "verified_at": now if passed else None,
+                }
                 conn.execute(
-                    """
-                    UPDATE question_units
-                    SET blocks_json = ?, review_json = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
+                    "UPDATE question_units SET blocks_json = ?, review_json = ?, updated_at = ? "
+                    "WHERE id = ?",
                     (
                         json.dumps(blocks, ensure_ascii=False),
                         json.dumps(review_obj, ensure_ascii=False),
-                        now,
-                        q["id"],
+                        now, q["id"],
                     ),
                 )
             self._sync_question_disk(q["id"])

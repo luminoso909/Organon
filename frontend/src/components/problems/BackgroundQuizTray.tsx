@@ -292,7 +292,13 @@ export function BackgroundQuizTray() {
                     type="button"
                     onClick={() => {
                       dismissQuizJob(job.chapterId);
-                      openTab({ id: "problems", kind: "problems", title: "练习题库" });
+                      openTab({
+                        id: `problems:chapter:${job.chapterId}`,
+                        kind: "problems",
+                        title: `Ch.${job.chapterNumber} 题库`,
+                        courseId: job.courseId,
+                        chapterId: job.chapterId,
+                      });
                     }}
                     className="px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer"
                     style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}

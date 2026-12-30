@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
+  FileCode2,
   Lightbulb,
   MessageSquare,
   PanelRightClose,
@@ -23,6 +24,7 @@ const PANEL_META: Record<
   terminal: { label: "Terminal", closable: false, Icon: TerminalIcon },
   "question-idea": { label: "题目想法", closable: true, Icon: Lightbulb },
   "question-answer": { label: "题目答案", closable: true, Icon: CheckCircle2 },
+  "question-interactive": { label: "交互作答", closable: true, Icon: FileCode2 },
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -34,6 +36,7 @@ interface RightDockProps {
   terminalPanel: React.ReactNode;
   questionIdeaPanel: React.ReactNode;
   questionAnswerPanel: React.ReactNode;
+  questionInteractivePanel: React.ReactNode;
 }
 
 /**
@@ -49,6 +52,7 @@ export function RightDock({
   terminalPanel,
   questionIdeaPanel,
   questionAnswerPanel,
+  questionInteractivePanel,
 }: RightDockProps) {
   const rightDockTop = useWorkspaceStore((s) => s.rightDockTop);
   const rightDockTopActive = useWorkspaceStore((s) => s.rightDockTopActive);
@@ -97,7 +101,8 @@ export function RightDock({
         raw === "chat" ||
         raw === "terminal" ||
         raw === "question-idea" ||
-        raw === "question-answer"
+        raw === "question-answer" ||
+        raw === "question-interactive"
       ) {
         return raw;
       }
@@ -374,11 +379,15 @@ export function RightDock({
     rightDockTop.includes("question-idea") || rightDockBottom.includes("question-idea");
   const hasAnswerDocked =
     rightDockTop.includes("question-answer") || rightDockBottom.includes("question-answer");
+  const hasInteractiveDocked =
+    rightDockTop.includes("question-interactive") ||
+    rightDockBottom.includes("question-interactive");
 
   const chatProps = getPanelContainerProps("chat");
   const termProps = getPanelContainerProps("terminal");
   const ideaProps = getPanelContainerProps("question-idea");
   const ansProps = getPanelContainerProps("question-answer");
+  const interProps = getPanelContainerProps("question-interactive");
 
   return (
     <div
@@ -457,6 +466,17 @@ export function RightDock({
           className="w-full flex-col overflow-hidden"
         >
           {questionAnswerPanel}
+        </div>
+      )}
+
+      {hasInteractiveDocked && (
+        <div
+          key="dock-question-interactive"
+          ref={interProps.ref}
+          style={interProps.style}
+          className="w-full flex-col overflow-hidden"
+        >
+          {questionInteractivePanel}
         </div>
       )}
 

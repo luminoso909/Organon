@@ -1,3 +1,4 @@
+import { apiFetch, openLocalSocket } from "@/api/client";
 import { useEffect } from "react";
 import { useCourseStore } from "@/stores/courseStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -7,13 +8,37 @@ export function useOrganonEvents() {
   useEffect(() => {
     let ws: WebSocket | null = null;
     let closed = false;
+    let reconnecting = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const connect = () => {
+    const controller = new AbortController();
+    const connect = async () => {
       if (closed) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
-
+      try {
+        ws = await openLocalSocket("events", controller.signal);
+      } catch {
+        reconnecting = true;
+        if (!closed) retryTimer = setTimeout(connect, 2000);
+        return;
+      }
+      if (closed) {
+        ws.close();
+        return;
+      }
+      ws.onopen = () => {
+        if (closed || !reconnecting) return;
+        const store = useCourseStore.getState();
+        // Reconcile from the DB, never run a destructive disk refresh here.
+        void Promise.allSettled([
+          store.loadCourses(), store.loadQuestions(), store.loadKBDocs(), store.loadKBCategories(),
+          apiFetch<{ connected: boolean; busy: boolean; process: string }>("/api/terminal/status")
+            .then((status) => {
+              if (!closed) useWorkspaceStore.getState().setTerminalStatus(status);
+            }),
+          ...Object.keys(store.chaptersById).map((id) => store.loadChapter(id)),
+          ...Object.keys(store.ideasByCourse).map((id) => store.loadIdeas(id)),
+        ]);
+      };
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data) as {
@@ -83,6 +108,7 @@ export function useOrganonEvents() {
       };
 
       ws.onclose = () => {
+        reconnecting = true;
         if (!closed) {
           retryTimer = setTimeout(connect, 2000);
         }
@@ -92,6 +118,7 @@ export function useOrganonEvents() {
     connect();
     return () => {
       closed = true;
+      controller.abort();
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
     };

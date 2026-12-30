@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import fcntl
 import json
 import os
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
@@ -347,7 +349,8 @@ async def ws_terminal(
     websocket: WebSocket,
     course_id: str | None = Query(default=None),
 ) -> None:
-    await websocket.accept()
+    if not await websocket.app.state.ws_tickets.accept(websocket, "terminal"):
+        return
 
     cfg = websocket.app.state.config
     event_bus = getattr(websocket.app.state, "event_bus", None)
@@ -359,117 +362,125 @@ async def ws_terminal(
     if not Path(shell).exists():
         shell = "/bin/sh"
 
-    master_fd, slave_fd = pty.openpty()
-    _set_winsize(master_fd, 24, 90)
-
     env = os.environ.copy()
-    env["TERM"] = "xterm-256color"
-    env["COLORTERM"] = "truecolor"
-    env["ORGANON_API_URL"] = f"http://{cfg.host}:{cfg.port}"
+    env.update(TERM="xterm-256color", COLORTERM="truecolor",
+               ORGANON_API_URL=f"http://{cfg.host}:{cfg.port}")
     if course_id:
         env["ORGANON_COURSE_ID"] = course_id
 
-    proc = subprocess.Popen(
-        [shell, "-i"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        cwd=str(cwd),
-        env=env,
-        start_new_session=True,
-        close_fds=True,
-    )
-    os.close(slave_fd)
+    loop = asyncio.get_running_loop()
+    master_fd, slave_fd = pty.openpty()
+    try:
+        _set_winsize(master_fd, 24, 90)
+        os.set_blocking(master_fd, False)
+        proc = subprocess.Popen(
+            [shell, "-i"], stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            cwd=str(cwd), env=env, start_new_session=True,
+        )
+    except BaseException:
+        os.close(master_fd)
+        raise
+    finally:
+        os.close(slave_fd)
 
     session = ActiveTerminalSession(master_fd=master_fd, shell_pid=proc.pid)
     websocket.app.state.active_terminal = session
 
-    loop = asyncio.get_running_loop()
-    read_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-
-    def _on_pty_readable() -> None:
+    async def wait_ready(*, write: bool = False) -> None:
+        ready = asyncio.Event()
+        add = loop.add_writer if write else loop.add_reader
+        remove = loop.remove_writer if write else loop.remove_reader
+        add(master_fd, ready.set)
         try:
-            chunk = os.read(master_fd, 4096)
-            if chunk:
-                read_queue.put_nowait(chunk)
-            else:
-                read_queue.put_nowait(None)
-        except OSError:
-            read_queue.put_nowait(None)
-
-    loop.add_reader(master_fd, _on_pty_readable)
+            await ready.wait()
+        finally:
+            remove(master_fd)
 
     async def pump_pty_to_ws() -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        # Read on demand. The PTY buffer applies backpressure while the socket is slow.
         while True:
-            data = await read_queue.get()
-            if data is None:
-                break
-            await websocket.send_text(data.decode("utf-8", errors="replace"))
+            try:
+                chunk = os.read(master_fd, 4096)
+            except BlockingIOError:
+                await wait_ready()
+                continue
+            except OSError:  # Some systems return EIO when the slave closes.
+                chunk = b""
+            text = decoder.decode(chunk, final=not chunk)
+            if text:
+                await websocket.send_text(text)
+            if not chunk:
+                return
 
-    async def monitor_foreground_process() -> None:
-        last_state: tuple[bool, str] | None = None
-        while proc.poll() is None:
-            busy, proc_name = inspect_pty_foreground(master_fd, proc.pid)
-            cur = (busy, proc_name)
-            if cur != last_state:
-                last_state = cur
-                if event_bus is not None:
-                    await event_bus.broadcast(
-                        "terminal_status",
-                        {"connected": True, "busy": busy, "process": proc_name},
-                    )
-            await asyncio.sleep(0.45)
-
-    pump_task = asyncio.create_task(pump_pty_to_ws())
-    monitor_task = asyncio.create_task(monitor_foreground_process())
-    try:
+    async def pump_ws_to_pty() -> None:
         while True:
             msg = await websocket.receive_text()
             if msg.startswith("{"):
                 try:
                     parsed = json.loads(msg)
-                    mtype = parsed.get("type")
-                    if mtype == "resize":
+                    if isinstance(parsed, dict) and parsed.get("type") == "resize":
                         _set_winsize(
-                            master_fd,
-                            int(parsed.get("rows", 24)),
-                            int(parsed.get("cols", 80)),
+                            master_fd, int(parsed.get("rows", 24)), int(parsed.get("cols", 80))
                         )
                         continue
-                    if mtype == "input":
-                        os.write(master_fd, str(parsed.get("data", "")).encode("utf-8"))
-                        continue
+                    if isinstance(parsed, dict) and parsed.get("type") == "input":
+                        msg = str(parsed.get("data", ""))
                 except json.JSONDecodeError:
                     pass
-            os.write(master_fd, msg.encode("utf-8"))
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-    finally:
-        if getattr(websocket.app.state, "active_terminal", None) is session:
-            websocket.app.state.active_terminal = None
-        loop.remove_reader(master_fd)
-        pump_task.cancel()
-        monitor_task.cancel()
-        if event_bus is not None:
-            try:
+            remaining = memoryview(msg.encode("utf-8"))
+            while remaining:
+                try:
+                    remaining = remaining[os.write(master_fd, remaining):]
+                except BlockingIOError:
+                    await wait_ready(write=True)
+
+    async def monitor_foreground_process() -> None:
+        last_state = None
+        while True:
+            cur = inspect_pty_foreground(master_fd, proc.pid)
+            if cur != last_state and event_bus is not None:
+                last_state = cur
                 await event_bus.broadcast(
                     "terminal_status",
-                    {"connected": False, "busy": False, "process": ""},
+                    {"connected": True, "busy": cur[0], "process": cur[1]},
                 )
-            except Exception:
-                pass
-        try:
+            await asyncio.sleep(0.45)
+
+    tasks = [
+        asyncio.create_task(pump_pty_to_ws()),
+        asyncio.create_task(pump_ws_to_pty()),
+        asyncio.create_task(monitor_foreground_process()),
+    ]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except (WebSocketDisconnect, OSError):
+        pass
+    finally:
+        with anyio.CancelScope(shield=True):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             os.close(master_fd)
-        except OSError:
-            pass
-        if proc.poll() is None:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.to_thread(proc.wait, timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait)
+            if getattr(websocket.app.state, "active_terminal", None) is session:
+                websocket.app.state.active_terminal = None
+                if event_bus is not None:
+                    await event_bus.broadcast(
+                        "terminal_status", {"connected": False, "busy": False, "process": ""}
+                    )
             try:
-                os.killpg(proc.pid, signal.SIGHUP)
-            except OSError:
-                proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                await websocket.close()
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                pass

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Literal
@@ -29,6 +30,7 @@ class GenerateQuestionsRequest(BaseModel):
     question_types: list[QuestionTypeLiteral] = Field(
         default_factory=lambda: ["choice", "problem", "short_answer"]
     )
+    replace_round_number: int | None = Field(default=None, ge=1)
 
 
 class QuestionPatchRequest(BaseModel):
@@ -94,7 +96,7 @@ async def list_questions(
 @router.post("/questions/refresh")
 async def refresh_questions_from_disk(request: Request) -> dict[str, Any]:
     svc: QuestionService = request.app.state.question_service
-    return svc.refresh_from_disk()
+    return await asyncio.to_thread(svc.refresh_from_disk)
 
 
 @router.post("/questions/export")
@@ -102,16 +104,10 @@ async def export_questions_markdown(
     payload: ExportQuestionsRequest, request: Request
 ) -> dict[str, Any]:
     svc: QuestionService = request.app.state.question_service
-    return svc.export_questions_markdown(
-        scope=payload.scope,
-        question_id=payload.question_id,
-        question_ids=payload.question_ids,
-        course_id=payload.course_id,
-        chapter_id=payload.chapter_id,
-        round_number=payload.round_number,
-        include_answers=payload.include_answers,
-        include_ideas=payload.include_ideas,
-    )
+    try:
+        return svc.export_questions_markdown(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/chapters/{chapter_id}/questions/rounds")
@@ -138,6 +134,7 @@ async def generate_chapter_questions(
                 difficulty_tier=payload.difficulty,
                 count=payload.count,
                 question_types=list(payload.question_types),
+                replace_round_number=payload.replace_round_number,
             ):
                 yield _sse(evt, data)
         except Exception as exc:
@@ -169,7 +166,10 @@ async def get_question_html(question_id: str, request: Request) -> HTMLResponse:
     html = svc.get_question_html(question_id)
     if html is None:
         raise HTTPException(status_code=404, detail="Question interactive HTML not found")
-    return HTMLResponse(content=html)
+    return HTMLResponse(
+        content=html,
+        headers={"Content-Security-Policy": "sandbox allow-scripts allow-forms allow-downloads;"},
+    )
 
 
 @router.patch("/questions/{question_id}")

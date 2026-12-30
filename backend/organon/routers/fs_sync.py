@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import platform
@@ -22,7 +23,7 @@ from organon.storage.course_fs import (
     ResourceDirectoryMissingError,
     read_json,
 )
-from organon.storage.watcher import sync_chapter_file_to_db
+from organon.storage.watcher import sync_chapter_file_to_db, sync_course_file_to_db
 
 router = APIRouter(prefix="/api", tags=["fs-sync"])
 
@@ -103,15 +104,7 @@ async def open_local_folder(payload: OpenFolderRequest, request: Request) -> dic
             raise HTTPException(status_code=400, detail="缺少课程 ID 或 HTML 文件名")
         course = course_svc.require_course_folder(cid)
         ch_id = (payload.chapter_id or "").strip() or None
-        ch_num: int | None = None
-        for ch in course["chapters"]:
-            if ch_id and ch["id"] == ch_id:
-                ch_num = int(ch["chapter_number"])
-                break
-            if any(it.get("html_filename") == fname for it in ch.get("interactive_items", [])):
-                ch_id = str(ch["id"])
-                ch_num = int(ch["chapter_number"])
-                break
+        ch_id, ch_num = course_svc.html_owner(course, fname, ch_id)
         target = course_fs.resolve_html_path(
             course["slug"],
             fname,
@@ -149,6 +142,10 @@ async def open_local_folder(payload: OpenFolderRequest, request: Request) -> dic
 
 @router.post("/courses/refresh")
 async def refresh_courses_from_disk(request: Request) -> dict[str, Any]:
+    return await asyncio.to_thread(_refresh_courses, request)
+
+
+def _refresh_courses(request: Request) -> dict[str, Any]:
     """Scan courses_dir, prune missing courses, import/sync existing course folders."""
     db: Database = request.app.state.db
     course_fs: CourseFS = request.app.state.course_fs
@@ -198,7 +195,10 @@ async def refresh_courses_from_disk(request: Request) -> dict[str, Any]:
         updated_at = str(data.get("updated_at") or now)
 
         with db.session() as conn:
-            exists = conn.execute("SELECT id FROM courses WHERE id = ?", (cid,)).fetchone()
+            exists = conn.execute("SELECT slug FROM courses WHERE id = ?", (cid,)).fetchone()
+            if exists and exists["slug"] != slug:
+                # A copied course.json cannot take ownership of another existing folder.
+                continue
             if exists is None:
                 conn.execute(
                     """
@@ -239,22 +239,17 @@ async def refresh_courses_from_disk(request: Request) -> dict[str, Any]:
                                 int(ch.get("chapter_number", idx)),
                                 str(ch.get("title", f"第 {idx} 章")),
                                 str(ch.get("summary_md", "")),
-                                str(ch.get("status", "planned")),
+                                "planned",
                                 str(ch.get("updated_at") or now),
                             ),
                         )
                 imported += 1
-            else:
-                conn.execute(
-                    """
-                    UPDATE courses
-                    SET slug = ?, title = ?, brief = ?, overview_md = ?,
-                        outline_status = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (slug, title, brief, overview_md, outline_status, updated_at, cid),
-                )
-                updated += 1
+        if exists:
+            try:
+                if sync_course_file_to_db(db, meta_file):
+                    updated += 1
+            except (ValueError, TypeError, OSError):
+                continue
 
         chapters_dir = sub / "chapters"
         if chapters_dir.is_dir():
@@ -263,7 +258,7 @@ async def refresh_courses_from_disk(request: Request) -> dict[str, Any]:
             )
             for ch_file in ch_files:
                 try:
-                    sync_chapter_file_to_db(db, ch_file)
+                    sync_chapter_file_to_db(db, ch_file, course_fs=course_fs)
                 except Exception:
                     continue
 
@@ -278,4 +273,4 @@ async def refresh_courses_from_disk(request: Request) -> dict[str, Any]:
 @router.post("/kb/refresh")
 async def refresh_kb_from_disk(request: Request) -> dict[str, Any]:
     kb: KBService = request.app.state.kb
-    return kb.refresh_from_disk()
+    return await asyncio.to_thread(kb.refresh_from_disk)

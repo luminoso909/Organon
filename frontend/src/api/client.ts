@@ -19,6 +19,24 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
+// Each connection (including retries) gets a fresh ticket, never logged in the URL.
+export async function openLocalSocket(
+  channel: "events" | "terminal",
+  signal: AbortSignal,
+  query = ""
+): Promise<WebSocket> {
+  const { ticket } = await apiFetch<{ ticket: string }>("/api/ws-ticket/" + channel, {
+    method: "POST",
+    signal,
+  });
+  signal.throwIfAborted();
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  return new WebSocket(protocol + "//" + location.host + "/ws/" + channel + query, [
+    "organon",
+    ticket,
+  ]);
+}
+
 export interface SSEEvent {
   event: string;
   data: unknown;
@@ -50,11 +68,15 @@ export async function streamSSE(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let finished = false;
 
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    if (done) {
+      if (!finished) throw new Error("生成连接意外中断，未收到完成事件，请刷新后重试。");
+      return;
+    }
+    buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
 
     let sepIndex = buffer.indexOf("\n\n");
     while (sepIndex !== -1) {
@@ -74,11 +96,14 @@ export async function streamSSE(
       }
       const dataStr = dataLines.join("\n");
       if (!dataStr) continue;
+      let data: unknown;
       try {
-        onEvent({ event: eventName, data: JSON.parse(dataStr) });
+        data = JSON.parse(dataStr);
       } catch {
-        onEvent({ event: eventName, data: dataStr });
+        data = dataStr;
       }
+      if (eventName === "done" || eventName === "error") finished = true;
+      onEvent({ event: eventName, data });
     }
   }
 }

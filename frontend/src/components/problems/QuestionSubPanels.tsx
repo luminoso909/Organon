@@ -3,12 +3,14 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FileCode2,
   GripVertical,
   LayoutPanelLeft,
   Lightbulb,
   Pencil,
   Save,
 } from "lucide-react";
+import { AutoHeightIframe } from "@/components/common/AutoHeightIframe";
 import { MarkdownRenderer } from "@/components/document/MarkdownRenderer";
 import { DOCK_DRAG_MIME } from "@/components/layout/RightDock";
 import { useCourseStore } from "@/stores/courseStore";
@@ -326,6 +328,104 @@ export function QuestionAnswerPanel({
         )}
       </div>
     </section>
+  );
+}
+
+export function QuestionInteractivePanel({
+  question,
+  placement,
+  onChangePlacement,
+  compact = false,
+  fillHeight = false,
+}: QuestionPanelCommonProps) {
+  const setDraggingDockPanel = useWorkspaceStore((s) => s.setDraggingDockPanel);
+  const interactiveBlock = question?.blocks.find(
+    (b) => b.type === "interactive" && b.content.trim()
+  );
+
+  const handleDragStart = (e: React.DragEvent) => {
+    const pid: RightDockPanelId = "question-interactive";
+    e.dataTransfer.effectAllowed = "move";
+    try {
+      e.dataTransfer.setData(DOCK_DRAG_MIME, pid);
+      e.dataTransfer.setData("text/plain", pid);
+    } catch {
+      // Ignore
+    }
+    setDraggingDockPanel(pid);
+  };
+
+  return (
+    <section
+      className={`flex flex-col overflow-hidden ${
+        fillHeight ? "h-full w-full" : "rounded-2xl border"
+      }`}
+      style={{ background: "var(--org-surface)" }}
+    >
+      <div
+        draggable
+        onDragStart={handleDragStart}
+        onDragEnd={() => setDraggingDockPanel(null)}
+        title="可拖动此栏停靠到工作台右侧栏或题干右侧"
+        className="min-h-[44px] px-3.5 py-2 border-b text-sm font-semibold flex flex-wrap items-center justify-between gap-2 shrink-0 select-none cursor-grab active:cursor-grabbing"
+        style={{ background: "var(--org-surface-subtle)" }}
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          <GripVertical className="w-4 h-4 opacity-45 shrink-0" />
+          <FileCode2
+            className="w-4 h-4 shrink-0"
+            style={{ color: "var(--org-accent)" }}
+          />
+          <span className="truncate">{compact ? "交互作答" : "交互作答区"}</span>
+        </span>
+
+        <div
+          className="flex items-center gap-1.5 shrink-0"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <PlacementSelect value={placement} onChange={onChangePlacement} />
+        </div>
+      </div>
+
+      <div className={fillHeight ? "flex-1 min-h-0 overflow-y-auto bg-white" : "bg-white"}>
+        {!question ? (
+          <div className="px-4 py-4 text-xs" style={{ color: "var(--org-muted)" }}>
+            请在练习题库中选择一道交互题，此处会实时同步显示该题的交互画布。
+          </div>
+        ) : interactiveBlock ? (
+          <AutoHeightIframe
+            title={question.title}
+            html={interactiveBlock.content}
+            minHeight={fillHeight ? 320 : 260}
+            maxHeight={3200}
+          />
+        ) : (
+          <div className="px-4 py-4 text-xs" style={{ color: "var(--org-muted)" }}>
+            当前题目无交互作答画布。
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** Live-synced wrapper for RightDock or standalone Main Tab */
+export function ActiveQuestionInteractivePanel({ compact = false }: { compact?: boolean }) {
+  const questions = useCourseStore((s) => s.questions);
+  const selectedQuestionId = useCourseStore((s) => s.selectedQuestionId);
+  const placement = useWorkspaceStore((s) => s.questionInteractivePlacement);
+  const setPlacement = useWorkspaceStore((s) => s.setQuestionPanelPlacement);
+  const activeQuestion =
+    questions.find((q) => q.id === selectedQuestionId) ?? questions[0] ?? null;
+
+  return (
+    <QuestionInteractivePanel
+      question={activeQuestion}
+      placement={placement}
+      onChangePlacement={(p) => setPlacement("interactive", p)}
+      compact={compact}
+      fillHeight
+    />
   );
 }
 

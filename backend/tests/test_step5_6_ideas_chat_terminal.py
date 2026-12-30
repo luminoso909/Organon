@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from organon.main import create_app
 from organon.models.settings import AppSettings
@@ -107,12 +109,46 @@ async def test_chat_service_reference_backlink(tmp_path: Path) -> None:
     assert "[[ref:ch1:b1|核心定理]]" in text
 
 
+LOCAL = {"Origin": "http://127.0.0.1:8765"}
+
+
+def _socket(client: TestClient, channel: str):
+    ticket = client.post(f"/api/ws-ticket/{channel}", headers=LOCAL.copy()).json()["ticket"]
+    return client.websocket_connect(
+        f"/ws/{channel}", headers=LOCAL.copy(), subprotocols=["organon", ticket]
+    )
+
+
+def test_websocket_origin_ticket_and_replay(tmp_path: Path) -> None:
+    client = TestClient(create_app(tmp_path, enable_watcher=False))
+    for origin in ("null", "https://outside.invalid", "http://localhost:5000"):
+        headers = {"Origin": origin}
+        assert client.post("/api/ws-ticket/terminal", headers=headers).status_code == 403
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+            "/ws/terminal", headers=headers
+        ):
+            pytest.fail("untrusted origin accepted")
+    for path in ("/ws/events", "/ws/terminal"):
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+            path, headers=LOCAL.copy()
+        ):
+            pytest.fail("missing ticket accepted")
+    ticket = client.post("/api/ws-ticket/events", headers=LOCAL.copy()).json()["ticket"]
+    protocols = ["organon", ticket]
+    with client.websocket_connect("/ws/events", headers=LOCAL.copy(), subprotocols=protocols) as ws:
+        assert ws.accepted_subprotocol == "organon"
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+        "/ws/events", headers=LOCAL.copy(), subprotocols=protocols
+    ):
+        pytest.fail("replayed ticket accepted")
+
+
 def test_ui_command_broadcast_and_disk_chapter_sync(tmp_path: Path) -> None:
     app = create_app(data_dir=tmp_path, enable_watcher=False)
     client = TestClient(app)
 
     # Test WS /ws/events + POST /api/ui/command
-    with client.websocket_connect("/ws/events") as ws:
+    with _socket(client, "events") as ws:
         resp = client.post(
             "/api/ui/command",
             json={"action": "highlight_block", "payload": {"chapter_id": "c1", "block_id": "b2"}},
@@ -162,7 +198,7 @@ def test_ui_command_broadcast_and_disk_chapter_sync(tmp_path: Path) -> None:
 def test_pty_terminal_websocket_echo(tmp_path: Path) -> None:
     app = create_app(data_dir=tmp_path, enable_watcher=False)
     client = TestClient(app)
-    with client.websocket_connect("/ws/terminal") as ws:
+    with _socket(client, "terminal") as ws:
         ws.send_json({"type": "resize", "cols": 80, "rows": 24})
         ws.send_json({"type": "input", "data": "echo ORGANON_PTY_OK\n"})
         collected = ""
@@ -172,3 +208,44 @@ def test_pty_terminal_websocket_echo(tmp_path: Path) -> None:
             if "ORGANON_PTY_OK" in collected:
                 break
         assert "ORGANON_PTY_OK" in collected
+
+
+@pytest.mark.asyncio
+async def test_chat_empty_mount_is_not_global(tmp_path: Path, monkeypatch) -> None:
+    state = create_app(tmp_path, enable_watcher=False).state
+    cid = state.course_service.create_course("空挂载")["id"]
+    scopes = []
+
+    async def search(**kwargs):
+        scopes.append(kwargs["category_ids"])
+        return []
+
+    monkeypatch.setattr(state.kb, "search", search)
+    for course_id in (cid, None, "deleted"):
+        async for _ in state.chat_service.stream_reply(
+            settings=AppSettings(), course_id=course_id,
+            messages=[{"role": "user", "content": "正交矩阵"}],
+            llm_override=FakeChatLLM(),
+        ):
+            pass
+    assert scopes == [[], None]
+
+
+def test_pty_split_utf8_and_shell_exit(tmp_path: Path, monkeypatch) -> None:
+    shell = tmp_path / "fake_shell"
+    shell.write_text(
+        f"#!{sys.executable}\nimport os, time\n"
+        "text = '中文∑'.encode()\n"
+        "os.write(1, b'a' * 4095 + text[:1])\ntime.sleep(0.05)\n"
+        "os.write(1, text[1:])\n"
+    )
+    shell.chmod(0o700)
+    monkeypatch.setenv("SHELL", str(shell))
+    app = create_app(tmp_path, enable_watcher=False)
+    with TestClient(app) as client, _socket(client, "terminal") as ws:
+        output = ""
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                output += ws.receive_text()
+        assert output == "a" * 4095 + "中文∑"
+        assert not client.get("/api/terminal/status").json()["connected"]

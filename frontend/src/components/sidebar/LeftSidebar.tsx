@@ -183,8 +183,8 @@ export function LeftSidebar({
           </button>
         </div>
 
-        {/* Upper Vertical Navigation Icons: 课程 · 知识库 · 练习题库 */}
-        <div className="flex-1 w-full py-2.5 flex flex-col items-center gap-1.5">
+        {/* Upper Vertical Navigation Icons: 课程 · 知识库 · 练习题库 (pixel-locked to expanded nav) */}
+        <div className="flex-1 w-full py-2.5 flex flex-col items-center gap-1">
           <button
             type="button"
             onClick={openOverview}
@@ -192,7 +192,7 @@ export function LeftSidebar({
             title="课程"
             className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <GraduationCap className="w-[18px] h-[18px]" />
+            <GraduationCap className="w-4 h-4" />
           </button>
 
           <button
@@ -202,7 +202,7 @@ export function LeftSidebar({
             title="知识库"
             className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <Database className="w-[18px] h-[18px]" />
+            <Database className="w-4 h-4" />
           </button>
 
           <button
@@ -212,12 +212,12 @@ export function LeftSidebar({
             title="练习题库"
             className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <ListChecks className="w-[18px] h-[18px]" />
+            <ListChecks className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Bottom: Active CLI / Model Icon (above Settings) + Settings Icon */}
-        <div className="w-full py-2.5 border-t flex flex-col items-center gap-1.5 shrink-0">
+        {/* Bottom: Active CLI / Model Icon (above Settings) + Settings Icon (pixel-locked to expanded footer) */}
+        <div className="w-full py-2.5 border-t flex flex-col items-center gap-1 shrink-0">
           <button
             ref={railModelBtnRef}
             type="button"
@@ -227,9 +227,9 @@ export function LeftSidebar({
             className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
             {activeModelInfo.engine === "cli" ? (
-              <TerminalIcon className="w-[18px] h-[18px]" />
+              <TerminalIcon className="w-4 h-4" />
             ) : (
-              <Cpu className="w-[18px] h-[18px]" />
+              <Cpu className="w-4 h-4" />
             )}
           </button>
 
@@ -240,7 +240,7 @@ export function LeftSidebar({
             title="设置"
             className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <Settings className="w-[18px] h-[18px]" />
+            <Settings className="w-4 h-4" />
           </button>
         </div>
       </div>
@@ -256,29 +256,33 @@ export function LeftSidebar({
           pointerEvents: collapsed ? "none" : "auto",
         }}
       >
-        {/* Brand Header (h-11 aligned with TabPane & RightDock): Clickable Ω Organon + Collapse Button at far right */}
+        {/* Brand Header (h-11 aligned with TabPane & RightDock): Clickable bold Ω Organon (no hover tint) + Collapse Button */}
         <div className="h-11 px-2.5 flex items-center justify-between gap-2 border-b shrink-0">
           <button
             type="button"
             onClick={openOverview}
             title="回到总览页面"
-            className="org-nav-btn flex items-center gap-2 px-2 py-1.5 rounded-lg cursor-pointer min-w-0"
+            className="flex items-center gap-2 px-1.5 py-1 cursor-pointer select-none min-w-0 bg-transparent border-0"
+            style={{ color: "var(--org-fg)" }}
           >
             <svg
               viewBox="0 0 24 24"
               fill="none"
               aria-hidden="true"
-              className="w-[22px] h-[22px] shrink-0"
+              className="w-[18px] h-[18px] shrink-0"
             >
               <path
-                d="M4.1 19H8.6C6.15 17.35 4.65 14.85 4.65 11.6C4.65 7.3 7.85 4.25 12 4.25C16.15 4.25 19.35 7.3 19.35 11.6C19.35 14.85 17.85 17.35 15.4 19H19.9"
+                d="M3.6 19.2H9.1V17L5.3 13.7V8.6L9 4.8H15L18.7 8.6V13.7L14.9 17V19.2H20.4"
                 stroke="currentColor"
-                strokeWidth="2.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+                strokeWidth="2.45"
+                strokeLinecap="square"
+                strokeLinejoin="miter"
+                strokeMiterlimit="3"
               />
             </svg>
-            <span className="font-semibold text-[15px] tracking-tight truncate">Organon</span>
+            <span className="font-semibold text-[14.5px] tracking-[-0.02em] truncate">
+              Organon
+            </span>
           </button>
 
           <button
@@ -291,13 +295,13 @@ export function LeftSidebar({
           </button>
         </div>
 
-        {/* Top Navigation (Strict Order: 课程 -> 知识库 -> 练习题库) */}
-        <div className="p-2.5 space-y-1 border-b shrink-0">
+        {/* Top Navigation (Strict Order: 课程 -> 知识库 -> 练习题库; pixel-locked to collapsed rail) */}
+        <div className="p-2.5 flex flex-col gap-1 border-b shrink-0">
           <button
             type="button"
             onClick={openOverview}
             data-active={activePrimaryTabId === "welcome" ? "true" : "false"}
-            className="org-nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
           >
             <GraduationCap className="w-4 h-4 shrink-0" />
             <span>课程</span>
@@ -307,7 +311,7 @@ export function LeftSidebar({
             type="button"
             onClick={() => openTab({ id: "kb", kind: "kb", title: "知识库" })}
             data-active={activePrimaryTabId === "kb" ? "true" : "false"}
-            className="org-nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
           >
             <Database className="w-4 h-4 shrink-0" />
             <span>知识库</span>
@@ -317,7 +321,7 @@ export function LeftSidebar({
             type="button"
             onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
             data-active={activePrimaryTabId === "problems" ? "true" : "false"}
-            className="org-nav-btn w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
           >
             <ListChecks className="w-4 h-4 shrink-0" />
             <span>练习题库</span>
@@ -582,8 +586,8 @@ export function LeftSidebar({
           )}
         </div>
 
-        {/* Bottom Footer: Active Model Quick Switch (pixel-aligned with Settings) + Settings Trigger */}
-        <div className="p-2.5 border-t shrink-0 space-y-1">
+        {/* Bottom Footer: Active Model Quick Switch + Settings Trigger (pixel-locked to collapsed rail) */}
+        <div className="p-2.5 border-t shrink-0 flex flex-col gap-1">
           <button
             type="button"
             onClick={() => {
@@ -591,7 +595,7 @@ export function LeftSidebar({
               openTab({ id: "settings", kind: "settings", title: "设置" });
             }}
             title="切换模型"
-            className="org-nav-btn org-nav-muted w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn org-nav-muted w-full h-10 flex items-center justify-between gap-2 px-3 rounded-xl text-sm font-medium cursor-pointer"
           >
             <span className="flex items-center gap-2.5 min-w-0">
               {activeModelInfo.engine === "cli" ? (
@@ -616,7 +620,7 @@ export function LeftSidebar({
             type="button"
             onClick={() => openTab({ id: "settings", kind: "settings", title: "设置" })}
             data-active={activePrimaryTabId === "settings" ? "true" : "false"}
-            className="org-nav-btn org-nav-muted w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn org-nav-muted w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
           >
             <Settings className="w-4 h-4 shrink-0" />
             <span>设置</span>

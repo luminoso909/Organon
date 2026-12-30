@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -109,6 +111,10 @@ def test_prepare_cli_terminal_task_and_watcher_hot_sync(
 
     app = create_app(data_dir=tmp_path, enable_watcher=False)
     with TestClient(app) as client:
+        monkeypatch.setattr(
+            "organon.routers.cli_tasks.get_terminal_runtime_status",
+            lambda app: {"connected": True, "busy": False},
+        )
         # 1. Persist unified active model = CLI agy + terminal execution mode
         cur = client.get("/api/settings").json()["settings"]["models"]
         cur["bindings"]["active_engine"] = "cli"
@@ -238,3 +244,66 @@ def test_prepare_cli_terminal_task_and_watcher_hot_sync(
         q_task_text = Path(q_task.json()["task_file"]).read_text(encoding="utf-8")
         assert "round_number = 1" in q_task_text
         assert "Python 验算" in q_task_text
+
+
+@pytest.mark.asyncio
+async def test_cli_drains_stderr_and_reaps_cancelled_processes(tmp_path: Path) -> None:
+    cli = _make_fake_cli(
+        tmp_path, "testcli",
+        f"#!{sys.executable}\nimport os\nos.write(2, b'x' * 500000)\nprint('正常')\n",
+    )
+    llm = NativeCLIAgentProvider("testcli", binary_path=str(cli), timeout_seconds=3)
+    assert "".join([s async for s in llm.stream([])]).strip() == "正常"
+    marker = tmp_path / "pid"
+    cli.write_text(
+        f"#!{sys.executable}\nimport os,time\n"
+        f"with open({str(marker)!r}, 'w') as f: f.write(str(os.getpid()))\n"
+        "print('first', flush=True)\ntime.sleep(20)\n"
+    )
+    for action in ("close", "cancel", "timeout", "complete"):
+        llm.timeout_seconds = 0.4 if action in ("timeout", "complete") else 3
+        if action == "complete":
+            with pytest.raises(RuntimeError, match="超时"):
+                await llm.complete([])
+        else:
+            stream = llm.stream([])
+            assert (await anext(stream)).strip() == "first"
+            if action == "close":
+                await stream.aclose()
+            elif action == "cancel":
+                task = asyncio.create_task(anext(stream))
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(RuntimeError, match="超时"):
+                    await anext(stream)
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+        marker.unlink()
+
+
+def test_missing_or_disabled_provider_never_routes_elsewhere() -> None:
+    settings = AppSettings()
+    settings.models.providers[0].api_key = "local-test"
+    settings.models.bindings.active_provider_id = "removed"
+    with pytest.raises(RuntimeError, match="removed"):
+        resolve_llm_provider(settings, "chapter")
+    settings.models.bindings.active_provider_id = "deepseek"
+    settings.models.providers[0].enabled = False
+    with pytest.raises(RuntimeError, match="禁用"):
+        resolve_llm_provider(settings, "chapter")
+    settings.models.providers.clear()
+    with pytest.raises(RuntimeError, match="不存在"):
+        resolve_llm_provider(settings, "chat")
+
+
+@pytest.mark.asyncio
+async def test_stream_rejects_partial_failure(tmp_path: Path) -> None:
+    cli = _make_fake_cli(tmp_path, "partial", "#!/bin/sh\necho partial\nexit 1\n")
+    llm = NativeCLIAgentProvider("partial", binary_path=str(cli))
+    stream = llm.stream([])
+    assert "partial" in await anext(stream)
+    with pytest.raises(RuntimeError, match="失败"):
+        await anext(stream)

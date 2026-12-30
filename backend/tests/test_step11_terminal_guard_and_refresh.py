@@ -102,6 +102,11 @@ def test_terminal_status_endpoint_and_busy_lock_blocks_cli_dispatch(
         assert (d0["connected"], d0["busy"], d0["process"]) == (False, False, "")
         assert d0["default_cwd"] == str(tmp_path.resolve())
 
+        disconnected = client.post(
+            "/api/cli/prepare-task", json={"task_kind": "outline", "course_id": "absent"}
+        )
+        assert disconnected.status_code == 409 and "连接" in disconnected.json()["detail"]
+
         # Simulate active terminal currently running `agy` in foreground
         app.state.active_terminal = terminal_ws.ActiveTerminalSession(master_fd=999, shell_pid=100)
         monkeypatch.setattr(
@@ -130,3 +135,18 @@ def test_terminal_status_endpoint_and_busy_lock_blocks_cli_dispatch(
             json={"task_kind": "outline", "course_id": course["id"]},
         )
         assert ok.status_code == 200
+
+
+        custom = bin_dir / "custom-ai"
+        custom.write_bytes(agy_bin.read_bytes())
+        custom.chmod(0o700)
+        models = client.get("/api/settings").json()["settings"]["models"]
+        models["bindings"].update(
+            active_cli="agy", use_role_overrides=True, prefer_cli_for_heavy_tasks=True,
+            preferred_cli="custom-ai",
+        )
+        assert client.patch("/api/settings", json={"models": models}).is_success
+        payload = {"task_kind": "outline", "course_id": course["id"]}
+        assert client.post("/api/cli/prepare-task", json=payload).json()["cli"] == "custom-ai"
+        payload["cli_override"] = "custom-ai"
+        assert client.post("/api/cli/prepare-task", json=payload).is_success

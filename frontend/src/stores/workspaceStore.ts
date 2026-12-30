@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { apiFetch } from "@/api/client";
+import { alertAction, showTerminalBusyAlert } from "@/stores/confirmStore";
 import type { ChatReference } from "@/types/api";
 
 export type TabKind =
@@ -10,7 +12,8 @@ export type TabKind =
   | "settings"
   | "problems"
   | "question-idea"
-  | "question-answer";
+  | "question-answer"
+  | "question-interactive";
 
 export interface WorkbenchTab {
   id: string;
@@ -25,7 +28,12 @@ export type SplitDirection = "horizontal" | "vertical";
 export type DropZone = "center" | "left" | "right" | "top" | "bottom";
 export type SettingsSection = "general" | "appearance" | "models" | "terminal" | "about";
 
-export type RightDockPanelId = "chat" | "terminal" | "question-idea" | "question-answer";
+export type RightDockPanelId =
+  | "chat"
+  | "terminal"
+  | "question-idea"
+  | "question-answer"
+  | "question-interactive";
 export type RightDockSlot = "top" | "bottom";
 
 export type QuestionPanelPlacement =
@@ -95,12 +103,14 @@ const VALID_TAB_KINDS: TabKind[] = [
   "problems",
   "question-idea",
   "question-answer",
+  "question-interactive",
 ];
 const VALID_DOCK_PANELS: RightDockPanelId[] = [
   "chat",
   "terminal",
   "question-idea",
   "question-answer",
+  "question-interactive",
 ];
 
 function validateTab(raw: unknown): WorkbenchTab | null {
@@ -182,7 +192,11 @@ interface PersistedWorkspaceLayout {
 }
 
 function loadInitialWorkspaceLayout(
-  qPlacements: { idea: QuestionPanelPlacement; answer: QuestionPanelPlacement }
+  qPlacements: {
+    idea: QuestionPanelPlacement;
+    answer: QuestionPanelPlacement;
+    interactive: QuestionPanelPlacement;
+  }
 ): PersistedWorkspaceLayout {
   const defaultTop: RightDockPanelId[] = ["chat"];
   const defaultBottom: RightDockPanelId[] = ["terminal"];
@@ -190,6 +204,8 @@ function loadInitialWorkspaceLayout(
   if (qPlacements.idea === "right-dock-bottom") defaultBottom.push("question-idea");
   if (qPlacements.answer === "right-dock-top") defaultTop.push("question-answer");
   if (qPlacements.answer === "right-dock-bottom") defaultBottom.push("question-answer");
+  if (qPlacements.interactive === "right-dock-top") defaultTop.push("question-interactive");
+  if (qPlacements.interactive === "right-dock-bottom") defaultBottom.push("question-interactive");
   const defaultRoot = createDefaultRoot();
 
   const fallback: PersistedWorkspaceLayout = {
@@ -281,28 +297,43 @@ function loadInitialSettingsSection(): SettingsSection {
 function loadInitialQuestionPlacements(): {
   idea: QuestionPanelPlacement;
   answer: QuestionPanelPlacement;
+  interactive: QuestionPanelPlacement;
 } {
   try {
     const raw = window.localStorage.getItem(QUESTION_LAYOUT_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as { idea?: string; answer?: string };
+      const parsed = JSON.parse(raw) as {
+        idea?: string;
+        answer?: string;
+        interactive?: string;
+      };
       const idea = VALID_PLACEMENTS.includes(parsed.idea as QuestionPanelPlacement)
         ? (parsed.idea as QuestionPanelPlacement)
         : "inline";
       const answer = VALID_PLACEMENTS.includes(parsed.answer as QuestionPanelPlacement)
         ? (parsed.answer as QuestionPanelPlacement)
         : "inline";
-      return { idea, answer };
+      const interactive = VALID_PLACEMENTS.includes(parsed.interactive as QuestionPanelPlacement)
+        ? (parsed.interactive as QuestionPanelPlacement)
+        : "inline";
+      return { idea, answer, interactive };
     }
   } catch {
     // Ignore
   }
-  return { idea: "inline", answer: "inline" };
+  return { idea: "inline", answer: "inline", interactive: "inline" };
 }
 
-function saveQuestionPlacements(idea: QuestionPanelPlacement, answer: QuestionPanelPlacement) {
+function saveQuestionPlacements(
+  idea: QuestionPanelPlacement,
+  answer: QuestionPanelPlacement,
+  interactive: QuestionPanelPlacement
+) {
   try {
-    window.localStorage.setItem(QUESTION_LAYOUT_STORAGE_KEY, JSON.stringify({ idea, answer }));
+    window.localStorage.setItem(
+      QUESTION_LAYOUT_STORAGE_KEY,
+      JSON.stringify({ idea, answer, interactive })
+    );
   } catch {
     // Ignore
   }
@@ -476,6 +507,7 @@ interface WorkspaceState {
   // Question sub-panel free placement (ProblemsView <-> Right Dock <-> Main Tab)
   questionIdeaPlacement: QuestionPanelPlacement;
   questionAnswerPlacement: QuestionPanelPlacement;
+  questionInteractivePlacement: QuestionPanelPlacement;
 
   // Live single-terminal PTY runtime status
   terminalConnected: boolean;
@@ -500,7 +532,7 @@ interface WorkspaceState {
     nonce: number;
   } | null;
   pendingChatRefs: ChatReference[];
-  terminalWriter: ((text: string) => void) | null;
+  terminalWriter: ((text: string) => boolean) | null;
 
   setLeftWidth: (w: number) => void;
   setRightWidth: (w: number) => void;
@@ -520,7 +552,7 @@ interface WorkspaceState {
   revealRightDockPanel: (panelId: RightDockPanelId) => void;
 
   setQuestionPanelPlacement: (
-    panel: "idea" | "answer",
+    panel: "idea" | "answer" | "interactive",
     placement: QuestionPanelPlacement
   ) => void;
 
@@ -560,7 +592,7 @@ interface WorkspaceState {
   addChatReference: (ref: ChatReference) => void;
   removeChatReference: (refId: string) => void;
   clearChatReferences: () => void;
-  registerTerminalWriter: (fn: ((text: string) => void) | null) => void;
+  registerTerminalWriter: (fn: ((text: string) => boolean) | null) => void;
   sendToTerminal: (text: string) => void;
 }
 
@@ -583,6 +615,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   questionIdeaPlacement: initialQPlacements.idea,
   questionAnswerPlacement: initialQPlacements.answer,
+  questionInteractivePlacement: initialQPlacements.interactive,
 
   terminalConnected: false,
   terminalBusy: false,
@@ -650,19 +683,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         targetSlot === "bottom" ? panelId : s.rightDockBottomActive
       );
 
-      // Keep question sub-panel placement in sync when dragging idea/answer inside right dock
+      // Keep question sub-panel placement in sync when dragging idea/answer/interactive inside right dock
       let ideaP = s.questionIdeaPlacement;
       let ansP = s.questionAnswerPlacement;
+      let interP = s.questionInteractivePlacement;
       if (panelId === "question-idea") {
         ideaP = norm.rightDockTop.includes("question-idea")
           ? "right-dock-top"
           : "right-dock-bottom";
-        saveQuestionPlacements(ideaP, ansP);
+        saveQuestionPlacements(ideaP, ansP, interP);
       } else if (panelId === "question-answer") {
         ansP = norm.rightDockTop.includes("question-answer")
           ? "right-dock-top"
           : "right-dock-bottom";
-        saveQuestionPlacements(ideaP, ansP);
+        saveQuestionPlacements(ideaP, ansP, interP);
+      } else if (panelId === "question-interactive") {
+        interP = norm.rightDockTop.includes("question-interactive")
+          ? "right-dock-top"
+          : "right-dock-bottom";
+        saveQuestionPlacements(ideaP, ansP, interP);
       }
 
       return {
@@ -670,6 +709,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         rightCollapsed: false,
         questionIdeaPlacement: ideaP,
         questionAnswerPlacement: ansP,
+        questionInteractivePlacement: interP,
       };
     }),
 
@@ -686,17 +726,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       );
       let ideaP = s.questionIdeaPlacement;
       let ansP = s.questionAnswerPlacement;
+      let interP = s.questionInteractivePlacement;
       if (panelId === "question-idea" && ideaP.startsWith("right-dock-")) {
         ideaP = "inline";
-        saveQuestionPlacements(ideaP, ansP);
+        saveQuestionPlacements(ideaP, ansP, interP);
       } else if (panelId === "question-answer" && ansP.startsWith("right-dock-")) {
         ansP = "inline";
-        saveQuestionPlacements(ideaP, ansP);
+        saveQuestionPlacements(ideaP, ansP, interP);
+      } else if (panelId === "question-interactive" && interP.startsWith("right-dock-")) {
+        interP = "inline";
+        saveQuestionPlacements(ideaP, ansP, interP);
       }
       return {
         ...norm,
         questionIdeaPlacement: ideaP,
         questionAnswerPlacement: ansP,
+        questionInteractivePlacement: interP,
       };
     }),
 
@@ -721,15 +766,36 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }),
 
   setQuestionPanelPlacement: (panel, placement) => {
-    const dockId: RightDockPanelId = panel === "idea" ? "question-idea" : "question-answer";
-    const tabId = panel === "idea" ? "question-idea:active" : "question-answer:active";
-    const tabKind: TabKind = panel === "idea" ? "question-idea" : "question-answer";
-    const tabTitle = panel === "idea" ? "题目 · 想法" : "题目 · 答案";
+    const dockId: RightDockPanelId =
+      panel === "idea"
+        ? "question-idea"
+        : panel === "answer"
+        ? "question-answer"
+        : "question-interactive";
+    const tabId =
+      panel === "idea"
+        ? "question-idea:active"
+        : panel === "answer"
+        ? "question-answer:active"
+        : "question-interactive:active";
+    const tabKind: TabKind =
+      panel === "idea"
+        ? "question-idea"
+        : panel === "answer"
+        ? "question-answer"
+        : "question-interactive";
+    const tabTitle =
+      panel === "idea"
+        ? "题目 · 想法"
+        : panel === "answer"
+        ? "题目 · 答案"
+        : "题目 · 交互";
 
     const state = get();
     const nextIdea = panel === "idea" ? placement : state.questionIdeaPlacement;
     const nextAns = panel === "answer" ? placement : state.questionAnswerPlacement;
-    saveQuestionPlacements(nextIdea, nextAns);
+    const nextInter = panel === "interactive" ? placement : state.questionInteractivePlacement;
+    saveQuestionPlacements(nextIdea, nextAns, nextInter);
 
     // 1. Sync Right Dock membership
     if (placement === "right-dock-top" || placement === "right-dock-bottom") {
@@ -751,6 +817,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         ...norm,
         questionIdeaPlacement: nextIdea,
         questionAnswerPlacement: nextAns,
+        questionInteractivePlacement: nextInter,
       });
     }
 
@@ -762,7 +829,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       } else {
         // Open side-by-side in a new right split if currently viewing ProblemsView, else active pane
         const activeLeaf = findLeaf(get().layoutRoot, get().focusedPaneId);
-        if (activeLeaf && activeLeaf.activeTabId === "problems" && countLeaves(get().layoutRoot) === 1) {
+        const activeTab = activeLeaf?.tabs.find((t) => t.id === activeLeaf.activeTabId);
+        if (activeLeaf && activeTab?.kind === "problems" && countLeaves(get().layoutRoot) === 1) {
           get().openTab({ id: tabId, kind: tabKind, title: tabTitle });
           get().moveTab(activeLeaf.id, tabId, activeLeaf.id, "right");
         } else {
@@ -780,6 +848,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({
       questionIdeaPlacement: nextIdea,
       questionAnswerPlacement: nextAns,
+      questionInteractivePlacement: nextInter,
     });
   },
 
@@ -820,7 +889,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   closeTab: (tabId, paneId) => {
-    const { layoutRoot, focusedPaneId, questionIdeaPlacement, questionAnswerPlacement } = get();
+    const {
+      layoutRoot,
+      focusedPaneId,
+      questionIdeaPlacement,
+      questionAnswerPlacement,
+      questionInteractivePlacement,
+    } = get();
     const updated = updateLeaf(layoutRoot, paneId, (leaf) => {
       const idx = leaf.tabs.findIndex((t) => t.id === tabId);
       if (idx === -1) return leaf;
@@ -837,11 +912,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const extra: Partial<WorkspaceState> = {};
     if (tabId === "question-idea:active" && questionIdeaPlacement === "tab") {
       extra.questionIdeaPlacement = "inline";
-      saveQuestionPlacements("inline", questionAnswerPlacement);
+      saveQuestionPlacements("inline", questionAnswerPlacement, questionInteractivePlacement);
     }
     if (tabId === "question-answer:active" && questionAnswerPlacement === "tab") {
       extra.questionAnswerPlacement = "inline";
-      saveQuestionPlacements(questionIdeaPlacement, "inline");
+      saveQuestionPlacements(questionIdeaPlacement, "inline", questionInteractivePlacement);
+    }
+    if (tabId === "question-interactive:active" && questionInteractivePlacement === "tab") {
+      extra.questionInteractivePlacement = "inline";
+      saveQuestionPlacements(questionIdeaPlacement, questionAnswerPlacement, "inline");
     }
     set({ ...resolveFocusState(pruned, focusedPaneId), ...extra });
   },
@@ -1085,15 +1164,47 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   registerTerminalWriter: (fn) => set({ terminalWriter: fn }),
 
   sendToTerminal: (text) => {
-    get().revealRightDockPanel("terminal");
-    const { terminalWriter } = get();
-    if (terminalWriter) {
-      terminalWriter(text);
-    } else {
-      setTimeout(() => {
-        get().terminalWriter?.(text);
-      }, 350);
+    const state = get();
+    if (state.terminalBusy) {
+      void showTerminalBusyAlert(state.terminalProcess);
+      return;
     }
+    if (!state.terminalConnected || !state.terminalWriter) {
+      state.revealRightDockPanel("terminal");
+      void alertAction({
+        title: "终端尚未连接，已阻断发送",
+        description: "右侧终端尚未连接完成，本次命令未发送。请等待终端就绪后再试。",
+      });
+      return;
+    }
+    void apiFetch<{ connected: boolean; busy: boolean; process: string }>("/api/terminal/status")
+      .then((status) => {
+        get().setTerminalStatus(status);
+        if (!status.connected) {
+          void alertAction({
+            title: "终端尚未连接，已阻断发送",
+            description: "右侧终端尚未连接完成，本次命令未发送。",
+          });
+          return;
+        }
+        if (status.busy) {
+          void showTerminalBusyAlert(status.process);
+          return;
+        }
+        const cur = get();
+        if (cur.terminalBusy || !cur.terminalConnected || !cur.terminalWriter) {
+          if (cur.terminalBusy) void showTerminalBusyAlert(cur.terminalProcess);
+          return;
+        }
+        cur.revealRightDockPanel("terminal");
+        cur.terminalWriter(text);
+      })
+      .catch(() => {
+        void alertAction({
+          title: "无法确认终端状态，已阻断发送",
+          description: "为防止冲撞正在运行的进程，本次命令未发送到终端，请稍后重试。",
+        });
+      });
   },
 }));
 

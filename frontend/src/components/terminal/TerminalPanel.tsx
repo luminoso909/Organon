@@ -3,8 +3,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import { AlertTriangle, RefreshCw, SlidersHorizontal, X } from "lucide-react";
-import { apiFetch } from "@/api/client";
+import { apiFetch, openLocalSocket } from "@/api/client";
 import { deriveXtermTheme, FONT_THEME_STACKS } from "@/lib/themeEngine";
+import { showTerminalBusyAlert } from "@/stores/confirmStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 
@@ -79,55 +80,69 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
     termRef.current = term;
     fitRef.current = fitAddon;
 
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const controller = new AbortController();
     const initCid = initialCourseIdRef.current;
     const qs = initCid ? `?course_id=${encodeURIComponent(initCid)}` : "";
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/terminal${qs}`);
-    wsRef.current = ws;
+    let ws: WebSocket | null = null;
 
     let lastCols = 0;
     let lastRows = 0;
     const sendResize = (force = false) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      if (ws?.readyState !== WebSocket.OPEN) return;
       if (!force && term.cols === lastCols && term.rows === lastRows) return;
       lastCols = term.cols;
       lastRows = term.rows;
       ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
     };
 
-    ws.onopen = () => {
-      setConnected(true);
-      setTerminalStatus({ connected: true, busy: false, process: "" });
-      try {
-        fitAddon.fit();
-        sendResize(true);
-      } catch {
-        // Ignore hidden size
+    openLocalSocket("terminal", controller.signal, qs).then((socket) => {
+      if (controller.signal.aborted) {
+        socket.close();
+        return;
       }
-    };
+      ws = socket;
+      wsRef.current = socket;
+      ws.onopen = () => {
+        setConnected(true);
+        setTerminalStatus({ connected: true, busy: false, process: "" });
+        try {
+          fitAddon.fit();
+          sendResize(true);
+        } catch {
+          // Ignore hidden size
+        }
+      };
 
-    ws.onmessage = (evt) => {
-      if (typeof evt.data === "string") {
-        term.write(evt.data);
+      ws.onmessage = (evt) => {
+        if (typeof evt.data === "string") {
+          term.write(evt.data);
+        }
+      };
+
+      ws.onclose = () => {
+        setConnected(false);
+        setTerminalStatus({ connected: false, busy: false, process: "" });
+      };
+    }).catch(() => {
+      if (!controller.signal.aborted) {
+        setConnected(false);
+        setTerminalStatus({ connected: false, busy: false, process: "" });
       }
-    };
-
-    ws.onclose = () => {
-      setConnected(false);
-      setTerminalStatus({ connected: false, busy: false, process: "" });
-    };
+    });
 
     const dataDisp = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "input", data }));
       }
     });
 
     registerTerminalWriter((text: string) => {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (ws?.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "input", data: text }));
         term.focus();
+        return true;
       }
+      return false;
     });
 
     let resizeTimer: number | null = null;
@@ -158,9 +173,12 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
         clearTimeout(warnTimerRef.current);
       }
       registerTerminalWriter(null);
+      setTerminalStatus({ connected: false, busy: false, process: "" });
       ro.disconnect();
       dataDisp.dispose();
-      ws.close();
+      controller.abort();
+      if (ws) ws.onclose = null;
+      ws?.close();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -191,6 +209,7 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
   const sendQuickShortcut = async (shortcut: TerminalShortcut) => {
     if (terminalBusy) {
       showBusyWarning(terminalProcess);
+      void showTerminalBusyAlert(terminalProcess);
       return;
     }
     // Instant authoritative backend check to eliminate any race window
@@ -199,12 +218,18 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
         "/api/terminal/status"
       );
       setTerminalStatus(status);
+      if (!status.connected) {
+        setBusyWarning("终端尚未连接，未发送命令。");
+        return;
+      }
       if (status.busy) {
         showBusyWarning(status.process);
+        void showTerminalBusyAlert(status.process);
         return;
       }
     } catch {
-      // Proceed if status endpoint unavailable
+      setBusyWarning("无法确认终端状态，未发送命令。");
+      return;
     }
 
     const ws = wsRef.current;
@@ -275,6 +300,7 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
             onClick={() => {
               if (terminalBusy) {
                 showBusyWarning(terminalProcess);
+                void showTerminalBusyAlert(terminalProcess);
                 return;
               }
               setReconnectNonce((n) => n + 1);

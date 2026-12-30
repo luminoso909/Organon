@@ -209,10 +209,22 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
     }
   };
 
-  const handleGenerateOutline = async () => {
+  const handleGenerateOutline = async (reset = false) => {
     setPlanError(null);
     setTerminalNotice(null);
     try {
+      const existingContent = reset ? "reset" : course.outline_protected ? "preserve" : undefined;
+      if (existingContent) {
+        const confirmed = await confirmAction({
+          title: reset ? "永久重置课程大纲" : "保留已有章节并更新概览",
+          description: reset
+            ? "生成成功后将永久删除本课程的原章节正文、关联交互图、全部习题和章节批注。此操作不可撤销。"
+            : "课程已有内容。本次只更新课程概览，保留所有章节、正文、习题和批注。",
+          confirmLabel: reset ? "确认删除并重置" : "仅更新概览",
+          danger: reset,
+        });
+        if (!confirmed) return;
+      }
       await updateCourse(course.id, {
         brief: briefDraft,
         mounted_category_ids: mountedCategoryIds,
@@ -229,7 +241,7 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
           const res = await dispatchTerminalCLITask({
             task_kind: "outline",
             course_id: course.id,
-            params: { instruction: extraInstruction },
+            params: { instruction: extraInstruction, existing_content: existingContent },
           });
           setTerminalNotice(
             `${res.summary}（${res.cli}）。可在右侧终端查看执行过程或随时接管，写盘后将自动热刷新。`
@@ -243,6 +255,7 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
       startOutlineJob(course.id, course.title, {
         instruction: extraInstruction,
         enable_web_search: enableWeb,
+        existing_content: existingContent,
       });
     } catch (err) {
       setPlanError(String(err));
@@ -735,12 +748,22 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                     className="w-4 h-4 accent-[var(--org-accent)]"
                   />
                   <Globe className="w-4 h-4 opacity-70" />
-                  <span>联网补充参考</span>
+                  <span title="Tavily 和 Brave 暂未开放">联网补充参考（DuckDuckGo）</span>
                 </label>
 
+                {course.outline_protected && !isTerminalCLIMode(settings) && (
+                  <button
+                    type="button"
+                    disabled={planning}
+                    onClick={() => handleGenerateOutline(true)}
+                    className="text-sm text-red-600 cursor-pointer disabled:opacity-60"
+                  >
+                    重置并重新生成大纲…
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleGenerateOutline}
+                  onClick={() => handleGenerateOutline()}
                   disabled={planning}
                   className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold cursor-pointer disabled:opacity-60 shadow-xs"
                   style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
@@ -752,6 +775,8 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                   )}
                   {planning
                     ? "规划中..."
+                    : course.outline_protected
+                    ? "保留章节，仅更新概览"
                     : course.chapters.length > 0
                     ? "重新生成大纲"
                     : "生成课程大纲"}

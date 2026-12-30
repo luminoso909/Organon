@@ -106,7 +106,8 @@ class CourseFS:
                     "- `chapters/chNN_<id>/chapter.json`: chapter blocks (hot-synced to UI).\n"
                     "- `chapters/chNN_<id>/html/*.html`: chapter-owned interactive HTML widgets.\n"
                     "- `ideas/ideas.json`: course annotations and chat excerpts.\n"
-                    "- `questions/q_<id>/question.json`: individual question units.\n\n"
+                    "- `<questions_dir>/q_<id>/question.json`: global question library "
+                    "(see Settings or the task file for the configured root).\n\n"
                     "## Control Organon UI from Terminal\n"
                     "- `organon-ui open-chapter <chapter_id>`\n"
                     "- `organon-ui open-html <course_id> <filename.html>`\n"
@@ -209,11 +210,6 @@ class CourseFS:
         safe_name = _safe_html_filename(filename)
         target = self.chapter_dir(slug, chapter_number, chapter_id) / "html" / safe_name
         atomic_write_text(target, html_content)
-        # Clean up any legacy copy left in the course root html/ folder
-        legacy = self.course_dir(slug) / "html" / safe_name
-        if legacy.is_file() and legacy != target:
-            legacy.unlink(missing_ok=True)
-            self._cleanup_empty_root_html_dir(slug)
         return target
 
     def write_html(self, slug: str, filename: str, html_content: str) -> Path:
@@ -234,49 +230,37 @@ class CourseFS:
         """Locate an HTML file, auto-migrating chapter HTML from course root into chapter dir."""
         safe_name = _safe_html_filename(filename)
 
-        # 1. Exact chapter folder when chapter_id is known
         if chapter_id:
-            cdir = self.find_chapter_dir(slug, chapter_id)
-            if cdir is not None:
-                cand = cdir / "html" / safe_name
-                if cand.is_file():
-                    return cand
-            if chapter_number is not None:
-                target = self.chapter_dir(slug, chapter_number, chapter_id) / "html" / safe_name
+            cdir = (
+                self.chapter_dir(slug, chapter_number, chapter_id)
+                if chapter_number is not None else self.find_chapter_dir(slug, chapter_id)
+            )
+            if cdir:
+                target = cdir / "html" / safe_name
                 if target.is_file():
                     return target
-
-        # 2. Search all chapter folders: chapters/*/html/<safe_name>
-        chapters_dir = self.course_dir(slug) / "chapters"
-        if chapters_dir.is_dir():
-            for sub in sorted(chapters_dir.iterdir()):
-                cand = sub / "html" / safe_name
-                if cand.is_file():
-                    return cand
-
-        # 3. Legacy course root html/<safe_name> -> auto-migrate into chapter dir if chapter known
         legacy = self.course_dir(slug) / "html" / safe_name
-        if legacy.is_file():
-            if migrate_if_legacy and chapter_id and chapter_number is not None:
-                content = legacy.read_text(encoding="utf-8")
-                return self.write_chapter_html(
-                    slug, chapter_number, chapter_id, safe_name, content
+        if chapter_id:
+            if migrate_if_legacy and chapter_number is not None and legacy.is_file():
+                target = self.write_chapter_html(
+                    slug, chapter_number, chapter_id, safe_name, legacy.read_text(encoding="utf-8")
                 )
-            return legacy
-        return None
+                legacy.unlink(missing_ok=True)
+                self._cleanup_empty_root_html_dir(slug)
+                return target
+            return None
 
-    def delete_html(self, slug: str, filename: str) -> None:
-        safe_name = _safe_html_filename(filename)
-        legacy = self.course_dir(slug) / "html" / safe_name
-        if legacy.is_file():
-            legacy.unlink(missing_ok=True)
-            self._cleanup_empty_root_html_dir(slug)
-        chapters_dir = self.course_dir(slug) / "chapters"
-        if chapters_dir.is_dir():
-            for sub in chapters_dir.iterdir():
-                cand = sub / "html" / safe_name
-                if cand.is_file():
-                    cand.unlink(missing_ok=True)
+        # Old links without chapter_id are safe only when the file is unambiguous.
+        matches = list((self.course_dir(slug) / "chapters").glob(f"*/html/{safe_name}"))
+        if not matches and legacy.is_file():
+            return legacy
+        return matches[0] if len(matches) == 1 else None
+
+    def delete_html(
+        self, slug: str, filename: str, *, chapter_id: str, chapter_number: int
+    ) -> None:
+        folder = self.chapter_dir(slug, chapter_number, chapter_id) / "html"
+        (folder / _safe_html_filename(filename)).unlink(missing_ok=True)
 
     def list_html_files(self, slug: str) -> list[str]:
         found: set[str] = set()

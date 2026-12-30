@@ -11,7 +11,7 @@ import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from organon.db.connection import Database
 from organon.db.schema import ensure_vec_table
@@ -238,7 +238,7 @@ class KBService:
     async def ingest_bytes(
         self,
         filename: str,
-        content: bytes,
+        content: bytes | BinaryIO,
         embedding_cfg: EmbeddingConfig,
         title: str | None = None,
         parser_type: str = "pymupdf",
@@ -251,16 +251,44 @@ class KBService:
 
         doc_id = uuid.uuid4().hex[:12]
         doc_dir = self.kb_dir / ascii_kb_folder(doc_id)
-        doc_dir.mkdir(parents=True, exist_ok=True)
+        doc_dir.mkdir(parents=True, exist_ok=False)
 
+        try:
+            await self._index_upload(
+                doc_id, doc_dir, filename, content, embedding_cfg, title, parser_type,
+                category_id, audit_hook, embedder_override,
+            )
+        except BaseException:
+            shutil.rmtree(doc_dir, ignore_errors=True)
+            raise
+        return self.get_document(doc_id) or {}
+
+    async def _index_upload(
+        self, doc_id: str, doc_dir: Path, filename: str, content: bytes | BinaryIO,
+        embedding_cfg: EmbeddingConfig, title: str | None, parser_type: str,
+        category_id: str | None, audit_hook: PostParseAuditHook | None,
+        embedder_override: BaseEmbedder | None,
+    ) -> None:
         suffix = Path(filename).suffix.lower() or ".pdf"
         original_path = doc_dir / f"original{suffix}"
-        original_path.write_bytes(content)
+        if isinstance(content, bytes):
+            original_path.write_bytes(content)
+        else:
+            def copy_upload() -> None:
+                with original_path.open("wb") as dest:
+                    shutil.copyfileobj(content, dest, length=1024 * 1024)
+
+            await asyncio.to_thread(copy_upload)
+        if not original_path.stat().st_size:
+            raise ValueError("上传文件为空")
 
         parser = default_parser_registry.get(parser_type)
-        parsed = await asyncio.to_thread(
-            parser.parse, original_path, title or Path(filename).stem
-        )
+        try:
+            parsed = await asyncio.to_thread(
+                parser.parse, original_path, title or Path(filename).stem
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise ValueError("文档解析失败，请检查文件是否损坏或加密") from exc
         if audit_hook is not None:
             parsed = await audit_hook(parsed)
 
@@ -269,6 +297,8 @@ class KBService:
         atomic_write_json(doc_dir / "toc.json", toc_dicts)
 
         chunks = await asyncio.to_thread(chunk_parsed_document, parsed)
+        if not chunks:
+            raise ValueError("未提取到可检索的文字，扫描版 PDF 请先进行 OCR 再上传")
         now = datetime.now(UTC).isoformat()
 
         embedder = embedder_override or build_embedder(embedding_cfg)
@@ -328,7 +358,6 @@ class KBService:
                         (chunk_id, _pack_f32(vectors[idx])),
                     )
 
-        return self.get_document(doc_id) or {}
 
     def list_documents(self, category_id: str | None = None) -> list[dict[str, Any]]:
         with self.db.session() as conn:
@@ -514,18 +543,13 @@ class KBService:
                     with self.db.session() as conn:
                         raw_hits = conn.execute(
                             "SELECT chunk_id, distance FROM doc_chunks_vec "
-                            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                            (_pack_f32(q_vecs[0]), top_k * 4),
+                            "WHERE embedding MATCH ? AND k = ? AND chunk_id IN "
+                            f"(SELECT id FROM doc_chunks WHERE doc_id IN ({placeholders})) "
+                            "ORDER BY distance",
+                            (_pack_f32(q_vecs[0]), top_k * 4, *allowed_doc_ids),
                         ).fetchall()
-                        allowed_set = set(allowed_doc_ids)
-                        rank = 0
-                        for hit in raw_hits:
-                            cid = hit["chunk_id"]
-                            doc_prefix = cid.rsplit("_", 1)[0]
-                            if doc_prefix not in allowed_set:
-                                continue
-                            rank += 1
-                            vec_ranks[cid] = rank
+                        for rank, hit in enumerate(raw_hits, start=1):
+                            vec_ranks[hit["chunk_id"]] = rank
 
         # 3. Reciprocal Rank Fusion (k = 60)
         rrf_k = 60.0
@@ -549,6 +573,11 @@ class KBService:
         top_ids = [item[0] for item in top_items]
 
         hit_placeholders = ",".join("?" for _ in top_ids)
+        # Categories may have changed while awaiting the embedding provider.
+        category_filter = ""
+        if category_ids:
+            marks = ",".join("?" for _ in category_ids)
+            category_filter = f"AND d.category_id IN ({marks})"
         with self.db.session() as conn:
             rows = conn.execute(
                 f"""
@@ -558,9 +587,10 @@ class KBService:
                 FROM doc_chunks c
                 JOIN source_documents d ON d.id = c.doc_id
                 LEFT JOIN kb_categories cat ON cat.id = d.category_id
-                WHERE c.id IN ({hit_placeholders})
+                WHERE c.id IN ({hit_placeholders}) AND d.category_id IS NOT NULL
+                {category_filter}
                 """,
-                top_ids,
+                [*top_ids, *(category_ids or [])],
             ).fetchall()
         row_map = {r["id"]: r for r in rows}
 

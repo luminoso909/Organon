@@ -57,7 +57,7 @@ export function ConfirmDialogHost() {
         </div>
 
         <div className="px-5 py-4">
-          <p className="text-sm leading-relaxed" style={{ color: "var(--org-muted)" }}>
+          <p className="text-sm leading-relaxed whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto" style={{ color: "var(--org-muted)" }}>
             {current.description}
           </p>
         </div>
@@ -66,14 +66,16 @@ export function ConfirmDialogHost() {
           className="px-5 py-3.5 border-t flex items-center justify-end gap-2.5"
           style={{ background: "var(--org-surface-subtle)" }}
         >
-          <button
-            type="button"
-            onClick={() => respond(false)}
-            className="px-4 py-2 rounded-xl border text-sm font-medium cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
-            style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
-          >
-            {current.cancelLabel ?? "取消"}
-          </button>
+          {!current.hideCancel && (
+            <button
+              type="button"
+              onClick={() => respond(false)}
+              className="px-4 py-2 rounded-xl border text-sm font-medium cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+            >
+              {current.cancelLabel ?? "取消"}
+            </button>
+          )}
           <button
             type="button"
             autoFocus

@@ -77,10 +77,16 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
   });
 
   useEffect(() => {
-    if (!selectedDocId && visibleDocs.length > 0) {
+    if (visibleDocs.length === 0) {
+      if (selectedDocId !== null) setSelectedDocId(null);
+    } else if (!selectedDocId || !visibleDocs.some((d) => d.id === selectedDocId)) {
       setSelectedDocId(visibleDocs[0].id);
     }
-  }, [visibleDocs.length, selectedDocId]);
+  }, [visibleDocs, selectedDocId]);
+
+  useEffect(() => {
+    setHits([]);
+  }, [filterCatId]);
 
   useEffect(() => {
     setSelectedDocIds((prev) => {
@@ -738,6 +744,18 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
                             <span>{doc.chunk_count} chunks</span>
                             <span>·</span>
                             <span className="font-mono">{doc.embedding_model || "fts-only"}</span>
+                            {doc.chunk_count === 0 && (
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                style={{
+                                  background: "rgba(217, 119, 6, 0.12)",
+                                  color: "#B45309",
+                                }}
+                                title="该文档未提取到可检索文字（常见于纯扫描图片 PDF），请先 OCR 后重新上传"
+                              >
+                                无文本层 · 需 OCR
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -805,7 +823,13 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
             </div>
             <div className="p-3.5 max-h-[360px] overflow-y-auto text-xs space-y-1.5">
               {!selectedDoc ? (
-                <div style={{ color: "var(--org-muted)" }}>点击左侧资料查看目录树</div>
+                <div style={{ color: "var(--org-muted)" }}>
+                  {visibleDocs.length === 0 ? "当前分类下暂无资料" : "点击左侧资料查看目录树"}
+                </div>
+              ) : selectedDoc.chunk_count === 0 ? (
+                <div style={{ color: "#B45309" }}>
+                  该文件未提取到可检索文字（常见于纯扫描版 PDF，文件内无嵌入文本层），请先 OCR 后重新上传。
+                </div>
               ) : selectedDoc.toc.length === 0 ? (
                 <div style={{ color: "var(--org-muted)" }}>未检测到显式书签或标题层级</div>
               ) : (

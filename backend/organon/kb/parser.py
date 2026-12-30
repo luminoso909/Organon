@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -47,6 +48,9 @@ class BaseDocumentParser(ABC):
         """Parse a file into normalized Markdown, TOC, and page-mapped blocks."""
 
 
+_PDF_LOCK = threading.Lock()
+
+
 class PyMuPDFParser(BaseDocumentParser):
     """Level 1 zero-ops default parser using PyMuPDF (fitz)."""
 
@@ -68,6 +72,10 @@ class PyMuPDFParser(BaseDocumentParser):
                 markdown=text,
             )
 
+        with _PDF_LOCK:
+            return self._parse_pdf(file_path, title, doc_title)
+
+    def _parse_pdf(self, file_path: Path, title: str | None, doc_title: str) -> ParsedDocument:
         pdf = pymupdf.open(str(file_path))
         try:
             meta_title = (pdf.metadata or {}).get("title")

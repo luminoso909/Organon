@@ -144,11 +144,6 @@ CREATE TABLE IF NOT EXISTS question_units (
     FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_questions_filter
-    ON question_units(
-        course_id, chapter_id, round_number, question_type, difficulty, status, flagged
-    );
-
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
@@ -219,15 +214,29 @@ def init_db(db: Database) -> None:
                 "TEXT NOT NULL DEFAULT ''"
             )
 
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_questions_filter ON question_units("
+            "course_id, chapter_id, round_number, question_type, difficulty, status, flagged)"
+        )
+
 
 def ensure_vec_table(db: Database, dim: int) -> bool:
     """Create or recreate doc_chunks_vec matching the active embedding dimension."""
     if not db.vec_available or dim <= 0:
         return False
     with db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT value FROM vec_meta WHERE key = 'dim'").fetchone()
         existing_dim = int(row["value"]) if row else 0
         if existing_dim != dim:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='doc_chunks_vec'"
+            ).fetchone()
+            if exists and conn.execute("SELECT 1 FROM doc_chunks_vec LIMIT 1").fetchone():
+                raise ValueError(
+                    f"已有向量库为 {existing_dim} 维，新模型为 {dim} 维。"
+                    "已保留原索引，请切回原模型或关闭向量嵌入后导入。"
+                )
             conn.execute("DROP TABLE IF EXISTS doc_chunks_vec")
             conn.execute(
                 f"CREATE VIRTUAL TABLE doc_chunks_vec USING vec0("

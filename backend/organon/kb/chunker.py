@@ -161,7 +161,7 @@ def chunk_parsed_document(
     current_heading = doc.title
 
     def emit_chunk() -> None:
-        nonlocal current_parts, current_len
+        nonlocal current_parts, current_len, page_start
         if not current_parts:
             return
         content = "\n\n".join(current_parts).strip()
@@ -180,6 +180,7 @@ def chunk_parsed_document(
         tail = current_parts[-1]
         is_special = tail.startswith(("|", "$$", r"\[", r"\begin{", "```"))
         if overlap_chars > 0 and len(tail) <= overlap_chars * 2 and not is_special:
+            page_start = page_end
             current_parts = [tail]
             current_len = len(tail)
         else:

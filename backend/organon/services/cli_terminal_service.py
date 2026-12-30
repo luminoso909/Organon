@@ -71,7 +71,10 @@ class CLITerminalService:
     ) -> dict[str, Any]:
         opts = params or {}
         bindings = settings.models.bindings
-        cli = (cli_override or bindings.active_cli or bindings.preferred_cli or "agy").strip()
+        selected = bindings.preferred_cli if bindings.use_role_overrides else bindings.active_cli
+        cli = (cli_override or selected).strip()
+        if not cli:
+            raise ValueError("请先选择 CLI 模型")
         reg = next(
             (
                 a
@@ -80,6 +83,8 @@ class CLITerminalService:
             ),
             None,
         )
+        if reg:
+            cli = reg.command
         resolved = shutil.which(cli) or (reg.path if reg and Path(reg.path).is_file() else None)
         if not resolved:
             raise RuntimeError(
@@ -95,6 +100,8 @@ class CLITerminalService:
         short_uid = uuid.uuid4().hex[:6]
 
         if task_kind == "outline":
+            if course["outline_protected"] and opts.get("existing_content") != "preserve":
+                raise ValueError("课程已有内容，终端模式仅支持确认保留章节并更新概览")
             task_md, summary = await self._build_outline_task(course, course_dir, settings, opts)
             task_file = tasks_dir / f"task_outline_{stamp}_{short_uid}.md"
         elif task_kind == "chapter":
@@ -133,7 +140,9 @@ class CLITerminalService:
             f"请先完整阅读任务文件 {task_file} ，严格按照其中的目标文件路径、"
             "JSON Schema 与质量要求完成生成并写入磁盘。"
         )
-        shell_command = build_interactive_cli_command(cli, course_dir, brief_prompt)
+        shell_command = build_interactive_cli_command(
+            cli if shutil.which(cli) else resolved, course_dir, brief_prompt
+        )
         return {
             "cli": cli,
             "task_kind": task_kind,
@@ -197,6 +206,11 @@ class CLITerminalService:
    `summary_md`（120-220字详尽章节概述）、`status: "planned"`、`updated_at`）。
 3. 写回 `{course_json}` 后，Organon 后台监听器将自动同步至 SQLite 并热刷新主界面。
 """
+        if opts.get("existing_content") == "preserve":
+            md = md.split("## 执行要求")[0] + (
+                "## 执行要求\n只更新课程 JSON 的 overview_md。严格保留原有 chapters "
+                "及全部其他字段，不要写入或删除任何其他文件。"
+            )
         return md, f"已派发《{course['title']}》大纲规划任务至右侧终端"
 
     async def _build_chapter_task(
@@ -384,6 +398,7 @@ class CLITerminalService:
 - 章节文档位置：`{ch_json}`（可先阅读全章内容以确保覆盖全部重点）
 - 题目输出根目录：`{q_root}`
 - 本轮轮次：`round_number = {next_round}`
+- 每道题必须写入相同的 `extra_meta.round_id` 值 `{uuid.uuid4().hex}`，导入时按此标识动态排轮。
 - 用户出题方向：{direction or "全面覆盖本章核心内容"}
 - 难度档位：`{tier}`，共 `{count}` 题
 
@@ -396,6 +411,7 @@ class CLITerminalService:
 {rag[:4000]}
 
 ## 命制与验算硬要求
+仅在逐题完成验算且结果通过时，才将对应题目的 review.verified 设为 true 并记录实际核验结果。
 1. **务必用 Python 验算所有数值与矩阵/公式计算**，确保 100% 精确无误，
    优先采用 3 维以上非退化数值。
 2. 每道题尽量设计 2~4 个递进小问（梯度曲线）；可来自教材 RAG、原创或混合
@@ -407,7 +423,7 @@ class CLITerminalService:
    `chapter_number`, `round_number`, `question_type`, `title`, `difficulty`,
    `status: "todo"`, `flagged: false`, `answer_revealed: false`,
    `knowledge_points`, `extra_meta`, `blocks`（含 `stem`、[可选 `interactive`]、
-   `answer`、`idea`）, `review: {{"verified": true, "notes": "已验算"}}`,
+   `answer`、`idea`）, `review: {{"verified": false, "notes": "待核验"}}`,
    `updated_at`。
 5. 写入完成后，Organon 后台监听器会自动导入题库并热刷新前端。
 """

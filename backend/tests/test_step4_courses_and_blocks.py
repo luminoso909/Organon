@@ -7,15 +7,18 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from organon.db.connection import Database
 from organon.db.schema import init_db
 from organon.kb.retriever import KBService
+from organon.main import create_app
 from organon.models.settings import AppSettings
 from organon.providers.llm import BaseLLMProvider, LLMMessage
 from organon.services.chapter_service import ChapterService
 from organon.services.course_service import CourseService
-from organon.storage.course_fs import CourseFS, read_json
+from organon.storage.course_fs import CourseFS, atomic_write_json, read_json
+from organon.storage.watcher import sync_chapter_file_to_db
 
 
 class FakeLLM(BaseLLMProvider):
@@ -171,3 +174,114 @@ async def test_course_outline_and_block_streaming_persistence(tmp_path: Path) ->
     assert updated_detail is not None
     assert "重写后的核心定理" in updated_detail["blocks"][0]["content"]
     assert updated_detail["blocks"][1]["content"] == second_block_content
+
+
+@pytest.mark.asyncio
+async def test_chapter_claim_watcher_and_failed_replacement(tmp_path: Path) -> None:
+    app = create_app(tmp_path, enable_watcher=False)
+    state = app.state
+    course = state.course_service.create_course("测试")
+    settings = AppSettings()
+    async for _ in state.course_service.generate_outline_stream(
+        course["id"], settings, llm_override=FakeLLM()
+    ):
+        pass
+    ch = state.course_service.get_course(course["id"])["chapters"][0]["id"]
+    svc = state.chapter_service
+    fs = state.course_fs
+    client = TestClient(app)
+    async for name, _ in svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM()):
+        if name == "block_saved":
+            path = fs.find_chapter_file(course["slug"], ch)
+            assert sync_chapter_file_to_db(state.db, path, fs) is None
+            assert svc.get_chapter_detail(ch)["status"] == "generating"
+
+    old = svc.get_chapter_detail(ch)
+    disk = path.read_bytes()
+    old_html = fs.list_html_files(course["slug"])[0]
+    active = svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM())
+    await anext(active)
+    assert client.post(f"/api/chapters/{ch}/generate", json={}).status_code == 409
+    await active.aclose()
+    assert svc.get_chapter_detail(ch) == old
+
+    class Interrupted(FakeLLM):
+        async def stream(self, messages, temperature=0.4):
+            if "源代码" in messages[0].content:
+                raise TimeoutError
+            yield "暂存内容"
+
+    with pytest.raises(TimeoutError):
+        async for name, _ in svc.generate_chapter_stream(ch, settings, llm_override=Interrupted()):
+            if name == "block_staged":
+                assert svc.get_chapter_detail(ch)["blocks"] == old["blocks"]
+    assert svc.get_chapter_detail(ch) == old
+    assert path.read_bytes() == disk
+    assert old_html in fs.list_html_files(course["slug"])
+    for blocks in ([], "bad", [old["blocks"][0], {}], [old["blocks"][0]] * 2):
+        atomic_write_json(path, dict(old, title="拒绝导入", blocks=blocks))
+        assert sync_chapter_file_to_db(state.db, path, fs) is None
+    wrong = tmp_path / "courses" / "other" / "chapters" / "01.json"
+    atomic_write_json(wrong, dict(old, title="另一门课"))
+    assert sync_chapter_file_to_db(state.db, wrong, fs) is None
+    assert svc.get_chapter_detail(ch) == old
+    path.write_bytes(disk)
+    async for _ in svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM()):
+        pass
+    assert old_html not in fs.list_html_files(course["slug"])
+    new = svc.get_chapter_detail(ch)
+    assert new["status"] == "ready" and [b["ord"] for b in new["blocks"]] == [0, 1, 2]
+    assert read_json(path)["blocks"][0]["id"] != old["blocks"][0]["id"]
+    # Simulate restart after interruption with either a committed or partial disk snapshot.
+    for disk_status, expected in (("ready", "ready"), ("generating", "planned")):
+        atomic_write_json(path, dict(new, status=disk_status))
+        with state.db.session() as conn:
+            conn.execute("UPDATE chapters SET status='generating' WHERE id=?", (ch,))
+        svc.recover_interrupted_generations()
+        assert svc.get_chapter_detail(ch)["status"] == expected
+        assert svc.get_chapter_detail(ch)["blocks"] == new["blocks"]
+
+
+def test_outline_confirmation_cleanup_and_sandbox(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(tmp_path, enable_watcher=False)
+    state = app.state
+    client = TestClient(app)
+    for service in ("course_service", "chapter_service"):
+        monkeypatch.setattr(
+            f"organon.services.{service}.resolve_llm_provider", lambda *a, **kw: FakeLLM()
+        )
+    cid = state.course_service.create_course("线代")["id"]
+    url = f"/api/courses/{cid}/outline/generate"
+    for _ in range(2):
+        assert "event: done" in client.post(url, json={}).text
+    course = state.course_service.get_course(cid)
+    ch = course["chapters"][0]["id"]
+    assert "event: done" in client.post(f"/api/chapters/{ch}/generate", json={}).text
+    html = state.course_fs.list_html_files(course["slug"])[0]
+    resp = client.get(f"/api/courses/{cid}/html/{html}")
+    assert resp.status_code == 200
+    csp = resp.headers["Content-Security-Policy"]
+    assert "sandbox allow-scripts" in csp and "allow-same-origin" not in csp
+    assert client.post(url, headers={"Origin": "null"}, json={}).status_code == 403
+    assert client.post(url, json={}).status_code == 409
+    state.idea_service.create_idea(cid, "chapter", "a", "b", chapter_id=ch)
+    state.idea_service.create_idea(cid, "chat", "c", "d")
+    with state.db.session() as conn:
+        conn.execute(
+            "INSERT INTO question_units(id,course_id,chapter_id,updated_at) VALUES('q1',?,?,?)",
+            (cid, ch, "2026-12-30"),
+        )
+    qfile = state.question_service._sync_question_disk("q1") / "question.json"
+    assert client.post(f"/api/courses/{cid}/outline/confirm").is_success
+    assert "event: done" in client.post(url, json={"existing_content": "preserve"}).text
+    assert state.course_service.get_course(cid)["outline_status"] == "confirmed"
+    assert client.patch(f"/api/chapters/{ch}", json={"title": "新标题"}).is_success
+    assert client.post(f"/api/chapters/{ch}/refresh").json()["chapter"]["title"] == "新标题"
+    assert state.chapter_service.get_chapter_detail(ch)["blocks"]
+    assert qfile.exists() and len(state.idea_service.list_ideas(cid)) == 2
+    assert "event: done" in client.post(url, json={"existing_content": "reset"}).text
+    assert not qfile.exists()
+    assert state.question_service.refresh_from_disk()["questions"] == []
+    assert state.chapter_service.get_chapter_detail(ch) is None
+    assert not state.course_fs.list_html_files(course["slug"])
+    assert [i["source_type"] for i in state.idea_service.list_ideas(cid)] == ["chat"]

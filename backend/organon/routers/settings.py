@@ -9,6 +9,7 @@ import platform
 import shlex
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -313,6 +314,8 @@ async def _verify_single_cli_agent(agent: RegisteredCLIAgent) -> tuple[bool, str
                 temperature=0.0,
             )
             snippet = reply.strip().replace("\n", " ")[:120]
+            if reply.strip().upper() != "OK":
+                raise ValueError(f"未收到预期口令 OK，实际输出：{snippet}")
             agent.verified = True
             agent.verified_ok = True
             agent.verify_output = f"实测通过：{snippet or 'OK'}"
@@ -335,19 +338,18 @@ def _secrets_path(db: Database) -> Path:
 
 def load_provider_secrets(db: Database) -> dict[str, str]:
     path = _secrets_path(db)
-    if not path.exists():
-        return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {
-                str(k): str(v).strip()
-                for k, v in raw.items()
-                if isinstance(k, str) and isinstance(v, str) and v.strip()
-            }
-    except Exception:
+        if not isinstance(raw, dict) or not all(isinstance(v, str) for v in raw.values()):
+            raise ValueError("invalid secrets format")
+    except FileNotFoundError:
         return {}
-    return {}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="无法读取 provider_secrets.json，请检查文件格式和权限。原文件未覆盖。",
+        ) from exc
+    return {k: v.strip() for k, v in raw.items() if v.strip()}
 
 
 def save_provider_secret(db: Database, provider_id: str, api_key: str) -> None:
@@ -357,6 +359,10 @@ def save_provider_secret(db: Database, provider_id: str, api_key: str) -> None:
         secrets[provider_id] = cleaned
     else:
         secrets.pop(provider_id, None)
+    _write_secrets(db, secrets)
+
+
+def _write_secrets(db: Database, secrets: dict[str, str]) -> None:
     path = _secrets_path(db)
     atomic_write_text(path, json.dumps(secrets, ensure_ascii=False, indent=2) + "\n")
     try:
@@ -386,7 +392,9 @@ def resolve_provider_api_key(
     return None, "none"
 
 
-def load_settings(db: Database, default_general: GeneralSettings | None = None) -> AppSettings:
+def load_settings(
+    db: Database, default_general: GeneralSettings | None = None, *, with_secrets: bool = True
+) -> AppSettings:
     with db.session() as conn:
         row = conn.execute(
             "SELECT value_json FROM app_settings WHERE key = ?", (SETTINGS_KEY,)
@@ -403,7 +411,7 @@ def load_settings(db: Database, default_general: GeneralSettings | None = None) 
             settings.general.kb_dir = default_general.kb_dir
         if not settings.general.questions_dir.strip():
             settings.general.questions_dir = default_general.questions_dir
-    secrets = load_provider_secrets(db)
+    secrets = load_provider_secrets(db) if with_secrets else {}
     for provider in settings.models.providers:
         provider.api_key = secrets.get(provider.id, "")
     return settings
@@ -423,19 +431,20 @@ def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
     if state is None:
         return
     cfg = state.config
+    # Validate every directory before changing any live service.
+    for value in (general.courses_dir, general.kb_dir, general.questions_dir):
+        if value.strip():
+            Path(value).expanduser().resolve().mkdir(parents=True, exist_ok=True)
     if general.courses_dir.strip():
         c_dir = Path(general.courses_dir).expanduser().resolve()
-        c_dir.mkdir(parents=True, exist_ok=True)
         cfg.courses_dir = c_dir
         state.course_fs.courses_dir = c_dir
     if general.kb_dir.strip():
         k_dir = Path(general.kb_dir).expanduser().resolve()
-        k_dir.mkdir(parents=True, exist_ok=True)
         cfg.kb_dir = k_dir
         state.kb.kb_dir = k_dir
     if general.questions_dir.strip():
         q_dir = Path(general.questions_dir).expanduser().resolve()
-        q_dir.mkdir(parents=True, exist_ok=True)
         cfg.questions_dir = q_dir
         if hasattr(state, "question_service"):
             state.question_service.questions_dir = q_dir
@@ -501,7 +510,8 @@ async def get_settings(request: Request) -> SettingsResponse:
     # On a fresh machine with no registered CLI agents yet, auto-detect installed AI CLIs
     if not settings.models.registered_cli_agents:
         auto_found = await asyncio.to_thread(discover_installed_cli_agents_sync, [], None)
-        if auto_found:
+        settings = load_settings(db, default_general=default_gen)
+        if auto_found and not settings.models.registered_cli_agents:
             settings.models.registered_cli_agents = auto_found
             save_settings(db, settings)
     return SettingsResponse(
@@ -539,8 +549,19 @@ async def discover_cli_models(
         )
         verified_count = sum(1 for ok, _ in results if ok)
 
-    settings.models.registered_cli_agents = discovered
-    save_settings(db, settings)
+    # Preserve edits made while discovery or smoke tests were awaiting the CLI.
+    latest = load_settings(db, default_general=default_gen)
+    before = {a.command: a for a in settings.models.registered_cli_agents}
+    current = {a.command: a for a in latest.models.registered_cli_agents}
+    found = {a.command: a for a in discovered}
+    for cmd in before.keys() | current.keys():
+        if current.get(cmd) != before.get(cmd):
+            if cmd in current:
+                found[cmd] = current[cmd]
+            else:
+                found.pop(cmd, None)
+    latest.models.registered_cli_agents = list(found.values())
+    save_settings(db, latest)
     reloaded = load_settings(db, default_general=default_gen)
     resp = SettingsResponse(
         settings=reloaded,
@@ -573,8 +594,16 @@ async def verify_cli_model(agent_id: str, request: Request) -> dict[str, Any]:
     if agent is None:
         raise HTTPException(status_code=404, detail=f"CLI agent '{agent_id}' not found")
 
+    original = agent.model_copy(deep=True)
     ok, output = await _verify_single_cli_agent(agent)
-    save_settings(db, settings)
+    latest = load_settings(db, default_general=default_gen)
+    current = next((a for a in latest.models.registered_cli_agents if a.id == agent.id), None)
+    if current != original:
+        raise HTTPException(409, "验证期间 CLI 配置已变更，请重新验证")
+    current.verified = agent.verified
+    current.verified_ok = agent.verified_ok
+    current.verify_output = agent.verify_output
+    save_settings(db, latest)
     reloaded = load_settings(db, default_general=default_gen)
     resp = SettingsResponse(
         settings=reloaded,
@@ -595,7 +624,6 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
     db: Database = request.app.state.db
     default_gen = default_general_from_config(request.app.state.config)
     current = load_settings(db, default_general=default_gen)
-    existing_secrets = load_provider_secrets(db)
     updated = current.model_copy(
         update={
             k: v
@@ -628,17 +656,28 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
                 .resolve()
             ),
         )
-        apply_general_paths_to_app(request.app, updated.general)
-        watcher_mgr = getattr(request.app.state, "watcher_manager", None)
-        if watcher_mgr is not None:
-            await watcher_mgr.restart_if_paths_changed()
+        try:
+            apply_general_paths_to_app(request.app, updated.general)
+        except OSError as exc:
+            raise HTTPException(400, f"无法使用存储目录：{exc}") from exc
     if payload.models is not None:
+        existing = load_provider_secrets(db)
+        retained = {p.id for p in updated.models.providers}
+        secrets = {k: v for k, v in existing.items() if k in retained}
         for provider in updated.models.providers:
             if provider.api_key.strip():
-                save_provider_secret(db, provider.id, provider.api_key)
-            else:
-                provider.api_key = existing_secrets.get(provider.id, "")
-    save_settings(db, updated)
+                secrets[provider.id] = provider.api_key.strip()
+        if secrets != existing:
+            _write_secrets(db, secrets)
+    try:
+        save_settings(db, updated)
+    except Exception:
+        if payload.general is not None:
+            apply_general_paths_to_app(request.app, current.general)
+        raise
+    watcher_mgr = getattr(request.app.state, "watcher_manager", None)
+    if watcher_mgr is not None:
+        await watcher_mgr.restart_if_paths_changed()
     reloaded = load_settings(db, default_general=default_gen)
     return SettingsResponse(
         settings=reloaded,
@@ -658,7 +697,7 @@ def _profile_dir(request: Request) -> Path:
 async def upload_profile_avatar(
     request: Request, file: Annotated[UploadFile, File(...)]
 ) -> SettingsResponse:
-    raw = await file.read()
+    raw = await file.read(MAX_AVATAR_BYTES + 1)
     if len(raw) == 0:
         raise HTTPException(status_code=400, detail="头像文件不能为空")
     if len(raw) > MAX_AVATAR_BYTES:
@@ -677,20 +716,19 @@ async def upload_profile_avatar(
     settings = load_settings(db, default_general=default_gen)
 
     p_dir = _profile_dir(request)
-    if settings.profile.avatar_filename:
-        old_path = p_dir / Path(settings.profile.avatar_filename).name
-        old_path.unlink(missing_ok=True)
-
-    import time
-
-    fname = f"avatar_{int(time.time() * 1000)}{suffix}"
+    previous = settings.profile.avatar_filename
+    fname = f"avatar_{uuid.uuid4().hex}{suffix}"
     target = p_dir / fname
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_bytes(raw)
-    tmp.replace(target)
-
+    with target.open("xb") as fh:
+        fh.write(raw)
     settings.profile.avatar_filename = fname
-    save_settings(db, settings)
+    try:
+        save_settings(db, settings)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    if previous:
+        (p_dir / Path(previous).name).unlink(missing_ok=True)
     reloaded = load_settings(db, default_general=default_gen)
     return SettingsResponse(
         settings=reloaded,
@@ -719,11 +757,11 @@ async def delete_profile_avatar(request: Request) -> SettingsResponse:
     db: Database = request.app.state.db
     default_gen = default_general_from_config(request.app.state.config)
     settings = load_settings(db, default_general=default_gen)
-    if settings.profile.avatar_filename:
-        target = _profile_dir(request) / Path(settings.profile.avatar_filename).name
-        target.unlink(missing_ok=True)
+    previous = settings.profile.avatar_filename
     settings.profile.avatar_filename = ""
     save_settings(db, settings)
+    if previous:
+        (_profile_dir(request) / Path(previous).name).unlink(missing_ok=True)
     reloaded = load_settings(db, default_general=default_gen)
     return SettingsResponse(
         settings=reloaded,

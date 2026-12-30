@@ -265,6 +265,7 @@ export interface Course {
   difficulty: CourseDifficulty;
   settings: Record<string, unknown>;
   outline_status: "draft" | "confirmed";
+  outline_protected: boolean;
   chapters: ChapterSummary[];
   html_files: string[];
   created_at: string;

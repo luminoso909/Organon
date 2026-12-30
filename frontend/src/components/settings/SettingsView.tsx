@@ -34,7 +34,7 @@ import {
   isValidHex,
   THEME_PRESETS,
 } from "@/lib/themeEngine";
-import { confirmAction } from "@/stores/confirmStore";
+import { confirmAction, showTerminalBusyAlert } from "@/stores/confirmStore";
 import { useCourseStore } from "@/stores/courseStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -61,7 +61,6 @@ export function SettingsView() {
   const setSection = useWorkspaceStore((s) => s.setActiveSettingsSection);
   const settingsScrollTopBySection = useWorkspaceStore((s) => s.settingsScrollTopBySection);
   const setSettingsScrollTop = useWorkspaceStore((s) => s.setSettingsScrollTop);
-  const sendToTerminal = useWorkspaceStore((s) => s.sendToTerminal);
   const revealRightDockPanel = useWorkspaceStore((s) => s.revealRightDockPanel);
   const terminalConnected = useWorkspaceStore((s) => s.terminalConnected);
   const terminalBusy = useWorkspaceStore((s) => s.terminalBusy);
@@ -75,6 +74,9 @@ export function SettingsView() {
     about,
     saving,
     loadAbout,
+    loaded,
+    loadError,
+    loadSettings,
     updateGeneral,
     updateProfile,
     uploadAvatar,
@@ -87,8 +89,7 @@ export function SettingsView() {
     testProvider,
     applySettingsResponse,
   } = useSettingsStore();
-  const { openLocalFolder, refreshCoursesFromDisk, refreshKBFromDisk, refreshQuestionsFromDisk } =
-    useCourseStore();
+  const openLocalFolder = useCourseStore((s) => s.openLocalFolder);
 
   const [generalDraft, setGeneralDraft] = useState<GeneralSettings>(settings.general);
   const [generalMsg, setGeneralMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -227,12 +228,10 @@ export function SettingsView() {
     setGeneralMsg(null);
     try {
       await updateGeneral(generalDraft);
-      await Promise.all([
-        refreshCoursesFromDisk().catch(() => {}),
-        refreshKBFromDisk().catch(() => {}),
-        refreshQuestionsFromDisk().catch(() => {}),
-      ]);
-      setGeneralMsg({ ok: true, text: "默认本地存储路径已保存并生效，并已同步扫描本地条目。" });
+      setGeneralMsg({
+        ok: true,
+        text: "路径已切换，原索引已保留。请先迁移文件，再手动刷新对应列表。刷新会清理新目录中缺失的条目。",
+      });
     } catch (err) {
       setGeneralMsg({ ok: false, text: String(err) });
     }
@@ -495,16 +494,54 @@ export function SettingsView() {
     }
   };
 
-  const handleRunAssistInTerminal = (script: string) => {
+  const handleRunAssistInTerminal = async (script: string) => {
     if (!script.trim()) return;
     if (terminalBusy) {
+      void showTerminalBusyAlert(terminalProcess);
       setShortcutError(
-        `当前右侧终端正在运行进程（${terminalProcess || "前台进程"}），请等待结束或按 Ctrl+C 后再执行安装命令。`
+        `当前右侧终端正在运行进程（${terminalProcess || "前台进程"}），已阻断发送。`
       );
       return;
     }
+    const confirmed = await confirmAction({
+      title: "确认将以下命令发送到终端？",
+      description: script,
+      confirmLabel: "发送并执行",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    try {
+      const status = await apiFetch<{ connected: boolean; busy: boolean; process: string }>(
+        "/api/terminal/status"
+      );
+      useWorkspaceStore.getState().setTerminalStatus(status);
+      if (status.busy) {
+        void showTerminalBusyAlert(status.process);
+        setShortcutError(
+          `当前右侧终端正在运行进程（${status.process || "前台进程"}），已阻断发送。`
+        );
+        return;
+      }
+    } catch {
+      setShortcutError("无法确认终端状态，已阻断发送。");
+      return;
+    }
+
+    const workspace = useWorkspaceStore.getState();
+    workspace.revealRightDockPanel("terminal");
+    if (
+      workspace.terminalBusy ||
+      !workspace.terminalConnected ||
+      !workspace.terminalWriter?.(script + "\n")
+    ) {
+      if (workspace.terminalBusy) {
+        void showTerminalBusyAlert(workspace.terminalProcess);
+      }
+      setShortcutError("终端未连接或正在运行其他任务，命令未发送。请检查后重试。");
+      return;
+    }
     setShortcutError(null);
-    sendToTerminal(`${script}\n`);
   };
 
   const handleAdoptRecommendedCommand = async (shortcutId: string, recommended: string) => {
@@ -587,6 +624,19 @@ export function SettingsView() {
       registered_cli_agents: registeredCliAgents.filter((a) => a.id !== agent.id),
     });
   };
+
+  if (!loaded) {
+    return (
+      <div className="p-6 text-sm" role="status">
+        {loadError ? (
+          <>
+            <p>读取设置失败，已暂停编辑。{loadError}</p>
+            <button type="button" className="mt-3 underline" onClick={loadSettings}>重新加载设置</button>
+          </>
+        ) : "正在读取设置…"}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1555,7 +1605,9 @@ export function SettingsView() {
 
                       <div className="grid grid-cols-2 gap-3 text-xs">
                         <label className="space-y-1">
-                          <span style={{ color: "var(--org-muted)" }}>Base URL</span>
+                          <span style={{ color: "var(--org-muted)" }}>
+                            Base URL（更换地址后将继续使用当前密钥，请确认目标可信）
+                          </span>
                           <input
                             value={p.base_url}
                             onChange={(e) =>
@@ -1690,6 +1742,20 @@ export function SettingsView() {
               </div>
             </section>
 
+            <div className="text-xs" style={{ color: "var(--org-muted)" }}>
+              联网检索支持 DuckDuckGo，无需密钥。Tavily 和 Brave 暂未开放。
+              {models.web_search.provider !== "duckduckgo" && (
+                <button
+                  className="ml-2 underline"
+                  onClick={() => updateModels({
+                    ...models, web_search: { ...models.web_search, provider: "duckduckgo" },
+                  })}
+                >
+                  切换到 DuckDuckGo
+                </button>
+              )}
+            </div>
+
             {/* Embedding */}
             <section
               className="rounded-xl border p-4 space-y-3"
@@ -1701,6 +1767,9 @@ export function SettingsView() {
                   sqlite-vec: {vecAvailable ? "已启用" : "降级 FTS5"}
                 </span>
               </div>
+              <p className="text-xs" style={{ color: "var(--org-muted)" }}>
+                更换模型时请保持向量维度一致。维度不同会保留原索引，查询仅使用关键词检索，新文档无法写入向量库。
+              </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <label className="block space-y-1">
                   <span style={{ color: "var(--org-muted)" }}>后端类型</span>

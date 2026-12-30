@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 from organon.kb.retriever import KBService
@@ -36,11 +37,10 @@ class ChatService:
 
         rag_hits: list[dict[str, Any]] = []
         if use_kb and last_user.strip():
-            cat_ids = (
-                course["mounted_category_ids"]
-                if course and course["mounted_category_ids"]
-                else None
-            )
+            if course_id is not None and course is None:
+                yield ("error", {"message": "课程不存在，已停止知识库检索"})
+                return
+            cat_ids = (course["mounted_category_ids"] or []) if course else None
             rag_hits = await self.kb.search(
                 query=last_user,
                 embedding_cfg=settings.models.embedding,
@@ -107,7 +107,8 @@ class ChatService:
             )
 
         llm = llm_override or resolve_llm_provider(settings, role="chat")
-        async for delta in llm.stream(llm_msgs, temperature=0.4):
-            yield ("delta", {"delta": delta})
+        async with aclosing(llm.stream(llm_msgs, temperature=0.4)) as tokens:
+            async for delta in tokens:
+                yield ("delta", {"delta": delta})
 
         yield ("done", {})

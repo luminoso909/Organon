@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,6 +24,8 @@ from organon.storage.course_fs import (
     CourseFS,
     ResourceDirectoryMissingError,
     ascii_course_folder,
+    atomic_write_json,
+    read_json,
 )
 
 DIFFICULTY_LABELS: dict[str, str] = {
@@ -37,6 +40,7 @@ class CourseService:
         self.db = db
         self.course_fs = course_fs
         self.kb = kb
+        self.remove_question_files: Callable[[str, str], None] | None = None
 
     @staticmethod
     def _normalize_difficulty(difficulty: str | None) -> str:
@@ -118,11 +122,25 @@ class CourseService:
                 out.append(c)
         return out
 
+    @staticmethod
+    def _outline_protected(conn: sqlite3.Connection, course_id: str) -> bool:
+        return bool(conn.execute(
+            """SELECT EXISTS(
+                SELECT 1 FROM chapters ch WHERE ch.course_id = ? AND
+                (ch.status = 'generating' OR EXISTS(
+                    SELECT 1 FROM chapter_blocks b WHERE b.chapter_id = ch.id
+                ))
+            ) OR EXISTS(SELECT 1 FROM question_units WHERE course_id = ?)
+              OR EXISTS(SELECT 1 FROM idea_annotations WHERE course_id = ?)""",
+            (course_id, course_id, course_id),
+        ).fetchone()[0])
+
     def get_course(self, course_id: str) -> dict[str, Any] | None:
         with self.db.session() as conn:
             row = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
             if row is None:
                 return None
+            protected = self._outline_protected(conn, course_id)
             ch_rows = conn.execute(
                 "SELECT * FROM chapters WHERE course_id = ? ORDER BY chapter_number ASC",
                 (course_id,),
@@ -190,6 +208,7 @@ class CourseService:
             ),
             "settings": json.loads(row["settings_json"]),
             "outline_status": row["outline_status"],
+            "outline_protected": protected,
             "chapters": chapters,
             "html_files": self.course_fs.list_html_files(row["slug"]),
             "created_at": row["created_at"],
@@ -269,12 +288,35 @@ class CourseService:
         self.sync_course_disk(course_id)
         return self.get_course(course_id)
 
+    @staticmethod
+    def html_owner(
+        course: dict[str, Any], filename: str, chapter_id: str | None
+    ) -> tuple[str | None, int | None]:
+        owners = [
+            ch for ch in course["chapters"]
+            if any(it["html_filename"] == filename for it in ch["interactive_items"])
+        ]
+        if chapter_id:
+            owners = [ch for ch in owners if ch["id"] == chapter_id]
+        if len(owners) == 1:
+            return owners[0]["id"], owners[0]["chapter_number"]
+        if owners or chapter_id:
+            raise ResourceDirectoryMissingError("请指定交互 HTML 所属的章节")
+        return None, None
+
     def delete_course(self, course_id: str) -> bool:
         course = self.get_course(course_id)
         if course is None:
             return False
         with self.db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM question_units WHERE course_id=?", (course_id,)
+            )]
             conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+        if self.remove_question_files:
+            for qid in ids:
+                self.remove_question_files(qid, course["slug"])
         cdir = self.course_fs.course_dir(course["slug"])
         if cdir.exists():
             shutil.rmtree(cdir, ignore_errors=True)
@@ -294,7 +336,11 @@ class CourseService:
             row = conn.execute("SELECT * FROM chapters WHERE id = ?", (chapter_id,)).fetchone()
             if row is None:
                 return None
-        self.require_course_folder(row["course_id"])
+        course = self.require_course_folder(row["course_id"])
+        path = self.course_fs.find_chapter_file(course["slug"], chapter_id)
+        snapshot = read_json(path) if path else None
+        if path and (not isinstance(snapshot, dict) or snapshot.get("id") != chapter_id):
+            raise ValueError("章节文件不完整，暂时无法保存")
         with self.db.session() as conn:
             new_title = title.strip() if title is not None and title.strip() else row["title"]
             new_summary = summary_md if summary_md is not None else row["summary_md"]
@@ -306,6 +352,9 @@ class CourseService:
             conn.execute("UPDATE courses SET updated_at = ? WHERE id = ?", (now, row["course_id"]))
             updated = conn.execute("SELECT * FROM chapters WHERE id = ?", (chapter_id,)).fetchone()
 
+        if path and snapshot:
+            snapshot.update(title=new_title, summary_md=new_summary, updated_at=now)
+            atomic_write_json(path, snapshot)
         self.sync_course_disk(row["course_id"])
         return dict(updated) if updated else None
 
@@ -330,12 +379,19 @@ class CourseService:
         instruction: str = "",
         enable_web_search: bool = False,
         llm_override: BaseLLMProvider | None = None,
+        existing_content: str | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         course = self.get_course(course_id)
         if course is None:
             yield ("error", {"message": "Course not found"})
             return
         self.course_fs.require_course_dir(course["slug"], course["title"])
+        preserve = existing_content == "preserve"
+        reset = existing_content == "reset"
+        remove_question_files = self.remove_question_files
+        if course["outline_protected"] and not (preserve or reset):
+            yield ("error", {"message": "课程已有内容，请先确认保留或重置"})
+            return
 
         yield (
             "status",
@@ -359,6 +415,8 @@ class CourseService:
         web_refs: list[dict[str, str]] = []
         if enable_web_search or settings.models.web_search.enabled:
             yield ("status", {"stage": "web_search", "message": "正在补充联网检索参考..."})
+            if settings.models.web_search.provider != "duckduckgo":
+                raise ValueError("Tavily / Brave 暂未开放，请使用 DuckDuckGo")
             web_refs = await lightweight_web_search(search_query, max_results=3)
 
         toc_text = (
@@ -404,6 +462,14 @@ class CourseService:
             "请规划 4 到 8 个章节，每章目标清晰、重点突出。"
         )
 
+        if preserve:
+            existing = [(ch["chapter_number"], ch["title"], ch["summary_md"])
+                        for ch in course["chapters"]]
+            user_prompt += (
+                "\n重要：保留以下现有章节，仅根据原章节更新 overview_md，无需生成新章节。"
+                + json.dumps(existing, ensure_ascii=False)
+            )
+
         yield ("status", {"stage": "planning", "message": "AI 正在规划课程大纲与各章概述..."})
 
         llm = llm_override or resolve_llm_provider(settings, role="outline")
@@ -412,21 +478,51 @@ class CourseService:
             temperature=0.35,
         )
         parsed = extract_json_payload(raw)
-        overview_md = str(parsed.get("overview_md", "")).strip()
-        raw_chapters = parsed.get("chapters", [])
-        if not isinstance(raw_chapters, list) or not raw_chapters:
-            raise ValueError("LLM 未返回有效的 chapters 列表")
+        overview_md = parsed.get("overview_md")
+        if not isinstance(overview_md, str) or not overview_md.strip():
+            raise ValueError("LLM 未返回有效的课程概览")
+        raw_chapters = [] if preserve else parsed.get("chapters")
+        if not preserve and (
+            not isinstance(raw_chapters, list) or not raw_chapters
+            or any(not isinstance(ch, dict) or not isinstance(ch.get("title"), str)
+                   or not ch["title"].strip() for ch in raw_chapters)
+        ):
+            raise ValueError("LLM 未返回有效的章节列表")
 
+        self.course_fs.require_course_dir(course["slug"], course["title"])
         now = datetime.now(UTC).isoformat()
+        removed_questions = []
         with self.db.session() as conn:
-            conn.execute("DELETE FROM chapters WHERE course_id = ?", (course_id,))
+            conn.execute("BEGIN IMMEDIATE")
+            if not preserve:
+                current = conn.execute(
+                    "SELECT id, status FROM chapters WHERE course_id=? ORDER BY chapter_number",
+                    (course_id,),
+                ).fetchall()
+                if (any(ch["status"] == "generating" for ch in current)
+                        or [ch["id"] for ch in current] != [c["id"] for c in course["chapters"]]
+                        or (not reset and self._outline_protected(conn, course_id))):
+                    raise ValueError("课程内容已变化或章节正在生成，请刷新后重新确认")
+                if reset:
+                    removed_questions = [r[0] for r in conn.execute(
+                        "SELECT id FROM question_units WHERE course_id=?", (course_id,)
+                    )]
+                    if removed_questions and not remove_question_files:
+                        raise ValueError("无法同步清理题库，已取消重置")
+                    conn.execute("DELETE FROM question_units WHERE course_id=?", (course_id,))
+                    conn.execute(
+                        "DELETE FROM idea_annotations WHERE course_id=? "
+                        "AND (chapter_id IS NOT NULL OR block_id IS NOT NULL)", (course_id,)
+                    )
+                conn.execute("DELETE FROM chapters WHERE course_id=?", (course_id,))
             conn.execute(
                 """
                 UPDATE courses
-                SET overview_md = ?, outline_status = 'draft', updated_at = ?
+                SET overview_md = ?, outline_status = CASE WHEN ? THEN outline_status
+                    ELSE 'draft' END, updated_at = ?
                 WHERE id = ?
                 """,
-                (overview_md, now, course_id),
+                (overview_md, preserve, now, course_id),
             )
             for idx, item in enumerate(raw_chapters, start=1):
                 ch_id = uuid.uuid4().hex[:12]
@@ -443,6 +539,27 @@ class CourseService:
                     (ch_id, course_id, ch_num, ch_title, ch_summary, now),
                 )
 
+        if reset:
+            from organon.services.idea_service import IdeaService
+
+            slug = course["slug"]
+            if remove_question_files:
+                for qid in removed_questions:
+                    remove_question_files(qid, slug)
+            for ch in course["chapters"]:
+                # Leave unrelated user files in the folder alone.
+                path = self.course_fs.find_chapter_file(slug, ch["id"])
+                if path and path.resolve().is_relative_to(
+                    self.course_fs.course_dir(slug).resolve()
+                ):
+                    path.unlink(missing_ok=True)
+                for item in ch["interactive_items"]:
+                    self.course_fs.delete_html(
+                        slug, item["html_filename"], chapter_id=ch["id"],
+                        chapter_number=ch["chapter_number"],
+                    )
+            ideas = IdeaService(self.db, self.course_fs, self).list_ideas(course_id)
+            self.course_fs.write_ideas(slug, ideas)
         self.sync_course_disk(course_id)
         updated_course = self.get_course(course_id)
         yield ("done", {"course": updated_course})

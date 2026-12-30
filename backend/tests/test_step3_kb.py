@@ -145,6 +145,22 @@ async def test_kb_category_enforcement_and_hybrid_search(tmp_path: Path) -> None
     if db.vec_available:
         assert hits_a[0]["match_source"] == "hybrid"
 
+        class MovingEmbedder(FakeEmbedder):
+            async def embed(self, texts):
+                kb.assign_document_category(doc1["id"], self.destination)
+                return await super().embed(texts)
+
+        for destination in (None, cat_b["id"]):
+            embedder = MovingEmbedder()
+            embedder.destination = destination
+            kb.assign_document_category(doc1["id"], cat_a["id"])
+            assert not await kb.search(
+                query="Hermitian eigenvalues",
+                embedding_cfg=EmbeddingConfig(provider="disabled"),
+                category_ids=[cat_a["id"]],
+                embedder_override=embedder,
+            )
+
     # 4. Reassign doc1 to Category B (single category only)
     kb.assign_document_category(doc1["id"], cat_b["id"])
     assert (
@@ -196,3 +212,51 @@ def test_kb_category_rest_endpoints(tmp_path: Path) -> None:
     assert uncat.json()["category_id"] is None
     search2 = client.post("/api/kb/search", json={"query": "dot-product"})
     assert search2.json()["hits"] == []
+
+
+def test_overlap_page_and_rejected_upload_cleanup(tmp_path: Path) -> None:
+    pages = [ParsedPage(i, text) for i, text in enumerate(["a" * 22, "tail", "b" * 22], 1)]
+    doc = ParsedDocument("book", "pymupdf", 3, [], pages, "")
+    chunks = chunk_parsed_document(doc, max_chars=32, overlap_chars=4)
+    assert [(c.page_start, c.page_end) for c in chunks] == [(1, 2), (2, 3)]
+
+    client = TestClient(create_app(tmp_path, enable_watcher=False))
+    with pymupdf.open() as blank:
+        blank.new_page()
+        for content in (blank.tobytes(), b"not a PDF", b""):
+            response = client.post("/api/kb/upload", files={"file": ("test.pdf", content)})
+            assert response.status_code == 400, response.text
+            assert not list((tmp_path / "kb").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_scoped_vector_neighbors_and_dimension_guard(tmp_path: Path) -> None:
+    db = Database(tmp_path / "organon.db")
+    init_db(db)
+    if not db.vec_available:
+        pytest.skip("sqlite-vec unavailable")
+    kb = KBService(db, tmp_path / "kb")
+    config = EmbeddingConfig(provider="disabled")
+    small = kb.create_category("small")["id"]
+    large = kb.create_category("large")["id"]
+
+    async def ingest(cat, content, embedder):
+        return await kb.ingest_bytes(
+            "book.md", content, config, category_id=cat, embedder_override=embedder
+        )
+
+    for _ in range(6):
+        await ingest(large, b"spectral", FakeEmbedder())
+    one = await ingest(small, b"attention", FakeEmbedder())
+
+    class Different(FakeEmbedder):
+        async def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    with pytest.raises(ValueError, match="维"):
+        await ingest(small, b"new book", Different())
+    assert len(list((tmp_path / "kb").iterdir())) == 7
+    hits = await kb.search(
+        "eigen", config, category_ids=[small], top_k=1, embedder_override=FakeEmbedder()
+    )
+    assert [(h["doc_id"], h["match_source"]) for h in hits] == [(one["id"], "vec")]

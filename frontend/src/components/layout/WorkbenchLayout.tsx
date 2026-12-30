@@ -206,6 +206,7 @@ interface WorkbenchLayoutProps {
   terminalPanel: React.ReactNode;
   questionIdeaPanel: React.ReactNode;
   questionAnswerPanel: React.ReactNode;
+  questionInteractivePanel: React.ReactNode;
   floatingOverlay?: React.ReactNode;
 }
 
@@ -216,6 +217,7 @@ export function WorkbenchLayout({
   terminalPanel,
   questionIdeaPanel,
   questionAnswerPanel,
+  questionInteractivePanel,
   floatingOverlay,
 }: WorkbenchLayoutProps) {
   const leftWidth = useWorkspaceStore((s) => s.leftWidth);
@@ -424,6 +426,7 @@ export function WorkbenchLayout({
             terminalPanel={terminalPanel}
             questionIdeaPanel={questionIdeaPanel}
             questionAnswerPanel={questionAnswerPanel}
+            questionInteractivePanel={questionInteractivePanel}
           />
         </div>
       </section>

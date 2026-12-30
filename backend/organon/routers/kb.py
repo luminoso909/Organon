@@ -87,14 +87,11 @@ async def upload_document(
 ) -> dict[str, object]:
     kb: KBService = request.app.state.kb
     settings = load_settings(request.app.state.db)
-    raw = await file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="上传文件为空")
     resolved_cat = category_id.strip() if category_id and category_id.strip() else None
     try:
         return await kb.ingest_bytes(
             filename=file.filename or "document.pdf",
-            content=raw,
+            content=file.file,
             embedding_cfg=settings.models.embedding,
             title=title.strip() if title and title.strip() else None,
             parser_type=parser_type,

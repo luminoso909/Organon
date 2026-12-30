@@ -12,6 +12,7 @@ import { ProblemsView } from "@/components/problems/ProblemsView";
 import {
   ActiveQuestionAnswerPanel,
   ActiveQuestionIdeaPanel,
+  ActiveQuestionInteractivePanel,
 } from "@/components/problems/QuestionSubPanels";
 import { LeftSidebar } from "@/components/sidebar/LeftSidebar";
 import { TerminalPanel } from "@/components/terminal/TerminalPanel";
@@ -44,6 +45,7 @@ export function App() {
   const openLocalFolder = useCourseStore((s) => s.openLocalFolder);
   const selectCourse = useCourseStore((s) => s.selectCourse);
   const createCourse = useCourseStore((s) => s.createCourse);
+  const setSelectedQuestionId = useCourseStore((s) => s.setSelectedQuestionId);
   const openTab = useWorkspaceStore((s) => s.openTab);
   const leftCollapsed = useWorkspaceStore((s) => s.leftCollapsed);
   const leftWidth = useWorkspaceStore((s) => s.leftWidth);
@@ -180,7 +182,13 @@ export function App() {
     }
 
     if (tab.kind === "problems") {
-      return <ProblemsView />;
+      return (
+        <ProblemsView
+          key={tab.id}
+          chapterId={tab.chapterId}
+          courseId={tab.courseId}
+        />
+      );
     }
 
     if (tab.kind === "question-idea") {
@@ -189,6 +197,10 @@ export function App() {
 
     if (tab.kind === "question-answer") {
       return <ActiveQuestionAnswerPanel />;
+    }
+
+    if (tab.kind === "question-interactive") {
+      return <ActiveQuestionInteractivePanel />;
     }
 
     // Minimal Overview Tab: All Courses / Global Knowledge Base / All Problems (each with Refresh & Open Folder)
@@ -461,7 +473,7 @@ export function App() {
                 className="w-full px-4 py-3 rounded-xl border text-left text-sm cursor-pointer hover:bg-[var(--org-hover)] transition-colors"
                 style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
               >
-                当前暂无已归档题目（Stage 2 将接入审校出题与主从分栏题库）
+                当前暂无已归档题目
               </button>
             ) : (
               <div
@@ -471,7 +483,20 @@ export function App() {
                 {questions.slice(0, 8).map((q) => (
                   <div
                     key={q.id}
-                    onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
+                    onClick={() => {
+                      setSelectedQuestionId(q.id);
+                      if (q.chapter_id) {
+                        openTab({
+                          id: `problems:chapter:${q.chapter_id}`,
+                          kind: "problems",
+                          title: `Ch.${q.chapter_number} 题库`,
+                          courseId: q.course_id,
+                          chapterId: q.chapter_id,
+                        });
+                      } else {
+                        openTab({ id: "problems", kind: "problems", title: "练习题库" });
+                      }
+                    }}
                     className="flex items-center justify-between gap-3 px-4 py-3 text-sm cursor-pointer hover:bg-[var(--org-hover)]"
                   >
                     <span className="truncate">
@@ -516,6 +541,7 @@ export function App() {
         terminalPanel={<TerminalPanel activeCourseId={activeCourseId} />}
         questionIdeaPanel={<ActiveQuestionIdeaPanel compact />}
         questionAnswerPanel={<ActiveQuestionAnswerPanel compact />}
+        questionInteractivePanel={<ActiveQuestionInteractivePanel compact />}
         floatingOverlay={<BackgroundQuizTray />}
       />
 

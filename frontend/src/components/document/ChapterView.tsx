@@ -998,8 +998,26 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
 
                   <button
                     type="button"
-                    onClick={() => setQuizModalOpen(true)}
-                    title="生成习题"
+                    onClick={() => {
+                      if (activeQuizJob?.status === "running" || chapterQuestionCount === 0) {
+                        setQuizModalOpen(true);
+                        return;
+                      }
+                      openTab({
+                        id: `problems:chapter:${detail.id}`,
+                        kind: "problems",
+                        title: `Ch.${detail.chapter_number} 题库`,
+                        courseId: detail.course_id,
+                        chapterId: detail.id,
+                      });
+                    }}
+                    title={
+                      activeQuizJob?.status === "running"
+                        ? "查看生成进度"
+                        : chapterQuestionCount > 0
+                        ? "本章题库"
+                        : "生成习题"
+                    }
                     className="relative w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
                     style={{
                       background: "var(--org-surface)",
@@ -1912,9 +1930,14 @@ const ShikiCodeBlock = React.memo(function ShikiCodeBlock({
 
   useEffect(() => {
     let cancelled = false;
-    highlightCodeToHtml(code || "", language, theme).then((res) => {
-      if (!cancelled) setHtml(res);
-    });
+    setHtml("");
+    highlightCodeToHtml(code || "", language, theme)
+      .then((res) => {
+        if (!cancelled) setHtml(res);
+      })
+      .catch(() => {
+        // The plain React text fallback remains visible if a language fails to load.
+      });
     return () => {
       cancelled = true;
     };
@@ -1955,12 +1978,11 @@ const ShikiCodeBlock = React.memo(function ShikiCodeBlock({
           </button>
         </div>
       </div>
-      <div
-        className="org-shiki"
-        dangerouslySetInnerHTML={{
-          __html: html || `<pre class="p-4 text-xs font-mono overflow-x-auto m-0">${code}</pre>`,
-        }}
-      />
+      {html ? (
+        <div className="org-shiki" dangerouslySetInnerHTML={{ __html: html }} />
+      ) : (
+        <pre className="p-4 text-xs font-mono overflow-x-auto m-0">{code}</pre>
+      )}
     </div>
   );
 });

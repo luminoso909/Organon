@@ -74,6 +74,22 @@ body,
   font-size: var(--org-size-reading);
   line-height: 1.75;
   color: var(--org-fg);
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.org-prose .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25em 0.1em;
+  margin: 0.8em 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.org-prose .katex-display > .katex {
+  display: inline-block;
+  max-width: none;
 }
 
 .org-prose h1,

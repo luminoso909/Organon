@@ -7,10 +7,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import HTTPConnection
 
 from organon import __version__
 from organon.config import AppConfig
@@ -26,7 +27,7 @@ from organon.routers import ideas as ideas_router
 from organon.routers import kb as kb_router
 from organon.routers import questions as questions_router
 from organon.routers import settings as settings_router
-from organon.services.chapter_service import ChapterService
+from organon.services.chapter_service import ChapterBusyError, ChapterService
 from organon.services.chat_service import ChatService
 from organon.services.cli_terminal_service import CLITerminalService
 from organon.services.course_service import CourseService
@@ -72,8 +73,24 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
         finally:
             await watcher_manager.stop()
 
-    app = FastAPI(title="Organon", version=__version__, lifespan=lifespan)
+    async def check_origin(conn: HTTPConnection) -> None:
+        # Sandboxed HTML has an opaque Origin. CORS alone still allows simple POSTs.
+        origin = conn.headers.get("origin")
+        if conn.scope["type"] == "http" and conn.url.path.startswith("/api/"):
+            if origin is not None and origin not in local_origins:
+                raise HTTPException(status_code=403, detail="Origin not allowed")
+
+    app = FastAPI(
+        title="Organon", version=__version__, lifespan=lifespan,
+        dependencies=[Depends(check_origin)],
+    )
     app.state.config = cfg
+    local_origins = {
+        f"http://{host}:{port}"
+        for host in ("localhost", "127.0.0.1", "[::1]")
+        for port in (5173, cfg.port)
+    }
+    app.state.ws_tickets = events_ws.SocketTickets(local_origins)
     app.state.db = db
     app.state.course_fs = course_fs
     app.state.kb = kb_service
@@ -88,8 +105,13 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
 
     # Apply persisted GeneralSettings custom paths on startup
     default_gen = settings_router.default_general_from_config(cfg)
-    persisted = settings_router.load_settings(db, default_general=default_gen)
+    persisted = settings_router.load_settings(db, default_general=default_gen, with_secrets=False)
     settings_router.apply_general_paths_to_app(app, persisted.general)
+    chapter_service.recover_interrupted_generations()
+
+    @app.exception_handler(ChapterBusyError)
+    async def handle_busy(_request: Request, exc: ChapterBusyError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(ResourceDirectoryMissingError)
     async def handle_missing_dir(
@@ -99,12 +121,7 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:8765",
-            "http://127.0.0.1:8765",
-        ],
+        allow_origins=sorted(local_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -123,19 +140,24 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
     app.include_router(terminal_ws.router)
 
     # Serve compiled frontend assets when built into backend/organon/static
-    static_dir = cfg.static_dir
+    static_dir = cfg.static_dir.resolve()
     index_html = static_dir / "index.html"
-    if static_dir.exists() and index_html.exists():
+    if index_html.is_file() and not index_html.is_symlink():
         assets_dir = static_dir / "assets"
-        if assets_dir.exists():
+        if assets_dir.is_dir() and not assets_dir.is_symlink():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
             if full_path.startswith(("api/", "ws/")) or full_path in {"api", "ws"}:
                 raise HTTPException(status_code=404, detail="API endpoint not found")
-            candidate = static_dir / full_path
-            if full_path and candidate.exists() and candidate.is_file():
+            try:
+                candidate = (static_dir / full_path).resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(404, "Invalid resource") from exc
+            if not candidate.is_relative_to(static_dir):
+                raise HTTPException(404, "Invalid resource")
+            if full_path and candidate.is_file():
                 return FileResponse(candidate)
             return FileResponse(index_html)
 

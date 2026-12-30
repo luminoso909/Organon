@@ -88,6 +88,7 @@ const DEFAULT_MODELS: ModelsSettings = {
 
 interface SettingsState {
   loaded: boolean;
+  loadError: string | null;
   effectiveMode: "light" | "dark";
   settings: AppSettings;
   cliAgents: CLIStatusItem[];
@@ -114,6 +115,7 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   loaded: false,
+  loadError: null,
   effectiveMode: "light",
   settings: {
     general: DEFAULT_GENERAL,
@@ -128,6 +130,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   saving: false,
 
   loadSettings: async () => {
+    set({ loadError: null });
     try {
       const resp = await apiFetch<SettingsResponse>("/api/settings");
       const eff = applyThemeToDocument(resp.settings.appearance);
@@ -139,9 +142,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         providerStatus: resp.provider_status,
         vecAvailable: resp.vec_available,
       });
-    } catch {
-      const eff = applyThemeToDocument(get().settings.appearance);
-      set({ loaded: true, effectiveMode: eff });
+    } catch (err) {
+      set({ loaded: false, loadError: String(err) });
     }
   },
 
@@ -155,7 +157,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   updateGeneral: async (general) => {
-    set((s) => ({ saving: true, settings: { ...s.settings, general } }));
+    set({ saving: true });
     try {
       const resp = await apiFetch<SettingsResponse>("/api/settings", {
         method: "PATCH",

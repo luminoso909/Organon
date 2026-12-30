@@ -89,6 +89,16 @@ def test_hot_reload_watchers_when_general_paths_change(tmp_path: Path) -> None:
         assert wm.watched_courses_dir == new_courses.resolve()
         assert wm.watched_questions_dir == new_questions.resolve()
         assert len(wm._tasks) == 2
+        bad = tmp_path / "not-a-folder"
+        bad.write_text("file")
+        failed = client.patch("/api/settings", json={
+            "general": {"courses_dir": str(tmp_path / "unused"), "kb_dir": str(bad)}
+        })
+        assert failed.status_code == 400
+        assert app.state.course_fs.courses_dir == new_courses.resolve()
+        assert wm.watched_courses_dir == new_courses.resolve()
+        assert client.get("/api/settings").json()["settings"]["general"]["kb_dir"] == str(new_kb)
+
 
 
 async def test_single_question_edit_regenerate_and_multi_scope_export(tmp_path: Path) -> None:
@@ -351,6 +361,11 @@ def test_cli_auto_discovery_and_smoke_verification(
         assert ver.status_code == 200
         assert ver.json()["ok"] is True
 
+        # A non-empty error message with exit status 0 is not a successful smoke test.
+        (bin_dir / "mycustomai").write_text("#!/bin/sh\necho 'login required'\n")
+        failed = client.post("/api/models/cli/mycustomai/verify")
+        assert not failed.json()["ok"]
+
         # Verify persisted into settings
         st = client.get("/api/settings").json()
         reg_cmds = [a["command"] for a in st["settings"]["models"]["registered_cli_agents"]]
@@ -409,3 +424,30 @@ def test_user_profile_and_avatar_1mb_limit(tmp_path: Path) -> None:
 
 
 
+
+
+def test_verify_merges_only_cli_fields(tmp_path: Path, monkeypatch: Any) -> None:
+    from organon.models.settings import RegisteredCLIAgent
+    from organon.routers.settings import load_settings, save_settings
+
+    app = create_app(tmp_path, enable_watcher=False)
+    db = app.state.db
+    initial = load_settings(db)
+    initial.models.registered_cli_agents = [
+        RegisteredCLIAgent(id="demo", name="Demo", command="demo")
+    ]
+    save_settings(db, initial)
+
+    async def delayed(agent):
+        current = load_settings(db)
+        current.profile.display_name = "并发保存"
+        save_settings(db, current)
+        agent.verified = agent.verified_ok = True
+        agent.verify_output = "OK"
+        return True, "OK"
+
+    monkeypatch.setattr("organon.routers.settings._verify_single_cli_agent", delayed)
+    assert TestClient(app).post("/api/models/cli/demo/verify").is_success
+    latest = load_settings(db)
+    assert latest.profile.display_name == "并发保存"
+    assert latest.models.registered_cli_agents[0].verified_ok is True

@@ -53,6 +53,8 @@ function TabIcon({ kind }: { kind: TabKind }) {
       return <Lightbulb className={cls} />;
     case "question-answer":
       return <CheckCircle2 className={cls} />;
+    case "question-interactive":
+      return <FileCode2 className={cls} />;
     default:
       return <Sparkles className={cls} />;
   }

@@ -20,7 +20,7 @@ class PrepareCLITaskRequest(BaseModel):
     chapter_id: str | None = None
     block_id: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
-    cli_override: Literal["agy", "claude", "codex"] | None = None
+    cli_override: str | None = None
 
 
 @router.post("/prepare-task")
@@ -28,6 +28,8 @@ async def prepare_cli_task(
     payload: PrepareCLITaskRequest, request: Request
 ) -> dict[str, Any]:
     term_status = get_terminal_runtime_status(request.app)
+    if not term_status.get("connected"):
+        raise HTTPException(409, "右侧终端尚未连接，请打开终端后重试")
     if term_status.get("busy"):
         proc_name = term_status.get("process") or "未知进程"
         raise HTTPException(

@@ -170,3 +170,69 @@ def test_settings_and_about_never_leak_api_keys(tmp_path: Path, monkeypatch) -> 
     about = client.get("/api/about")
     assert about.status_code == 200
     assert about.json()["name"] == "Organon"
+
+def test_secrets_delete_and_corrupt_file(tmp_path: Path) -> None:
+    client = TestClient(create_app(tmp_path, enable_watcher=False))
+    for provider in ("deepseek", "openai"):
+        url = f"/api/settings/providers/{provider}/api-key"
+        assert client.put(url, json={"api_key": "dummy-" + provider}).is_success
+    from organon.models.settings import AppSettings
+
+    models = AppSettings().models.model_dump()
+    models["providers"].pop()
+    assert client.patch("/api/settings", json={"models": models}).is_success
+    path = tmp_path / "provider_secrets.json"
+    assert json.loads(path.read_text()) == {"deepseek": "dummy-deepseek"}
+    path.write_text("{broken")
+    resp = client.put("/api/settings/providers/deepseek/api-key", json={"api_key": "new"})
+    assert resp.status_code == 500
+    assert "provider_secrets.json" in resp.json()["detail"]
+    assert path.read_text() == "{broken"
+
+
+def test_static_boundary(tmp_path: Path, monkeypatch) -> None:
+    from organon.config import AppConfig
+
+    cfg = AppConfig.from_env(tmp_path)
+    cfg.static_dir = tmp_path / "static"
+    cfg.static_dir.mkdir()
+    (cfg.static_dir / "index.html").write_text("app")
+    private = tmp_path / "private.txt"
+    private.write_text("private")
+    (cfg.static_dir / "outside").symlink_to(private)
+    monkeypatch.setattr(AppConfig, "from_env", lambda **kw: cfg)
+    client = TestClient(create_app(tmp_path, enable_watcher=False))
+    assert client.get("/outside").status_code == 404
+    assert client.get("/course/1").text == "app"
+
+
+def test_avatar_failed_save_preserves_previous_file(tmp_path: Path, monkeypatch) -> None:
+    client = TestClient(create_app(tmp_path, enable_watcher=False), raise_server_exceptions=False)
+    url = "/api/settings/profile/avatar"
+    assert client.post(url, files={"file": ("a.png", b"original")}).status_code == 200
+
+    def fail(*args):
+        raise OSError("DB failure")
+
+    monkeypatch.setattr("organon.routers.settings.save_settings", fail)
+    assert client.post(url, files={"file": ("b.png", b"replacement")}).status_code == 500
+    assert client.get(url).content == b"original"
+    assert len(list(tmp_path.rglob("avatar_*.png"))) == 1
+
+
+def test_upgrade_before_question_index(tmp_path: Path) -> None:
+    db = Database(tmp_path / "old.db")
+    with db.session() as conn:
+        conn.execute(
+            "CREATE TABLE question_units (id TEXT PRIMARY KEY, course_id TEXT, chapter_id TEXT, "
+            "difficulty TEXT, status TEXT, flagged INTEGER)"
+        )
+        conn.execute("INSERT INTO question_units(id) VALUES ('legacy')")
+    init_db(db)
+    init_db(db)
+    with db.session() as conn:
+        assert tuple(conn.execute(
+            "SELECT round_number, question_type, title FROM question_units WHERE id='legacy'"
+        ).fetchone()) == (1, "problem", "")
+        cols = conn.execute("PRAGMA index_info(idx_questions_filter)").fetchall()
+        assert "round_number" in {col["name"] for col in cols}

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from contextlib import aclosing
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from organon.routers.settings import load_settings
-from organon.services.chapter_service import ChapterService
+from organon.services.chapter_service import ChapterBusyError, ChapterService
 from organon.services.course_service import CourseService
 from organon.storage.watcher import sync_chapter_file_to_db
 
@@ -81,11 +82,13 @@ async def refresh_chapter_from_disk(chapter_id: str, request: Request) -> dict[s
 
     if ch_file is not None and ch_file.is_file():
         try:
-            synced_id = sync_chapter_file_to_db(db, ch_file, course_fs=course_fs)
+            synced_id = sync_chapter_file_to_db(
+                db, ch_file, course_fs=course_fs, expected_id=chapter_id
+            )
             if synced_id:
                 svc.audit_chapter_blocks(chapter_id)
                 synced_from_disk = True
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             writing_in_progress = True
 
     fresh = svc.get_chapter_detail(chapter_id) or detail
@@ -140,25 +143,36 @@ async def regenerate_chapter_summary(
     return updated
 
 
-@router.post("/chapters/{chapter_id}/generate")
-async def generate_chapter(
+async def _chapter_events(
     chapter_id: str, payload: RegenerateInstructionRequest, request: Request
-) -> StreamingResponse:
+) -> AsyncIterator[AsyncIterator[str]]:
     svc: ChapterService = request.app.state.chapter_service
     settings = load_settings(request.app.state.db)
-
-    async def event_stream() -> AsyncIterator[str]:
+    # Keep the generator under request cleanup even if the first send is cancelled.
+    async with aclosing(svc.generate_chapter_stream(
+        chapter_id, settings, instruction=payload.instruction
+    )) as stream:
         try:
-            async for evt, data in svc.generate_chapter_stream(
-                chapter_id=chapter_id,
-                settings=settings,
-                instruction=payload.instruction,
-            ):
-                yield _sse(evt, data)
-        except Exception as exc:
-            yield _sse("error", {"message": str(exc)})
+            first = await anext(stream)
+        except ChapterBusyError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+        async def event_stream() -> AsyncIterator[str]:
+            yield _sse(*first)
+            try:
+                async for evt, data in stream:
+                    yield _sse(evt, data)
+            except Exception as exc:
+                yield _sse("error", {"message": str(exc)})
+
+        yield event_stream()
+
+
+@router.post("/chapters/{chapter_id}/generate")
+async def generate_chapter(
+    events: Annotated[AsyncIterator[str], Depends(_chapter_events)],
+) -> StreamingResponse:
+    return StreamingResponse(events, media_type="text/event-stream")
 
 
 @router.post("/chapters/{chapter_id}/blocks/insert")

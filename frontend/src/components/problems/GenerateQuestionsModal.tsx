@@ -23,6 +23,8 @@ interface GenerateQuestionsModalProps {
   open: boolean;
   chapter: ChapterDetail;
   onClose: () => void;
+  inChapterProblemBank?: boolean;
+  replaceRoundNumber?: number | null;
 }
 
 const DIFFICULTY_TIERS: Array<{
@@ -106,6 +108,8 @@ export function GenerateQuestionsModal({
   open,
   chapter,
   onClose,
+  inChapterProblemBank = false,
+  replaceRoundNumber = null,
 }: GenerateQuestionsModalProps) {
   const {
     questions,
@@ -135,30 +139,49 @@ export function GenerateQuestionsModal({
   const [terminalDispatchedMsg, setTerminalDispatchedMsg] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
 
+  const chapterQuestions = useMemo(
+    () => questions.filter((q) => q.chapter_id === chapter.id),
+    [questions, chapter.id]
+  );
+
   useEffect(() => {
     if (!open) return;
     if (job) {
       setQuizJobMinimized(chapter.id, false);
     }
     const preset = chapter.quiz_preset;
-    setDirection("");
-    setDifficulty(preset?.difficulty ?? "medium");
-    const c = preset?.count ?? 10;
-    setCount(c);
-    setCountText(String(c));
-    setSelectedTypes(
-      preset?.question_types && preset.question_types.length > 0
-        ? preset.question_types
-        : ["choice", "problem", "short_answer"]
-    );
+    const roundItems =
+      replaceRoundNumber != null
+        ? chapterQuestions.filter((q) => q.round_number === replaceRoundNumber)
+        : [];
+    if (roundItems.length > 0) {
+      const prevDir = String(roundItems[0].extra_meta?.direction ?? "");
+      const prevTier = roundItems[0].extra_meta?.requested_tier as QuestionDifficulty | undefined;
+      const prevTypes = Array.from(new Set(roundItems.map((q) => q.question_type)));
+      setDirection(prevDir);
+      setDifficulty(
+        prevTier && ["easy", "medium", "hard", "expert"].includes(prevTier)
+          ? prevTier
+          : preset?.difficulty ?? "medium"
+      );
+      setCount(roundItems.length);
+      setCountText(String(roundItems.length));
+      setSelectedTypes(prevTypes.length > 0 ? prevTypes : ["choice", "problem", "short_answer"]);
+    } else {
+      setDirection("");
+      setDifficulty(preset?.difficulty ?? "medium");
+      const c = preset?.count ?? 10;
+      setCount(c);
+      setCountText(String(c));
+      setSelectedTypes(
+        preset?.question_types && preset.question_types.length > 0
+          ? preset.question_types
+          : ["choice", "problem", "short_answer"]
+      );
+    }
     setLocalError(null);
     setTerminalDispatchedMsg(null);
-  }, [open, chapter.id, chapter.quiz_preset]);
-
-  const chapterQuestions = useMemo(
-    () => questions.filter((q) => q.chapter_id === chapter.id),
-    [questions, chapter.id]
-  );
+  }, [open, chapter.id, chapter.quiz_preset, replaceRoundNumber]);
 
   const roundsSummary = useMemo(() => {
     const map = new Map<number, number>();
@@ -256,6 +279,7 @@ export function GenerateQuestionsModal({
       difficulty,
       count,
       question_types: selectedTypes,
+      ...(replaceRoundNumber != null ? { replace_round_number: replaceRoundNumber } : {}),
     });
   };
 
@@ -275,7 +299,15 @@ export function GenerateQuestionsModal({
       dismissQuizJob(chapter.id);
     }
     onClose();
-    openTab({ id: "problems", kind: "problems", title: "练习题库" });
+    if (!inChapterProblemBank) {
+      openTab({
+        id: `problems:chapter:${chapter.id}`,
+        kind: "problems",
+        title: `Ch.${chapter.chapter_number} 题库`,
+        courseId: chapter.course_id,
+        chapterId: chapter.id,
+      });
+    }
   };
 
   return (
@@ -298,7 +330,9 @@ export function GenerateQuestionsModal({
           <div className="min-w-0">
             <h2 className="text-base font-semibold flex items-center gap-2">
               <ListChecks className="w-4 h-4 shrink-0" style={{ color: "var(--org-accent)" }} />
-              生成本章练习题
+              {replaceRoundNumber != null
+                ? `重新生成第 ${replaceRoundNumber} 轮习题`
+                : "新生成一轮习题"}
             </h2>
             <p className="text-xs truncate mt-0.5" style={{ color: "var(--org-muted)" }}>
               Ch.{chapter.chapter_number} · {chapter.title}
@@ -598,7 +632,8 @@ export function GenerateQuestionsModal({
               <div className="flex items-center gap-2 text-xs font-medium">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>
-                  第 {job.roundNumber ?? 1} 轮已生成并审校完成（共 {job.doneCount} 题
+                  第 {job.roundNumber ?? 1} 轮已生成 {job.doneCount} 题（{job.savedQuestions.filter(q => q.review?.verified === true).length} 题通过核验，
+                  {job.savedQuestions.filter(q => q.review?.verified !== true).length} 题待复核
                   {job.fixedCount > 0 ? `，审校自动修正 ${job.fixedCount} 题` : ""}）
                 </span>
               </div>
@@ -608,7 +643,7 @@ export function GenerateQuestionsModal({
                 className="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
                 style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
               >
-                前往练习题库做题 →
+                {inChapterProblemBank ? "关闭并做题" : "前往本章题库做题 →"}
               </button>
             </div>
           )}
@@ -652,7 +687,9 @@ export function GenerateQuestionsModal({
           style={{ background: "var(--org-bg)" }}
         >
           <span className="text-xs" style={{ color: "var(--org-muted)" }}>
-            将作为本章第 {(roundsSummary[roundsSummary.length - 1]?.[0] ?? 0) + 1} 轮习题归档
+            {replaceRoundNumber != null
+              ? `生成完成并审校后将替换原第 ${replaceRoundNumber} 轮（中途失败保留原题）`
+              : `将作为本章第 ${(roundsSummary[roundsSummary.length - 1]?.[0] ?? 0) + 1} 轮习题归档`}
           </span>
           <div className="flex items-center gap-2">
             {isRunning ? (
@@ -687,7 +724,11 @@ export function GenerateQuestionsModal({
               ) : (
                 <Sparkles className="w-3.5 h-3.5" />
               )}
-              {busy ? "后台生成并审校中..." : `生成 ${count} 道精选习题`}
+              {busy
+                ? "后台生成并审校中..."
+                : replaceRoundNumber != null
+                ? `重生成第 ${replaceRoundNumber} 轮（${count} 题）`
+                : `生成 ${count} 道精选习题`}
             </button>
           </div>
         </div>

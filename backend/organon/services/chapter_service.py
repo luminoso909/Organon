@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,7 +20,7 @@ from organon.providers.llm import (
     resolve_llm_provider,
 )
 from organon.services.course_service import CourseService
-from organon.storage.course_fs import CourseFS
+from organon.storage.course_fs import CourseFS, read_json
 
 
 def sanitize_code_content(raw: str) -> str:
@@ -172,6 +173,10 @@ def _build_prior_context_entry(
     )
 
 
+class ChapterBusyError(RuntimeError):
+    """A generation already owns this chapter."""
+
+
 class ChapterService:
     def __init__(
         self,
@@ -184,6 +189,32 @@ class ChapterService:
         self.course_fs = course_fs
         self.kb = kb
         self.course_service = course_service
+
+    def recover_interrupted_generations(self) -> None:
+        # A replacement never changed the previous ready snapshot. A first run may
+        # have left a partial snapshot marked generating, which must remain a draft.
+        with self.db.session() as conn:
+            rows = conn.execute(
+                "SELECT ch.id, c.slug FROM chapters ch JOIN courses c ON c.id=ch.course_id "
+                "WHERE ch.status='generating'"
+            ).fetchall()
+            for row in rows:
+                status = "planned"
+                try:
+                    path = self.course_fs.find_chapter_file(row["slug"], row["id"])
+                    snapshot = read_json(path) if path else None
+                    if (isinstance(snapshot, dict) and snapshot.get("id") == row["id"]
+                            and snapshot.get("status") == "ready" and snapshot.get("blocks")):
+                        status = "ready"
+                except (OSError, ValueError):
+                    pass
+                conn.execute("UPDATE chapters SET status=? WHERE id=?", (status, row["id"]))
+
+    def _check_block_edit(self, chapter_id: str) -> None:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT status FROM chapters WHERE id=?", (chapter_id,)).fetchone()
+        if not row or row["status"] == "generating":
+            raise ChapterBusyError("章节已移除或正在生成，无法写入内容块")
 
     def get_chapter_detail(self, chapter_id: str) -> dict[str, Any] | None:
         with self.db.session() as conn:
@@ -316,6 +347,7 @@ class ChapterService:
         detail = self.get_chapter_detail(row["chapter_id"])
         if detail is None:
             return None
+        self._check_block_edit(detail["id"])
         course = self.course_service.require_course_folder(detail["course_id"])
 
         meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
@@ -390,11 +422,10 @@ class ChapterService:
         detail = self.get_chapter_detail(row["chapter_id"])
         if detail is None:
             return None
+        self._check_block_edit(detail["id"])
         course = self.course_service.require_course_folder(detail["course_id"])
 
         meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
-        if row["block_type"] == "interactive" and meta.get("html_filename"):
-            self.course_fs.delete_html(course["slug"], str(meta["html_filename"]))
 
         now = datetime.now(UTC).isoformat()
         with self.db.session() as conn:
@@ -411,6 +442,11 @@ class ChapterService:
                 "UPDATE chapters SET updated_at = ? WHERE id = ?", (now, detail["id"])
             )
 
+        if row["block_type"] == "interactive" and meta.get("html_filename"):
+            self.course_fs.delete_html(
+                course["slug"], str(meta["html_filename"]), chapter_id=detail["id"],
+                chapter_number=detail["chapter_number"],
+            )
         self.sync_chapter_disk(detail["id"])
         self.course_service.sync_course_disk(course["id"])
         return self.get_chapter_detail(detail["id"])
@@ -432,6 +468,7 @@ class ChapterService:
         if detail is None:
             yield ("error", {"message": "Chapter not found"})
             return
+        self._check_block_edit(detail["id"])
         course = self.course_service.require_course_folder(detail["course_id"])
 
         btype = block_type if block_type in {"markdown", "code", "interactive"} else "markdown"
@@ -520,10 +557,12 @@ class ChapterService:
             )
             llm = llm_override or resolve_llm_provider(settings, role="chapter")
             buf: list[str] = []
-            async for delta in llm.stream(msgs, temperature=0.35):
-                buf.append(delta)
-                yield ("block_delta", {"id": block_id, "delta": delta})
+            async with aclosing(llm.stream(msgs, temperature=0.35)) as tokens:
+                async for delta in tokens:
+                    buf.append(delta)
+                    yield ("block_delta", {"id": block_id, "delta": delta})
             full_content = sanitize_block_content(btype, "".join(buf), title=clean_title)
+            self._check_block_edit(chapter_id)
 
         if btype == "interactive":
             self.course_fs.write_chapter_html(
@@ -600,14 +639,51 @@ class ChapterService:
             return
         self.course_fs.require_course_dir(course["slug"], course["title"])
 
-        now = datetime.now(UTC).isoformat()
+        committed = False
+        # Claim before the first SSE event. Never hold a SQLite transaction over an await.
         with self.db.session() as conn:
-            conn.execute(
-                "UPDATE chapters SET status = 'generating', updated_at = ? WHERE id = ?",
-                (now, chapter_id),
+            claimed = conn.execute(
+                "UPDATE chapters SET status = 'generating' WHERE id = ? AND status != 'generating'",
+                (chapter_id,),
             )
-            conn.execute("DELETE FROM chapter_blocks WHERE chapter_id = ?", (chapter_id,))
+            if not claimed.rowcount:
+                raise ChapterBusyError("本章正在生成，请勿重复提交")
+        try:
+            async with aclosing(self._generate_blocks(
+                detail, course, settings, instruction, llm_override
+            )) as events:
+                async for event in events:
+                    # A new request may claim this chapter after the commit, before
+                    # the client consumes the final SSE events.
+                    if event[0] == "audit":
+                        committed = True
+                    yield event
+        finally:
+            if not committed:
+                self._restore_chapter(detail)
 
+    def _restore_chapter(self, detail: dict[str, Any]) -> None:
+        chapter_id = detail["id"]
+        with self.db.session() as conn:
+            restored = conn.execute(
+                "UPDATE chapters SET status = ? WHERE id = ? AND status = 'generating'",
+                (detail["status"], chapter_id),
+            ).rowcount
+        if restored and not detail["blocks"]:
+            # First generation keeps each completed block as recoverable progress.
+            self.sync_chapter_disk(chapter_id)
+
+    async def _generate_blocks(
+        self,
+        detail: dict[str, Any],
+        course: dict[str, Any],
+        settings: AppSettings,
+        instruction: str,
+        llm_override: BaseLLMProvider | None,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        chapter_id = detail["id"]
+        replacing = bool(detail["blocks"])
+        staged: list[tuple[Any, ...]] = []
         yield ("status", {"stage": "retrieving", "message": "正在检索本章相关知识库片段..."})
 
         cat_ids = course["mounted_category_ids"]
@@ -662,44 +738,21 @@ class ChapterService:
             f"参考资料片段：\n{rag_context[:4500]}"
         )
         raw_quiz_preset: dict[str, Any] | None = None
-        try:
-            plan_raw = await llm.complete(
-                [LLMMessage("system", plan_system), LLMMessage("user", plan_user)],
-                temperature=0.3,
-            )
-            parsed_plan = extract_json_payload(plan_raw)
-            if isinstance(parsed_plan, dict) and isinstance(parsed_plan.get("blocks"), list):
-                blueprint = parsed_plan["blocks"]
-                if isinstance(parsed_plan.get("quiz_preset"), dict):
-                    raw_quiz_preset = parsed_plan["quiz_preset"]
-            elif isinstance(parsed_plan, list) and parsed_plan:
-                blueprint = parsed_plan
-            else:
-                raise ValueError("empty blueprint")
-            if not blueprint:
-                raise ValueError("empty blueprint")
-        except Exception:
-            blueprint = [
-                {
-                    "block_type": "markdown",
-                    "short_title": "核心概念与几何直觉",
-                    "summary": "从非退化具体实例切入，建立本章的几何与代数第一性直觉。",
-                    "goal": "建立核心直觉与非退化具体实例",
-                },
-                {
-                    "block_type": "markdown",
-                    "short_title": "严格定理与数学推导",
-                    "summary": "给出正式定义、核心定理陈述、逐步推导及条件失效反例。",
-                    "goal": "给出严谨定义、定理陈述与逐步推导",
-                },
-                {
-                    "block_type": "code",
-                    "short_title": "NumPy 数值验证笔记",
-                    "summary": "用简洁可复现的 Python/NumPy 代码检验本章的核心结论与边界性质。",
-                    "goal": "用简洁清晰的 Python/NumPy 代码演示本章核心概念",
-                    "language": "python",
-                },
-            ]
+        plan_raw = await llm.complete(
+            [LLMMessage("system", plan_system), LLMMessage("user", plan_user)],
+            temperature=0.3,
+        )
+        parsed_plan = extract_json_payload(plan_raw)
+        if isinstance(parsed_plan, dict) and isinstance(parsed_plan.get("blocks"), list):
+            blueprint = parsed_plan["blocks"]
+            if isinstance(parsed_plan.get("quiz_preset"), dict):
+                raw_quiz_preset = parsed_plan["quiz_preset"]
+        elif isinstance(parsed_plan, list) and parsed_plan:
+            blueprint = parsed_plan
+        else:
+            raise ValueError("empty blueprint")
+        if not blueprint:
+            raise ValueError("empty blueprint")
 
         normalized_plan: list[dict[str, Any]] = []
         for idx, item in enumerate(blueprint[:6]):
@@ -730,16 +783,11 @@ class ChapterService:
             course_difficulty=str(course.get("difficulty", "intermediate")),
             blocks=normalized_plan,
         )
-        with self.db.session() as conn:
-            conn.execute(
-                "UPDATE chapters SET quiz_preset_json = ?, updated_at = ? WHERE id = ?",
-                (
-                    json.dumps(chapter_quiz_preset, ensure_ascii=False),
-                    datetime.now(UTC).isoformat(),
-                    chapter_id,
-                ),
-            )
-
+        insert_sql = """
+            INSERT INTO chapter_blocks(
+                id, chapter_id, ord, block_type, content, meta_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """
         yield ("plan", {"blocks": normalized_plan, "quiz_preset": chapter_quiz_preset})
 
         # Phase 2: Strictly serial generation — each block sees full prior blocks' context
@@ -783,44 +831,34 @@ class ChapterService:
             )
 
             chunks_buf: list[str] = []
-            async for delta in llm.stream(msgs, temperature=0.35):
-                chunks_buf.append(delta)
-                yield ("block_delta", {"id": block_id, "delta": delta})
+            async with aclosing(llm.stream(msgs, temperature=0.35)) as tokens:
+                async for delta in tokens:
+                    chunks_buf.append(delta)
+                    yield ("block_delta", {"id": block_id, "delta": delta})
 
-            full_content = sanitize_block_content(btype, "".join(chunks_buf), title=short_title)
-            if btype == "interactive":
-                self.course_fs.write_chapter_html(
-                    course["slug"],
-                    detail["chapter_number"],
-                    detail["id"],
-                    str(block_meta["html_filename"]),
-                    full_content,
-                )
-
+            raw_content = "".join(chunks_buf)
+            full_content = sanitize_block_content(btype, raw_content, title=short_title)
+            if not raw_content.strip() or not full_content.strip():
+                raise ValueError(f"内容块「{short_title}」为空，生成已停止")
             saved_at = datetime.now(UTC).isoformat()
-            with self.db.session() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO chapter_blocks(
-                        id, chapter_id, ord, block_type, content, meta_json, updated_at
+            record = (
+                block_id, chapter_id, item["ord"], btype, full_content,
+                json.dumps(block_meta, ensure_ascii=False), saved_at,
+            )
+            if replacing:
+                staged.append(record)
+            else:
+                with self.db.session() as conn:
+                    conn.execute(insert_sql, record)
+                    conn.execute(
+                        "UPDATE chapters SET updated_at = ? WHERE id = ?", (saved_at, chapter_id)
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        block_id,
-                        chapter_id,
-                        item["ord"],
-                        btype,
-                        full_content,
-                        json.dumps(block_meta, ensure_ascii=False),
-                        saved_at,
-                    ),
-                )
-                conn.execute(
-                    "UPDATE chapters SET updated_at = ? WHERE id = ?", (saved_at, chapter_id)
-                )
-
-            self.sync_chapter_disk(chapter_id)
+                if btype == "interactive":
+                    self.course_fs.write_chapter_html(
+                        course["slug"], detail["chapter_number"], chapter_id,
+                        str(block_meta["html_filename"]), full_content,
+                    )
+                self.sync_chapter_disk(chapter_id)
             prior_entries.append(
                 _build_prior_context_entry(
                     item["ord"], btype, short_title, summary, full_content
@@ -828,7 +866,7 @@ class ChapterService:
             )
 
             yield (
-                "block_saved",
+                "block_staged" if replacing else "block_saved",
                 {
                     "id": block_id,
                     "chapter_id": chapter_id,
@@ -846,22 +884,39 @@ class ChapterService:
 
         # Phase 3: Full-chapter format & rendering audit
         yield ("status", {"stage": "auditing", "message": "正在检查全章块格式与渲染完整性..."})
-        audit_report = self.audit_chapter_blocks(chapter_id)
-        yield ("audit", audit_report)
-
+        self.course_fs.require_course_dir(course["slug"], course["title"])
         done_at = datetime.now(UTC).isoformat()
         with self.db.session() as conn:
+            if replacing:
+                current = self.get_chapter_detail(chapter_id)
+                if not current or current["blocks"] != detail["blocks"]:
+                    raise ChapterBusyError("生成期间正文已修改，已保留最新编辑")
+                conn.execute("DELETE FROM chapter_blocks WHERE chapter_id = ?", (chapter_id,))
+                conn.executemany(insert_sql, staged)
             conn.execute(
-                "UPDATE chapters SET status = 'ready', updated_at = ? WHERE id = ?",
-                (done_at, chapter_id),
+                "UPDATE chapters SET status = 'ready', quiz_preset_json = ?, updated_at = ? "
+                "WHERE id = ?",
+                (json.dumps(chapter_quiz_preset, ensure_ascii=False), done_at, chapter_id),
             )
             conn.execute(
-                "UPDATE courses SET updated_at = ? WHERE id = ?",
-                (done_at, course["id"]),
+                "UPDATE courses SET updated_at = ? WHERE id = ?", (done_at, course["id"])
             )
+        audit_report = self.audit_chapter_blocks(chapter_id)
         self.sync_chapter_disk(chapter_id)
+        if replacing:
+            # Only unlink superseded chapter-owned files after the new snapshot is durable.
+            current = self.get_chapter_detail(chapter_id)
+            keep = {b["meta"].get("html_filename") for b in current["blocks"]}
+            for block in detail["blocks"]:
+                old_name = block["meta"].get("html_filename")
+                if block["block_type"] == "interactive" and old_name and old_name not in keep:
+                    self.course_fs.delete_html(
+                        course["slug"], old_name, chapter_id=chapter_id,
+                        chapter_number=detail["chapter_number"],
+                    )
         self.course_service.sync_course_disk(course["id"])
 
+        yield ("audit", audit_report)
         yield ("done", {"chapter": self.get_chapter_detail(chapter_id), "audit": audit_report})
 
     async def regenerate_block_stream(
@@ -884,6 +939,7 @@ class ChapterService:
         if chapter is None:
             yield ("error", {"message": "Chapter not found"})
             return
+        self._check_block_edit(chapter["id"])
         course = self.course_service.get_course(chapter["course_id"])
         if course is None:
             yield ("error", {"message": "Course not found"})
@@ -959,10 +1015,12 @@ class ChapterService:
         )
 
         buf: list[str] = []
-        async for delta in llm.stream(msgs, temperature=0.4):
-            buf.append(delta)
-            yield ("block_delta", {"id": block_id, "delta": delta})
+        async with aclosing(llm.stream(msgs, temperature=0.4)) as tokens:
+            async for delta in tokens:
+                buf.append(delta)
+                yield ("block_delta", {"id": block_id, "delta": delta})
 
+        self._check_block_edit(chapter["id"])
         new_content = sanitize_block_content(btype, "".join(buf), title=short_title)
         if btype == "interactive" and meta.get("html_filename"):
             self.course_fs.write_chapter_html(

@@ -79,7 +79,7 @@ interface CourseState {
   startOutlineJob: (
     courseId: string,
     courseTitle: string,
-    params: { instruction: string; enable_web_search: boolean }
+    params: { instruction: string; enable_web_search: boolean; existing_content?: "preserve" | "reset" }
   ) => void;
   dismissOutlineJob: (courseId: string) => void;
   startChapterJob: (chapter: ChapterDetail, instruction?: string) => void;
@@ -91,6 +91,7 @@ interface CourseState {
       difficulty: QuestionDifficulty;
       count: number;
       question_types: QuestionType[];
+      replace_round_number?: number;
     }
   ) => void;
   setQuizJobMinimized: (chapterId: string, minimized: boolean) => void;
@@ -243,6 +244,15 @@ export const useCourseStore = create<CourseState>((set, get) => ({
             status: "done",
             statusMsg: "大纲规划已完成并保存",
           });
+          if (params.existing_content === "reset") {
+            set((s) => ({
+              chaptersById: Object.fromEntries(
+                Object.entries(s.chaptersById).filter(([, ch]) => ch.course_id !== courseId)
+              ),
+            }));
+            get().loadQuestions().catch(() => {});
+            get().loadIdeas(courseId).catch(() => {});
+          }
           get().refreshCourse(courseId).catch(() => {});
         }
       }
@@ -265,6 +275,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
   startChapterJob: (chapter, instruction = "") => {
     const chId = chapter.id;
     const courseId = chapter.course_id;
+    if (get().chapterJobsById[chId]?.status === "running") return;
     const initial: ChapterJobState = {
       chapterId: chId,
       courseId,
@@ -366,7 +377,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
             b.id === bid ? { ...b, content: b.content + delta } : b
           );
           scheduleWorkingFlush();
-        } else if (evt.event === "block_saved") {
+        } else if (evt.event === "block_saved" || evt.event === "block_staged") {
           if (deltaTimer) {
             clearTimeout(deltaTimer);
             deltaTimer = null;
@@ -438,6 +449,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
 
   startChapterQuizJob: (chapter, params) => {
     const chId = chapter.id;
+    if (get().quizJobsByChapter[chId]?.status === "running") return;
     const initialJob: QuizJobState = {
       chapterId: chId,
       courseId: chapter.course_id,
@@ -493,6 +505,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
                 ...s.quizJobsByChapter,
                 [chId]: {
                   ...cur,
+                  roundNumber: q?.round_number ?? cur.roundNumber,
                   doneCount: idx,
                   totalCount: total,
                   savedQuestions: q ? [...cur.savedQuestions, q] : cur.savedQuestions,
@@ -513,6 +526,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           patchJob({
             status: "done",
             roundNumber: Number(data.round_number ?? 1),
+            savedQuestions: (data.questions ?? []) as QuestionUnitItem[],
             doneCount: Number(data.count ?? params.count),
             totalCount: Number(data.count ?? params.count),
             fixedCount,
