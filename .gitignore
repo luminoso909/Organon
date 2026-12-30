@@ -11,8 +11,10 @@ frontend/node_modules/
 frontend/dist/
 backend/organon/static/
 
-# Organon local runtime data
+# Organon local runtime data & private notes
 data/
+dist/
+ORGANON_NOTES.md
 *.db
 *.db-shm
 *.db-wal

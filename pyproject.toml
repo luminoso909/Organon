@@ -27,9 +27,13 @@ dev = [
     "pytest-asyncio>=0.25.0",
     "ruff>=0.9.0",
 ]
+desktop = [
+    "pywebview>=6.2.1",
+]
 
 [project.scripts]
 organon = "organon.main:run"
+organon-desktop = "organon.desktop:run"
 organon-ui = "organon.cli_control:main"
 
 [tool.hatch.build.targets.wheel]
