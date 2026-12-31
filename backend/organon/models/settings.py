@@ -13,8 +13,23 @@ class GeneralSettings(BaseModel):
     data_root: str = ""
     courses_dir: str = ""
     kb_dir: str = ""
-    questions_dir: str = ""
     library_dir: str = ""
+    questions_dir: str = ""
+    notes_dir: str = ""
+    private_dir: str = ""
+    archives_dir: str = ""
+    onboarding_completed: bool = False
+
+
+class RAGSettings(BaseModel):
+    top_k: int = Field(default=8, ge=1, le=30)
+    chapter_top_k: int = Field(default=8, ge=1, le=30)
+    question_top_k: int = Field(default=8, ge=1, le=30)
+    chat_top_k: int = Field(default=6, ge=1, le=20)
+    auto_refresh_before_generation: bool = True
+    enable_doc_diversity: bool = True
+    mineru_enabled: bool = False
+    mineru_command: str = "mineru"
 
 
 class ProfileSettings(BaseModel):
@@ -69,6 +84,7 @@ class APIProviderConfig(BaseModel):
     api_key_env: str = ""
     api_key: str = Field(default="", exclude=True)
     models: list[str] = Field(default_factory=list)
+    context_length: int = Field(default=128000, ge=2048, le=2000000)
     enabled: bool = True
 
 
@@ -99,20 +115,30 @@ class RegisteredCLIAgent(BaseModel):
 
 
 class TaskModelBindings(BaseModel):
-    # Unified primary "Active Model" selector
+    # 1. Main Model (chapter / outline / question generation)
     active_engine: EngineKind = "api"
     active_provider_id: str = "deepseek"
     active_model: str = Field(default_factory=get_default_deepseek_model)
     active_cli: str = "agy"
     cli_execution_mode: CLIExecutionMode = "headless"
 
-    # Optional overrides
-    use_role_overrides: bool = False
+    # 2. Chat Model (companion chat & quick replies)
     chat_override_api: bool = False
-
-    # Per-role bindings (used when use_role_overrides=True or chat_override_api=True)
     chat_provider_id: str = "deepseek"
     chat_model: str = Field(default_factory=get_default_deepseek_model)
+
+    # 3. Practice Model (Feynman questioning & exercise grading / evaluation)
+    practice_override_api: bool = False
+    practice_provider_id: str = "deepseek"
+    practice_model: str = Field(default_factory=get_default_deepseek_model)
+
+    # 4. Desktop Pet Model (reserved slot, not wired yet)
+    pet_enabled: bool = False
+    pet_provider_id: str = "deepseek"
+    pet_model: str = Field(default_factory=get_default_deepseek_model)
+
+    # Legacy per-role fields kept for backward compatibility
+    use_role_overrides: bool = False
     outline_provider_id: str = "deepseek"
     outline_model: str = Field(default_factory=get_default_deepseek_model)
     chapter_provider_id: str = "deepseek"
@@ -172,6 +198,7 @@ class AppSettings(BaseModel):
     profile: ProfileSettings = Field(default_factory=ProfileSettings)
     appearance: AppearanceSettings = Field(default_factory=AppearanceSettings)
     models: ModelsSettings = Field(default_factory=ModelsSettings)
+    rag: RAGSettings = Field(default_factory=RAGSettings)
 
 
 class CLIStatusItem(BaseModel):
@@ -198,6 +225,7 @@ class SettingsResponse(BaseModel):
     cli_agents: list[CLIStatusItem]
     provider_status: list[ProviderRuntimeStatus]
     vec_available: bool
+    mineru_available: bool = False
 
 
 class SettingsPatchRequest(BaseModel):
@@ -205,6 +233,7 @@ class SettingsPatchRequest(BaseModel):
     profile: ProfileSettings | None = None
     appearance: AppearanceSettings | None = None
     models: ModelsSettings | None = None
+    rag: RAGSettings | None = None
 
 
 class AboutResponse(BaseModel):

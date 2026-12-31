@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
+import re
 import shutil
 import sqlite3
 import uuid
@@ -36,20 +39,52 @@ from organon.storage.course_fs import (
 
 QUESTION_TYPES: tuple[str, ...] = (
     "choice",
-    "problem",
+    "calculation",
     "short_answer",
     "essay",
     "interactive",
-    "creative",
+    "code",
+    "proof",
+    "feynman",
+    "synthesis",
 )
 
+LEGACY_QUESTION_TYPE_MAP: dict[str, str] = {
+    "problem": "calculation",
+    "creative": "synthesis",
+}
+
+
+def normalize_question_type(raw: str | None, default: str = "calculation") -> str:
+    s = str(raw or "").strip().lower()
+    s = LEGACY_QUESTION_TYPE_MAP.get(s, s)
+    return s if s in QUESTION_TYPES else default
+
+
 QUESTION_TYPE_LABELS: dict[str, str] = {
-    "choice": "选择题（概念辨析与精准计算，选项具诊断干扰性）",
-    "problem": "大题（多小问综合推导/计算题，由具体直觉过渡到一般证明与边界反例）",
-    "short_answer": "简答题（直击核心机制、反例构造与关键联系）",
-    "essay": "论述题（体系性对比、几何/代数/工程多视角深度融通）",
-    "interactive": "交互题（题目本身依赖交互式 HTML 图像/画图/填数/拖动验证才能成立）",
-    "creative": "创新题（跨学科迁移、逆向出题、反直觉诊断或开放式构造）",
+    "choice": "选择题（纯客观 A/B/C/D 选项，每项干扰项对应典型误解，不可混入简答/填空）",
+    "calculation": "计算题（求解具体数值/闭式解/矩阵/积分/复杂度等，2~4 递进小问，不含证明）",
+    "short_answer": "简答题（名词解释、唯一答案填空骨架或条目要点列举）",
+    "essay": "论述题（含案例分析，多视角对比、体系融通、立场与反驳，给参考思路与评分维度）",
+    "interactive": "交互题（以自包含 HTML5 交互组件为主体，设问必须围绕操作组件才能获得的信息）",
+    "code": "代码题（写代码实现、读代码预测输出/找 bug/复杂度分析，或已有代码改错）",
+    "proof": "推导题（严格论证命题或推导结论，条件与量词完整，答案分步给推理链与引理）",
+    "feynman": "费曼反问（讲解型，要求用户用自己的话讲给外行听，标准答案给评分维度与讲解骨架）",
+    "synthesis": "综合题（跨章节/跨学科开放构造、迁移应用、逆向出题或多方法对比）",
+}
+
+QUESTION_TYPE_ZH: dict[str, str] = {
+    "choice": "选择",
+    "calculation": "计算",
+    "short_answer": "简答",
+    "essay": "论述",
+    "interactive": "交互",
+    "code": "代码",
+    "proof": "推导",
+    "feynman": "费曼反问",
+    "synthesis": "综合",
+    "problem": "计算",
+    "creative": "综合",
 }
 
 DIFFICULTY_TIERS: tuple[str, ...] = ("easy", "medium", "hard", "expert")
@@ -102,11 +137,11 @@ def compute_type_plan(question_types: list[str] | None, count: int) -> list[str]
     """Distribute selected question types evenly across all `count` slots."""
     valid: list[str] = []
     for t in question_types or []:
-        cleaned = str(t).strip().lower()
+        cleaned = LEGACY_QUESTION_TYPE_MAP.get(str(t).strip().lower(), str(t).strip().lower())
         if cleaned in QUESTION_TYPES and cleaned not in valid:
             valid.append(cleaned)
     if not valid:
-        valid = ["choice", "problem", "short_answer"]
+        valid = ["choice", "calculation", "short_answer"]
     n = max(1, min(int(count), 40))
     return [valid[i % len(valid)] for i in range(n)]
 
@@ -125,9 +160,9 @@ def normalize_quiz_preset(
 
     has_interactive = any(b.get("block_type") == "interactive" for b in (blocks or []))
     default_types = (
-        ["choice", "problem", "short_answer", "interactive"]
+        ["choice", "calculation", "short_answer", "interactive"]
         if has_interactive
-        else ["choice", "problem", "short_answer", "creative"]
+        else ["choice", "calculation", "short_answer", "proof"]
     )
 
     if not isinstance(raw, dict) or not raw:
@@ -151,7 +186,7 @@ def normalize_quiz_preset(
     q_types: list[str] = []
     if isinstance(raw_types, list):
         for item in raw_types:
-            s = str(item).strip().lower()
+            s = LEGACY_QUESTION_TYPE_MAP.get(str(item).strip().lower(), str(item).strip().lower())
             if s in QUESTION_TYPES and s not in q_types:
                 q_types.append(s)
     if not q_types:
@@ -165,6 +200,115 @@ def normalize_quiz_preset(
         "count": cnt,
         "question_types": q_types,
         "rationale": rationale,
+    }
+
+
+def extract_choice_data(
+    stem_md: str,
+    answer_md: str,
+    raw_options: Any = None,
+    raw_correct: Any = None,
+) -> dict[str, Any]:
+    """Extract single- or multi-subquestion A/B/C/D options and correct keys."""
+    groups: list[list[dict[str, str]]] = []
+
+    if stem_md:
+        matches = re.findall(
+            r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?([A-D])(?:\*\*)?\s*[.．、:：)\]]\s*(.+?)(?=\n\s*(?:[-*]\s*)?(?:\*\*)?[A-D](?:\*\*)?\s*[.．、:：)\]]|\n\s*\n|$)",
+            stem_md,
+            flags=re.DOTALL,
+        )
+        cur: list[dict[str, str]] = []
+        for k, txt in matches:
+            k_up = k.strip().upper()
+            cleaned = re.sub(r"\s+", " ", txt).strip()
+            if k_up not in {"A", "B", "C", "D"} or not cleaned:
+                continue
+            if cur and (k_up == "A" or any(o["key"] == k_up for o in cur)):
+                if len(cur) >= 2:
+                    groups.append(cur)
+                cur = []
+            cur.append({"key": k_up, "text": cleaned})
+        if len(cur) >= 2:
+            groups.append(cur)
+
+    if not groups and isinstance(raw_options, list):
+        single: list[dict[str, str]] = []
+        for item in raw_options:
+            if isinstance(item, dict):
+                k = str(item.get("key") or "").strip().upper()[:1]
+                txt = str(item.get("text") or "").strip()
+                if k in {"A", "B", "C", "D"} and txt and not any(o["key"] == k for o in single):
+                    single.append({"key": k, "text": txt})
+        if len(single) >= 2:
+            groups.append(single)
+
+    # Extract per-subquestion correct option lists from answer_md / raw_correct
+    correct_lists: list[list[str]] = []
+    if answer_md:
+        for m in re.finditer(
+            r"(?:正确答案|参考答案|答案|正确选项|唯一正确(?:选项)?)\s*[:：是为]?\s*"
+            r"(?:\*\*)?([A-D](?:\s*[,，、/与和]\s*[A-D])*)",
+            answer_md,
+        ):
+            keys: list[str] = []
+            for cu in re.findall(r"[A-D]", m.group(1).upper()):
+                if cu not in keys:
+                    keys.append(cu)
+            if keys:
+                correct_lists.append(keys)
+
+        if len(correct_lists) < len(groups):
+            # Fallback: numbered sub-answer headings like "(1) ... **B**"
+            numbered = re.findall(
+                r"(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*|\()?(\d+)"
+                r"(?:\)|\*\*|[.．、])\s*[^\n]*?\*\*([A-D])\*\*",
+                answer_md,
+            )
+            if numbered and len(numbered) >= len(groups):
+                correct_lists = [[ans.upper()] for _, ans in numbered[: len(groups)]]
+
+    if not correct_lists:
+        fallback_correct: list[str] = []
+        if isinstance(raw_correct, list):
+            for c in raw_correct:
+                cu = str(c).strip().upper()[:1]
+                if cu in {"A", "B", "C", "D"} and cu not in fallback_correct:
+                    fallback_correct.append(cu)
+        elif isinstance(raw_correct, str) and raw_correct.strip():
+            for cu in re.findall(r"[A-D]", raw_correct.upper()):
+                if cu not in fallback_correct:
+                    fallback_correct.append(cu)
+        elif answer_md:
+            first_line = answer_md.strip().splitlines()[0] if answer_md.strip() else ""
+            m2 = re.search(r"\b([A-D])\b", first_line)
+            if m2:
+                fallback_correct.append(m2.group(1))
+        if fallback_correct:
+            correct_lists.append(fallback_correct)
+
+    sub_questions: list[dict[str, Any]] = []
+    for idx, opts in enumerate(groups):
+        corr = correct_lists[idx] if idx < len(correct_lists) else []
+        sub_questions.append(
+            {
+                "index": idx,
+                "options": opts,
+                "correct_options": corr,
+                "multi": len(corr) > 1,
+            }
+        )
+
+    first = (
+        sub_questions[0]
+        if sub_questions
+        else {"options": [], "correct_options": [], "multi": False}
+    )
+    return {
+        "options": first["options"],
+        "correct_options": first["correct_options"],
+        "multi": first["multi"],
+        "sub_questions": sub_questions,
     }
 
 
@@ -277,6 +421,27 @@ class QuestionService:
             )
             title = first_line[:48] or f"Ch.{row['chapter_number']} 习题"
 
+        norm_qtype = normalize_question_type(str(row["question_type"] or "calculation"))
+        if norm_qtype == "choice":
+            existing_cd = extra_meta.get("choice_data")
+            if (
+                not isinstance(existing_cd, dict)
+                or not existing_cd.get("options")
+                or not isinstance(existing_cd.get("sub_questions"), list)
+                or not existing_cd.get("sub_questions")
+            ):
+                stem_c = next(
+                    (str(b.get("content", "")) for b in blocks if b.get("type") == "stem"),
+                    "",
+                )
+                ans_c = next(
+                    (str(b.get("content", "")) for b in blocks if b.get("type") == "answer"),
+                    "",
+                )
+                extracted = extract_choice_data(stem_c, ans_c)
+                if extracted["options"]:
+                    extra_meta = {**extra_meta, "choice_data": extracted}
+
         return {
             "id": row["id"],
             "course_id": row["course_id"],
@@ -285,7 +450,7 @@ class QuestionService:
             "chapter_number": int(row["chapter_number"]),
             "chapter_title": row["chapter_title"] if "chapter_title" in row.keys() else "",
             "round_number": int(row["round_number"]),
-            "question_type": str(row["question_type"] or "problem"),
+            "question_type": norm_qtype,
             "title": title,
             "difficulty": str(row["difficulty"] or "medium"),
             "status": str(row["status"] or "todo"),
@@ -390,7 +555,7 @@ class QuestionService:
             )
             entry["count"] += 1
             d = str(r["difficulty"])
-            t = str(r["question_type"])
+            t = normalize_question_type(str(r["question_type"]))
             entry["difficulties"][d] = entry["difficulties"].get(d, 0) + 1
             entry["question_types"][t] = entry["question_types"].get(t, 0) + 1
             if str(r["updated_at"]) > str(entry["updated_at"]):
@@ -425,8 +590,14 @@ class QuestionService:
             clauses.append("q.difficulty = ?")
             params.append(difficulty)
         if question_type:
-            clauses.append("q.question_type = ?")
-            params.append(question_type)
+            norm_qtype = normalize_question_type(question_type)
+            if norm_qtype == "calculation":
+                clauses.append("q.question_type IN ('calculation', 'problem')")
+            elif norm_qtype == "synthesis":
+                clauses.append("q.question_type IN ('synthesis', 'creative')")
+            else:
+                clauses.append("q.question_type = ?")
+                params.append(norm_qtype)
         if status:
             clauses.append("q.status = ?")
             params.append(status)
@@ -646,7 +817,9 @@ class QuestionService:
             "question_type": target_type,
             "knowledge_points": existing["knowledge_points"] or [detail["title"]],
             "source_mode": str((existing.get("extra_meta") or {}).get("source_mode") or "hybrid"),
-            "sub_plan": "多小问梯度递进：具体数值实例 → 核心推导/证明 → 边界反例或推广",
+            "sub_plan": (
+                "多小问梯度递进：具体实例/文本切入 → 核心机制分析或推导 → 边界反例或综合迁移"
+            ),
         }
 
         llm = llm_override or resolve_llm_provider(settings, role="chapter")
@@ -683,6 +856,7 @@ class QuestionService:
             new_blocks.insert(1, {"type": "interactive", "content": safe_html})
 
         extra_meta = dict(existing.get("extra_meta") or {})
+        extra_meta.pop("practice", None)
         extra_meta.update(
             {
                 "source_mode": authored["source_mode"],
@@ -691,6 +865,14 @@ class QuestionService:
                 "regenerated_at": datetime.now(UTC).isoformat(),
             }
         )
+        if authored.get("choice_data"):
+            extra_meta["choice_data"] = authored["choice_data"]
+        else:
+            extra_meta.pop("choice_data", None)
+        if authored.get("hint_md"):
+            extra_meta["hint_md"] = authored["hint_md"]
+        else:
+            extra_meta.pop("hint_md", None)
 
         now = datetime.now(UTC).isoformat()
         with self.db.session() as conn:
@@ -750,14 +932,7 @@ class QuestionService:
             raise ValueError("导出范围缺少对应的题目、章节或轮次")
 
         exported_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-        type_zh = {
-            "choice": "选择",
-            "problem": "大题",
-            "short_answer": "简答",
-            "essay": "论述",
-            "interactive": "交互",
-            "creative": "创新",
-        }
+        type_zh = QUESTION_TYPE_ZH
         status_zh = {"todo": "未做", "mastered": "已掌握", "wrong": "错题"}
 
         def _callout(kind: str, heading: str, body: str) -> str:
@@ -1073,7 +1248,7 @@ class QuestionService:
                     extra_meta_json=excluded.extra_meta_json, review_json=excluded.review_json,
                     updated_at=excluded.updated_at""",
                 (qid, cid, chapter_id, chapter_number, number,
-                 str(item.get("question_type", "problem")), str(item.get("title", "")),
+                 normalize_question_type(item.get("question_type")), str(item.get("title", "")),
                  str(item.get("difficulty", "medium")), str(item.get("status", "todo")),
                  bool(item.get("flagged")), bool(item.get("answer_revealed")),
                  json.dumps(kps, ensure_ascii=False), json.dumps(meta, ensure_ascii=False),
@@ -1170,12 +1345,15 @@ class QuestionService:
         ) or f"章节概述：{detail['summary_md']}"
 
         cat_ids = course["mounted_category_ids"]
+        if cat_ids and settings.rag.auto_refresh_before_generation:
+            self.kb.sync_for_generation()
         rag_hits = (
             await self.kb.search(
                 query=f"{detail['title']} {detail['summary_md']} {direction}".strip(),
                 embedding_cfg=settings.models.embedding,
                 category_ids=cat_ids,
-                top_k=8,
+                top_k=settings.rag.question_top_k,
+                enable_doc_diversity=settings.rag.enable_doc_diversity,
             )
             if cat_ids
             else []
@@ -1199,15 +1377,18 @@ class QuestionService:
         )
 
         bp_system = (
-            "你是 Organon 硬核课程命题组长。请严格按给定的题号、难度与题型配比，"
+            "你是 Organon 全学科课程命题组长。请严格按给定的题号、难度与题型配比，"
             "为整章规划高质量习题蓝图。\n"
             "要求：\n"
             "1. 全套题目必须覆盖本章全部核心知识点，避免重复（避开已有题目）；\n"
-            "2. 题目来源可以是教材 RAG 经典题改编（rag）、原创命题（llm）或混合（hybrid）；\n"
-            "3. 每道题尽量设计 2~4 个递进小问"
-            "（梯度曲线：具体非退化实例/直觉 → 严谨推导或计算 → 边界反例/推广）；\n"
-            "4. 若题型为 interactive，必须设计一道真正依赖交互式 HTML "
-            "图像/画图/填数/参数调节才能作答的题；\n"
+            "2. 学科自适应：理工/数学/CS/量化课重公式推导、非退化实例与代码；人文/文学/历史/"
+            "哲学/社科/语言课重文本细读、原著案例对照、理论脉络辨析与反例质询，"
+            "严禁强行编造数值模拟、量化打分公式或矩阵；\n"
+            "3. 题目来源可以是教材 RAG 经典题改编（rag）、原创命题（llm）或混合（hybrid）；\n"
+            "4. 每道题尽量设计 2~4 个递进小问"
+            "（梯度曲线：具体实例/文本切入 → 核心机制分析或推导 → 边界反例/迁移推广）；\n"
+            "5. 若题型为 interactive，必须设计一道真正依赖贴合学科形态的交互式 HTML "
+            "组件（如参数实验、叙事弧线、脉络对比或概念图谱）才能作答的题；\n"
             "严格只返回 JSON 数组（长度与输入槽位完全一致）：\n"
             '[{"index": 1, "title": "6-18字精炼题目标题", '
             '"knowledge_points": ["知识点1", "知识点2"], '
@@ -1242,7 +1423,9 @@ class QuestionService:
                     "title": f"{detail['title'][:12]} · 核心题 {i + 1}",
                     "knowledge_points": [detail["title"][:16]],
                     "source_mode": "hybrid" if rag_hits else "llm",
-                    "sub_plan": "(1) 具体三维实例验证 → (2) 核心推导 → (3) 边界情形分析",
+                    "sub_plan": (
+                        "(1) 具体案例/直觉切入 → (2) 核心机制剖析或推导 → (3) 边界反例与迁移"
+                    ),
                 }
                 for i in range(n)
             ]
@@ -1325,6 +1508,10 @@ class QuestionService:
                 "order_in_round": idx + 1,
                 "round_id": round_id,
             }
+            if q_payload.get("choice_data"):
+                extra_meta["choice_data"] = q_payload["choice_data"]
+            if q_payload.get("hint_md"):
+                extra_meta["hint_md"] = q_payload["hint_md"]
             if slot["question_type"] == "interactive" and q_payload.get("interactive_html"):
                 clean_html = sanitize_html_content(
                     str(q_payload["interactive_html"]), title=slot["title"]
@@ -1386,7 +1573,7 @@ class QuestionService:
             "status",
             {
                 "stage": "reviewing",
-                "message": f"正在对本轮 {len(created_questions)} 道题进行数值精度与逻辑审校...",
+                "message": f"正在对本轮 {len(created_questions)} 道题进行事实准确性与逻辑审校...",
             },
         )
         review_fixed = 0
@@ -1473,33 +1660,47 @@ class QuestionService:
         interactive_rule = (
             "【交互题强制要求】必须输出字段 interactive_html（完整独立 HTML5 文档，"
             "<!doctype html> 开头，</html> 结尾，零外部 CDN 依赖，内联 CSS/JS/Canvas/SVG）。\n"
-            "题目设问必须真正依赖该交互组件（如画布拖动画图、调整矩阵/参数滑杆、"
-            "交互填数验证并读取图形信息作答），脱离该交互图则题目无法成立；\n"
-            "同时在 stem_md 中清晰指引学生如何操作交互图完成各小问。\n"
+            "题目设问必须真正依赖该交互组件（如理工课的画布/参数调节/填数验证，或人文社科课的"
+            "叙事弧线/脉络对比/概念图谱/文本结构标注），脱离该交互组件则题目无法成立；\n"
+            "同时在 stem_md 中清晰指引学生如何操作交互组件完成各小问。\n"
             if qtype == "interactive"
             else 'interactive_html 字段请留空字符串 ""。\n'
         )
 
         sys_prompt = (
-            "你是顶尖大学与科研级课程命题专家。请严格命制 1 道高质量、数值精确无误的练习题。\n"
+            "你是顶尖大学与科研级全学科课程命题专家。请严格命制 1 道高质量、严谨自洽的练习题。\n"
             f"本题题型：{qtype} — {type_desc}\n"
-            f"本题难度：{diff}（easy=基础直觉与直接计算，medium=标准综合推导，"
-            "hard=深度证明/构造反例/病态边界，expert=研究级推广/多定理综合/高阶迁移）\n"
+            f"本题难度：{diff}（easy=基础直觉与直接应用，medium=标准分析与综合，"
+            "hard=深度论证/构造反例/复杂边界，expert=研究级推广/跨体系融通/高阶迁移）\n"
             "硬性质量标准：\n"
-            "1. 数值与计算必须 100% 精确自洽（矩阵乘法、秩、特征值、行列式、"
-            "积分、概率等先逐项算对再落笔）；\n"
-            "2. 数值例子避免退化（线性代数/矩阵题优先使用 3 维及以上非退化数字，避免全 0/1/2）；\n"
-            "3. 尽量设置 2~4 个有梯度曲线的小问"
-            "（(1) 直观/具体数值验证 → (2) 核心证明/方法计算 → (3) 反例/推广/极限分析）；\n"
-            "4. 若为选择题（choice），清晰列出 A/B/C/D 选项并在解答中逐项剖析误区，"
-            "同时可附带 1~2 问追问或进阶子问；\n"
-            "5. Markdown 公式规范：行内用 $...$，独立公式用 $$...$$；\n"
+            "1. 学科自适应：理工/数学/CS/量化类题目须保证数值、公式与代码 100% 精确自洽，"
+            "数值/矩阵实例优先使用非退化例子（避免全 0/1/2）；人文/文学/历史/哲学/社科/语言类"
+            "题目须聚焦文本细读、原著案例对照、理论脉络辨析与反例质询，严禁强行编造数值模拟、"
+            "量化打分公式、矩阵或无意义的脚本；\n"
+            "2. 尽量设置 2~4 个有梯度曲线的小问"
+            "（(1) 具体实例/文本切入 → (2) 核心机制分析、证明或计算 → (3) 反例/边界/迁移推广）；\n"
+            "3. 若为选择题（choice），必须是纯客观选择题（只能通过选项作答，不可混入简答/填空），"
+            "清晰列出 A/B/C/D 四个具诊断性的选项，同时在 JSON 中提供 choice_options 与 "
+            "correct_options 字段，答案块写逐项干扰项剖析与可选 1~2 个追问；\n"
+            "4. 若为计算题（calculation），求解具体数值/闭式解/矩阵/积分/复杂度等，"
+            "设 2~4 个递进小问，不承担证明任务；若为简答题（short_answer），可为名词解释、"
+            "唯一填空或条目要点；若为论述题（essay），围绕论题/案例展开多视角分析并给参考思路+"
+            "评分维度；若为代码题（code），涵盖写代码/读代码/改错并给可运行参考实现；"
+            "若为推导题（proof），条件与量词完整并给分步推理链与引理；"
+            "若为费曼反问（feynman），提出需用自己的话向外行讲清的核心概念/机制，"
+            "答案块给评分维度与参考讲解骨架；若为综合题（synthesis），跨章节或跨学科综合构造/对比；\n"
+            "5. 同步生成思考提示（hint_md）：给出 2~3 条循序渐进的思考提示（Markdown 列表），"
+            "只点拨切入角度、关键概念/定理或易错陷阱，严禁直接剧透最终答案或正确选项字母；\n"
+            "6. Markdown 公式规范：涉及公式时行内用 $...$，独立公式用 $$...$$，"
+            "非公式场景的金额请用「美元/元」或转义 `\\$`；\n"
             f"{interactive_rule}"
             "严格只返回 JSON 对象：\n"
             '{"title": "精炼题目标题", "knowledge_points": ["知识点1"], '
             '"source_mode": "rag|llm|hybrid", "source_citations": ["出处1"], '
             '"sub_question_count": 3, "stem_md": "完整题干 Markdown（含各小问）", '
-            '"answer_md": "完整分步标准解答与数值核验 Markdown", '
+            '"hint_md": "- 提示1：切入思路（不剧透答案）\\n- 提示2：关键概念或易错点", '
+            '"answer_md": "完整分步标准解答与核验 Markdown", '
+            '"choice_options": [{"key": "A", "text": "..."}], "correct_options": ["A"], '
             '"interactive_html": ""}'
         )
         user_prompt = (
@@ -1525,6 +1726,12 @@ class QuestionService:
             raise ValueError("模型未返回完整题干和答案")
         stem_md = sanitize_markdown_content(parsed["stem_md"])
         answer_md = sanitize_markdown_content(parsed["answer_md"])
+        raw_hint = parsed.get("hint_md")
+        hint_md = (
+            sanitize_markdown_content(raw_hint.strip())
+            if isinstance(raw_hint, str) and raw_hint.strip()
+            else ""
+        )
         inter_html = str(parsed.get("interactive_html") or "").strip()
         if qtype == "interactive" and not inter_html:
             raise ValueError("模型未返回交互题所需的 HTML")
@@ -1550,6 +1757,17 @@ class QuestionService:
         except (TypeError, ValueError):
             sub_cnt = 2
 
+        choice_data = (
+            extract_choice_data(
+                stem_md,
+                answer_md,
+                raw_options=parsed.get("choice_options"),
+                raw_correct=parsed.get("correct_options"),
+            )
+            if qtype == "choice"
+            else None
+        )
+
         return {
             "title": str(parsed.get("title") or slot["title"]).strip()[:60],
             "knowledge_points": kp_list,
@@ -1557,8 +1775,10 @@ class QuestionService:
             "source_citations": cite_list,
             "sub_question_count": sub_cnt,
             "stem_md": stem_md,
+            "hint_md": hint_md,
             "answer_md": answer_md,
             "interactive_html": inter_html,
+            "choice_data": choice_data if choice_data and choice_data.get("options") else None,
         }
 
     async def _verify_question_batch(
@@ -1570,10 +1790,11 @@ class QuestionService:
         summary_items = [_review_input(q) for q in batch]
 
         sys_prompt = (
-            "你是严谨的数学与理工科习题审校专家。请逐题验算每道题的数值计算、符号一致性、"
-            "选项正确性及各小问逻辑衔接。\n"
+            "你是严谨的全学科习题审校专家。请逐题核验每道题的事实与概念准确性、逻辑严密性、"
+            "选项正确性及各小问衔接（若为理工/量化题须逐项验算数值与符号一致性；"
+            "若为人文/社科题须核查案例、理论归属与论证自洽性）。\n"
             "若某题完全正确，返回 ok: true 且 fixed_stem_md / fixed_answer_md 留空字符串；\n"
-            "若发现计算错误、条件缺失或自相矛盾，返回 ok: false 并给出修正后的完整 "
+            "若发现计算/事实错误、条件缺失或自相矛盾，返回 ok: false 并给出修正后的完整 "
             "fixed_stem_md 和/或 fixed_answer_md。\n"
             "严格只返回 JSON 数组：\n"
             '[{"id": "题目id", "ok": true, "note": "核验结论简述", '
@@ -1622,7 +1843,7 @@ class QuestionService:
                 if passed or ok is False:
                     checks.append("numerical_logic_review")
                 if passed:
-                    note = verdict.get("note") or "已通过自动数值与逻辑核验"
+                    note = verdict.get("note") or "已通过自动事实与逻辑核验"
                 elif ok is False:
                     for b in blocks:
                         raw_fix = fixes.get(b.get("type"))
@@ -1650,3 +1871,437 @@ class QuestionService:
                 )
             self._sync_question_disk(q["id"])
         return fixed_count
+
+    # ---------- Practice Answering, AI Grading/Evaluation & Feynman Questioning ----------
+
+    def _save_extra_meta(
+        self,
+        question_id: str,
+        extra_meta: dict[str, Any],
+        *,
+        answer_revealed: bool | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = datetime.now(UTC).isoformat()
+        sets = ["extra_meta_json = ?", "updated_at = ?"]
+        params: list[Any] = [json.dumps(extra_meta, ensure_ascii=False), now]
+        if answer_revealed is not None:
+            sets.append("answer_revealed = ?")
+            params.append(1 if answer_revealed else 0)
+        if status is not None and status in {"todo", "mastered", "wrong"}:
+            sets.append("status = ?")
+            params.append(status)
+        params.append(question_id)
+        with self.db.session() as conn:
+            cur = conn.execute(
+                f"UPDATE question_units SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        self._sync_question_disk(question_id)
+        return self.get_question(question_id)
+
+    def save_practice_state(
+        self,
+        question_id: str,
+        *,
+        user_answer: str | None = None,
+        choice_selected: list[str] | None = None,
+        choice_checked: bool | None = None,
+        choice_sub_index: int | None = None,
+    ) -> dict[str, Any] | None:
+        q = self.get_question(question_id)
+        if q is None:
+            return None
+        extra_meta = dict(q.get("extra_meta") or {})
+        practice = dict(extra_meta.get("practice") or {})
+        now = datetime.now(UTC).isoformat()
+
+        if user_answer is not None:
+            practice["user_answer"] = user_answer
+
+        if choice_selected is not None or choice_checked is not None:
+            cleaned = (
+                sorted(
+                    {
+                        str(x).strip().upper()[:1]
+                        for x in (choice_selected or [])
+                        if str(x).strip().upper()[:1] in {"A", "B", "C", "D"}
+                    }
+                )
+                if choice_selected is not None
+                else None
+            )
+            cd = extra_meta.get("choice_data") or {}
+            sub_qs = cd.get("sub_questions") or []
+            if choice_sub_index is not None and choice_sub_index >= 0:
+                sub_answers = dict(practice.get("choice_sub_answers") or {})
+                key = str(choice_sub_index)
+                prev_sub = dict(sub_answers.get(key) or {})
+                if cleaned is not None:
+                    prev_sub["selected"] = cleaned
+                if choice_checked is not None:
+                    prev_sub["checked"] = bool(choice_checked)
+                    if choice_checked:
+                        target_cd = (
+                            sub_qs[choice_sub_index]
+                            if choice_sub_index < len(sub_qs)
+                            else cd
+                        )
+                        correct_opts = sorted(
+                            {
+                                str(c).strip().upper()[:1]
+                                for c in (target_cd.get("correct_options") or [])
+                            }
+                        )
+                        sel = sorted(set(prev_sub.get("selected") or []))
+                        prev_sub["correct"] = bool(correct_opts and sel == correct_opts)
+                    else:
+                        prev_sub["correct"] = None
+                sub_answers[key] = prev_sub
+                practice["choice_sub_answers"] = sub_answers
+                if choice_sub_index == 0:
+                    if cleaned is not None:
+                        practice["choice_selected"] = cleaned
+                    if choice_checked is not None:
+                        practice["choice_checked"] = bool(choice_checked)
+                        practice["choice_correct"] = prev_sub.get("correct")
+            else:
+                if cleaned is not None:
+                    practice["choice_selected"] = cleaned
+                if choice_checked is not None:
+                    practice["choice_checked"] = bool(choice_checked)
+                    if choice_checked:
+                        correct_opts = sorted(
+                            {str(c).strip().upper()[:1] for c in (cd.get("correct_options") or [])}
+                        )
+                        sel = sorted(set(practice.get("choice_selected") or []))
+                        practice["choice_correct"] = bool(correct_opts and sel == correct_opts)
+
+        practice["updated_at"] = now
+        extra_meta["practice"] = practice
+        return self._save_extra_meta(question_id, extra_meta)
+
+    def upload_proof_image(
+        self, question_id: str, filename: str, raw_bytes: bytes
+    ) -> dict[str, Any] | None:
+        q = self.get_question(question_id)
+        if q is None:
+            return None
+        if len(raw_bytes) > 8 * 1024 * 1024:
+            raise ValueError("单张推导图片不能超过 8MB")
+        ext = Path(filename or "proof.png").suffix.lower()
+        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            ext = ".png"
+        safe_name = f"proof_{uuid.uuid4().hex[:10]}{ext}"
+        img_dir = self.question_dir(question_id) / "proof_images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / safe_name).write_bytes(raw_bytes)
+
+        extra_meta = dict(q.get("extra_meta") or {})
+        practice = dict(extra_meta.get("practice") or {})
+        imgs = list(practice.get("proof_images") or [])
+        imgs.append(
+            {
+                "filename": safe_name,
+                "ocr_latex": "",
+                "uploaded_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        practice["proof_images"] = imgs
+        extra_meta["practice"] = practice
+        return self._save_extra_meta(question_id, extra_meta)
+
+    def get_proof_image_path(self, question_id: str, filename: str) -> Path | None:
+        safe = Path(filename).name
+        if not safe or safe != filename:
+            return None
+        cand = self.question_dir(question_id) / "proof_images" / safe
+        return cand if cand.is_file() else None
+
+    def delete_proof_image(self, question_id: str, filename: str) -> dict[str, Any] | None:
+        q = self.get_question(question_id)
+        if q is None:
+            return None
+        safe = Path(filename).name
+        path = self.get_proof_image_path(question_id, safe)
+        if path is not None:
+            path.unlink(missing_ok=True)
+        extra_meta = dict(q.get("extra_meta") or {})
+        practice = dict(extra_meta.get("practice") or {})
+        practice["proof_images"] = [
+            it for it in (practice.get("proof_images") or []) if it.get("filename") != safe
+        ]
+        extra_meta["practice"] = practice
+        return self._save_extra_meta(question_id, extra_meta)
+
+    async def evaluate_practice_answer(
+        self,
+        question_id: str,
+        settings: AppSettings,
+        *,
+        user_answer: str = "",
+        llm_override: BaseLLMProvider | None = None,
+    ) -> dict[str, Any] | None:
+        """Evaluate user's answer using the dedicated Practice Model (`role="practice"`)."""
+        q = self.get_question(question_id)
+        if q is None:
+            return None
+        qtype = normalize_question_type(q.get("question_type"))
+        if qtype not in {"calculation", "short_answer", "essay", "proof", "synthesis"}:
+            raise ValueError(f"当前题型「{qtype}」暂不使用 AI 评价接口")
+
+        extra_meta = dict(q.get("extra_meta") or {})
+        practice = dict(extra_meta.get("practice") or {})
+        answer_text = user_answer.strip()
+        practice["user_answer"] = user_answer
+
+        stem_md = next((b["content"] for b in q["blocks"] if b.get("type") == "stem"), "")
+        ref_answer_md = next((b["content"] for b in q["blocks"] if b.get("type") == "answer"), "")
+        llm = llm_override or resolve_llm_provider(settings, role="practice")
+
+        # For proof questions: OCR any uploaded images without LaTeX yet and persist locally
+        proof_latex_parts: list[str] = []
+        if qtype == "proof":
+            imgs = [dict(it) for it in (practice.get("proof_images") or [])]
+            for it in imgs:
+                existing_ocr = str(it.get("ocr_latex") or "").strip()
+                if existing_ocr:
+                    proof_latex_parts.append(existing_ocr)
+                    continue
+                img_path = self.get_proof_image_path(question_id, str(it.get("filename") or ""))
+                if img_path is None:
+                    continue
+                mime = mimetypes.guess_type(img_path.name)[0] or "image/png"
+                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                data_url = f"data:{mime};base64,{b64}"
+                ocr_sys = (
+                    "你是严谨的手写推导与演算识别器。请将图片中的推导步骤完整识别为干净的 "
+                    "Markdown + LaTeX（行内用 $...$，独立公式用 $$...$$），忠实还原作者原意，"
+                    "不要擅自替作者补错或改错，只返回识别后的推导文本。"
+                )
+                ocr_raw = await llm.complete_multimodal(
+                    ocr_sys,
+                    "请将这张推导解答图片完整识别为 Markdown + LaTeX。",
+                    [data_url],
+                    temperature=0.1,
+                )
+                recognized = sanitize_markdown_content(ocr_raw.strip())
+                it["ocr_latex"] = recognized
+                if recognized:
+                    proof_latex_parts.append(recognized)
+            practice["proof_images"] = imgs
+
+        if not answer_text and not proof_latex_parts:
+            raise ValueError("请先输入你的作答内容（推导题也可上传解答图片）后再提交评价")
+
+        combined_user_answer = answer_text
+        if proof_latex_parts:
+            ocr_joined = "\n\n".join(
+                f"### 上传图片 {i + 1} 识别结果\n{txt}" for i, txt in enumerate(proof_latex_parts)
+            )
+            combined_user_answer = (
+                f"{answer_text}\n\n{ocr_joined}".strip() if answer_text else ocr_joined
+            )
+
+        if qtype == "calculation":
+            sys_prompt = (
+                "你是精准的计算题评分助手。用户只输入了最终计算结果"
+                "（支持纯数字或 LaTeX 等价表达）。"
+                "请直接比对用户结果与标准答案的数值/代数等价性（等价形式均判对）。\n"
+                "严格只返回 JSON 对象：\n"
+                '{"score": 0到100整数, "is_correct": true或false, '
+                '"summary": "简明比对结论（指出各小问对错与差异）"}'
+            )
+            mode = "score"
+        elif qtype == "short_answer":
+            sys_prompt = (
+                "你是简答题评分助手。请对照参考答案给用户作答打分，并明确点出答对了哪些要点、"
+                "缺失了哪些要点。\n"
+                "严格只返回 JSON 对象：\n"
+                '{"score": 0到100整数, "matched_points": ["答对要点1"], '
+                '"missing_points": ["缺失要点1"], "summary": "简短总评"}'
+            )
+            mode = "score"
+        elif qtype == "essay":
+            sys_prompt = (
+                "你是论述题评阅助手。本题不打分，请客观简短地指出用户论述的优点与不足，"
+                "帮助用户对照参考思路查漏补缺。\n"
+                "严格只返回 JSON 对象：\n"
+                '{"strengths": ["优点1"], "weaknesses": ["不足或可深化点1"], '
+                '"summary": "简短综合评语"}'
+            )
+            mode = "essay"
+        elif qtype == "proof":
+            sys_prompt = (
+                "你是严谨的推导与证明评阅助手。请检查用户的逻辑链条、条件使用与关键引理是否严密，"
+                "指出推导亮点与逻辑漏洞或跳步处（不打分）。\n"
+                "严格只返回 JSON 对象：\n"
+                '{"strengths": ["严密之处/亮点1"], "weaknesses": ["漏洞/跳步/待补全处1"], '
+                '"summary": "简短综合评价"}'
+            )
+            mode = "soft"
+        else:  # synthesis
+            sys_prompt = (
+                "你是跨章节综合题评阅助手。本题进行软评价（不打分），请直接给出评语、优点和不足。\n"
+                "严格只返回 JSON 对象：\n"
+                '{"strengths": ["优点1"], "weaknesses": ["不足1"], "summary": "简短综合评语"}'
+            )
+            mode = "soft"
+
+        user_prompt = (
+            f"题目标题：{q['title']}\n\n"
+            f"【题干】\n{stem_md[:3500]}\n\n"
+            f"【参考答案与评分维度】\n{ref_answer_md[:3500]}\n\n"
+            f"【用户作答】\n{combined_user_answer[:4000]}"
+        )
+        raw = await llm.complete(
+            [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)],
+            temperature=0.2,
+        )
+        try:
+            parsed = extract_json_payload(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("not dict")
+        except Exception:
+            parsed = {"summary": raw.strip()[:1200]}
+
+        now = datetime.now(UTC).isoformat()
+        feedback: dict[str, Any] = {
+            "mode": mode,
+            "summary": str(parsed.get("summary") or "").strip() or "已完成评价。",
+            "updated_at": now,
+        }
+        if mode == "score":
+            try:
+                score_val = max(0, min(100, int(round(float(parsed.get("score", 0))))))
+            except (TypeError, ValueError):
+                score_val = 0
+            feedback["score"] = score_val
+            feedback["max_score"] = 100
+            if "is_correct" in parsed:
+                feedback["is_correct"] = bool(parsed["is_correct"])
+            if isinstance(parsed.get("matched_points"), list):
+                feedback["matched_points"] = [
+                    str(x).strip() for x in parsed["matched_points"] if str(x).strip()
+                ][:8]
+            if isinstance(parsed.get("missing_points"), list):
+                feedback["missing_points"] = [
+                    str(x).strip() for x in parsed["missing_points"] if str(x).strip()
+                ][:8]
+        else:
+            if isinstance(parsed.get("strengths"), list):
+                feedback["strengths"] = [
+                    str(x).strip() for x in parsed["strengths"] if str(x).strip()
+                ][:6]
+            if isinstance(parsed.get("weaknesses"), list):
+                feedback["weaknesses"] = [
+                    str(x).strip() for x in parsed["weaknesses"] if str(x).strip()
+                ][:6]
+
+        practice["ai_feedback"] = feedback
+        practice["updated_at"] = now
+        extra_meta["practice"] = practice
+
+        reveal = True if qtype == "essay" else None
+        return self._save_extra_meta(question_id, extra_meta, answer_revealed=reveal)
+
+    async def submit_feynman_turn(
+        self,
+        question_id: str,
+        settings: AppSettings,
+        *,
+        explanation: str = "",
+        reset: bool = False,
+        llm_override: BaseLLMProvider | None = None,
+    ) -> dict[str, Any] | None:
+        """Run one round of Feynman questioning (2~5 turns) using `role="practice"`."""
+        q = self.get_question(question_id)
+        if q is None:
+            return None
+        extra_meta = dict(q.get("extra_meta") or {})
+        practice = dict(extra_meta.get("practice") or {})
+        if reset:
+            practice["feynman_turns"] = []
+            practice["updated_at"] = datetime.now(UTC).isoformat()
+            extra_meta["practice"] = practice
+            return self._save_extra_meta(question_id, extra_meta)
+
+        text = explanation.strip()
+        if not text:
+            raise ValueError("请先输入你的讲解内容再提交")
+
+        turns: list[dict[str, Any]] = list(practice.get("feynman_turns") or [])
+        round_idx = len(turns) + 1
+        stem_md = next((b["content"] for b in q["blocks"] if b.get("type") == "stem"), "")
+        ref_answer_md = next((b["content"] for b in q["blocks"] if b.get("type") == "answer"), "")
+
+        history_lines: list[str] = []
+        for t in turns:
+            history_lines.append(
+                f"第 {t.get('round')} 轮用户讲解：{t.get('user_explanation')}\n"
+                f"AI 评分：{t.get('ai_score')} · 评价：{t.get('ai_feedback')}\n"
+                f"AI 追问：{t.get('ai_followup')}"
+            )
+        history_str = "\n\n".join(history_lines) or "（这是第 1 轮讲解）"
+
+        sys_prompt = (
+            "你是费曼反问导师。用户正尝试用自己的话向“外行”讲清楚一个概念或机制（共 2~5 轮）。\n"
+            "每一轮结束后，你必须：\n"
+            "1. 给出本轮讲解的明确百分制评分（ai_score: 0~100 整数）；\n"
+            "2. 给出本轮简明评价（ai_feedback：指出讲透的部分与概念含糊/跳步/类比失真之处）；\n"
+            "3. 若尚未讲透且当前轮次 < 5，针对最关键的漏洞提出 1 个尖锐、具体的追问"
+            "（ai_followup），completed 设为 false；若已达到第 5 轮或用户已彻底讲透，"
+            "completed 设为 true 并给总结。\n"
+            "严格只返回 JSON 对象：\n"
+            '{"ai_score": 82, "ai_feedback": "本轮评价...", '
+            '"ai_followup": "针对漏洞的下一轮追问（若已完成可留空）", "completed": false}'
+        )
+        user_prompt = (
+            f"题目：{q['title']}\n\n"
+            f"【题干】\n{stem_md[:3000]}\n\n"
+            f"【评分维度与参考讲解骨架】\n{ref_answer_md[:3000]}\n\n"
+            f"【历史轮次】\n{history_str}\n\n"
+            f"【当前第 {round_idx} 轮用户讲解】\n{text[:3000]}"
+        )
+        llm = llm_override or resolve_llm_provider(settings, role="practice")
+        raw = await llm.complete(
+            [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)],
+            temperature=0.3,
+        )
+        try:
+            parsed = extract_json_payload(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("not dict")
+        except Exception:
+            parsed = {
+                "ai_score": 75,
+                "ai_feedback": raw.strip()[:800],
+                "ai_followup": "",
+                "completed": round_idx >= 5,
+            }
+
+        try:
+            score_val = max(0, min(100, int(round(float(parsed.get("ai_score", 75))))))
+        except (TypeError, ValueError):
+            score_val = 75
+        completed = bool(parsed.get("completed")) or round_idx >= 5
+        followup = "" if completed else str(parsed.get("ai_followup") or "").strip()
+
+        now = datetime.now(UTC).isoformat()
+        turns.append(
+            {
+                "round": round_idx,
+                "user_explanation": text,
+                "ai_score": score_val,
+                "ai_feedback": str(parsed.get("ai_feedback") or "").strip() or "已完成本轮评价。",
+                "ai_followup": followup,
+                "completed": completed,
+                "created_at": now,
+            }
+        )
+        practice["feynman_turns"] = turns
+        practice["updated_at"] = now
+        extra_meta["practice"] = practice
+        return self._save_extra_meta(question_id, extra_meta)

@@ -44,6 +44,44 @@ class IdeaService:
                 ).fetchall()
         return [self._row_to_idea(r) for r in rows]
 
+    def list_all_ideas(
+        self,
+        *,
+        course_id: str | None = None,
+        source_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate anchored idea annotations across all projects."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if course_id:
+            clauses.append("ia.course_id = ?")
+            params.append(course_id)
+        if source_type:
+            clauses.append("ia.source_type = ?")
+            params.append(source_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT ia.*,
+                   COALESCE(c.title, '') AS course_title,
+                   COALESCE(ch.title, '') AS chapter_title,
+                   COALESCE(ch.chapter_number, 0) AS chapter_number
+            FROM idea_annotations ia
+            LEFT JOIN courses c ON c.id = ia.course_id
+            LEFT JOIN chapters ch ON ch.id = ia.chapter_id
+            {where}
+            ORDER BY ia.updated_at DESC, ia.created_at DESC
+        """
+        with self.db.session() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item = self._row_to_idea(r)
+            item["course_title"] = str(r["course_title"] or "")
+            item["chapter_title"] = str(r["chapter_title"] or "")
+            item["chapter_number"] = int(r["chapter_number"] or 0)
+            result.append(item)
+        return result
+
     def create_idea(
         self,
         course_id: str,

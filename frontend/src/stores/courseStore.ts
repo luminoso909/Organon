@@ -60,8 +60,11 @@ export type OpenResourceType =
   | "data_root"
   | "courses_root"
   | "kb_root"
+  | "library_root"
   | "questions_root"
-  | "library_root";
+  | "notes_root"
+  | "private_root"
+  | "archives_root";
 
 interface CourseState {
   courses: Course[];
@@ -78,6 +81,7 @@ interface CourseState {
   loadingCourses: boolean;
 
   setSelectedQuestionId: (questionId: string | null) => void;
+  upsertQuestionLocal: (question: QuestionUnitItem) => void;
   startOutlineJob: (
     courseId: string,
     courseTitle: string,
@@ -156,7 +160,11 @@ interface CourseState {
     imported_count: number;
     updated_count: number;
   }>;
-  refreshKBFromDisk: () => Promise<{ removed_count: number; updated_count: number }>;
+  refreshKBFromDisk: () => Promise<{
+    removed_count: number;
+    updated_count: number;
+    imported_count: number;
+  }>;
   refreshQuestionsFromDisk: () => Promise<{ removed_count: number; imported_count: number }>;
   openLocalFolder: (resourceType: OpenResourceType, resourceId?: string) => Promise<string>;
   createKBCategory: (name: string, description?: string) => Promise<KBCategory>;
@@ -209,6 +217,12 @@ export const useCourseStore = create<CourseState>((set, get) => ({
   loadingCourses: false,
 
   setSelectedQuestionId: (questionId) => set({ selectedQuestionId: questionId }),
+  upsertQuestionLocal: (question) =>
+    set((s) => ({
+      questions: s.questions.some((q) => q.id === question.id)
+        ? s.questions.map((q) => (q.id === question.id ? question : q))
+        : [question, ...s.questions],
+    })),
 
   startOutlineJob: (courseId, courseTitle, params) => {
     const initial: OutlineJobState = {
@@ -721,9 +735,14 @@ export const useCourseStore = create<CourseState>((set, get) => ({
       categories: KBCategory[];
       removed_count: number;
       updated_count: number;
+      imported_count?: number;
     }>("/api/kb/refresh", { method: "POST" });
     set({ kbDocs: res.documents, kbCategories: res.categories });
-    return { removed_count: res.removed_count, updated_count: res.updated_count };
+    return {
+      removed_count: res.removed_count,
+      updated_count: res.updated_count,
+      imported_count: res.imported_count ?? 0,
+    };
   },
 
   refreshQuestionsFromDisk: async () => {

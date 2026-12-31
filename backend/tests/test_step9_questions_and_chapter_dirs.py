@@ -199,7 +199,7 @@ async def test_chapter_html_isolated_in_chapter_dir_and_quiz_preset(tmp_path: Pa
     # Verify LLM-recommended quiz_preset was saved on chapter
     assert detail["quiz_preset"]["difficulty"] == "hard"
     assert detail["quiz_preset"]["count"] == 10
-    assert detail["quiz_preset"]["question_types"] == ["problem", "interactive", "creative"]
+    assert detail["quiz_preset"]["question_types"] == ["calculation", "interactive", "synthesis"]
 
     # Verify interactive HTML lives strictly inside chapters/ch01_ch01/html/, NOT course root html/
     inter_blk = next(b for b in detail["blocks"] if b["block_type"] == "interactive")

@@ -10,6 +10,8 @@ export type TabKind =
   | "library-doc"
   | "kb"
   | "kb-doc"
+  | "notes"
+  | "private"
   | "course-outline"
   | "chapter"
   | "html-viewer"
@@ -32,11 +34,12 @@ export interface WorkbenchTab {
 
 export type SplitDirection = "horizontal" | "vertical";
 export type DropZone = "center" | "left" | "right" | "top" | "bottom";
-export type SettingsSection = "general" | "appearance" | "models" | "terminal" | "about";
+export type SettingsSection = "general" | "appearance" | "rag" | "models" | "terminal" | "about";
 
 export type RightDockPanelId =
   | "chat"
   | "terminal"
+  | "annotations"
   | "question-idea"
   | "question-answer"
   | "question-interactive";
@@ -86,6 +89,7 @@ const WORKSPACE_LAYOUT_STORAGE_KEY = "organon.workspace.layout.v1";
 const VALID_SETTINGS_SECTIONS: SettingsSection[] = [
   "general",
   "appearance",
+  "rag",
   "models",
   "terminal",
   "about",
@@ -106,6 +110,8 @@ const VALID_TAB_KINDS: TabKind[] = [
   "library-doc",
   "kb",
   "kb-doc",
+  "notes",
+  "private",
   "course-outline",
   "chapter",
   "html-viewer",
@@ -118,6 +124,7 @@ const VALID_TAB_KINDS: TabKind[] = [
 const VALID_DOCK_PANELS: RightDockPanelId[] = [
   "chat",
   "terminal",
+  "annotations",
   "question-idea",
   "question-answer",
   "question-interactive",
@@ -218,8 +225,8 @@ function loadInitialWorkspaceLayout(
     interactive: QuestionPanelPlacement;
   }
 ): PersistedWorkspaceLayout {
-  const defaultTop: RightDockPanelId[] = ["chat"];
-  const defaultBottom: RightDockPanelId[] = ["terminal"];
+  const defaultTop: RightDockPanelId[] = ["chat", "terminal", "annotations"];
+  const defaultBottom: RightDockPanelId[] = [];
   if (qPlacements.idea === "right-dock-top") defaultTop.push("question-idea");
   if (qPlacements.idea === "right-dock-bottom") defaultBottom.push("question-idea");
   if (qPlacements.answer === "right-dock-top") defaultTop.push("question-answer");
@@ -237,7 +244,7 @@ function loadInitialWorkspaceLayout(
     rightDockTop: defaultTop,
     rightDockTopActive: "chat",
     rightDockBottom: defaultBottom,
-    rightDockBottomActive: "terminal",
+    rightDockBottomActive: defaultBottom[0] ?? null,
     layoutRoot: defaultRoot,
     focusedPaneId: defaultRoot.id,
   };
@@ -267,7 +274,10 @@ function loadInitialWorkspaceLayout(
 
     // Ensure core panels always exist somewhere in the dock
     if (!top.includes("chat") && !bottom.includes("chat")) top = ["chat", ...top];
-    if (!top.includes("terminal") && !bottom.includes("terminal")) bottom = [...bottom, "terminal"];
+    if (!top.includes("terminal") && !bottom.includes("terminal")) top = [...top, "terminal"];
+    if (!top.includes("annotations") && !bottom.includes("annotations")) {
+      top = [...top, "annotations"];
+    }
 
     const rawTopAct = parsed.rightDockTopActive as RightDockPanelId;
     const rawBotAct = parsed.rightDockBottomActive as RightDockPanelId | null;
@@ -661,6 +671,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   settingsScrollTopBySection: {
     general: 0,
     appearance: 0,
+    rag: 0,
     models: 0,
     terminal: 0,
     about: 0,

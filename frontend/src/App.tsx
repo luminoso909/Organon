@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BookOpen, FolderOpen, Library, ListChecks, RefreshCw } from "lucide-react";
 import { apiFetch } from "@/api/client";
+import { AnnotationsPanel } from "@/components/annotations/AnnotationsPanel";
 import { ChatPanel } from "@/components/chat/ChatPanel";
+import { CommandPalette } from "@/components/common/CommandPalette";
 import { ConfirmDialogHost } from "@/components/common/ConfirmDialog";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { CoursesView } from "@/components/courses/CoursesView";
 import { ChapterView } from "@/components/document/ChapterView";
+import { FocusCapsule } from "@/components/focus/FocusCapsule";
 import { DocumentViewerTab } from "@/components/kb/DocumentViewerTab";
 import { KnowledgeBaseView } from "@/components/kb/KnowledgeBaseView";
 import { LibraryView } from "@/components/library/LibraryView";
 import { WorkbenchLayout } from "@/components/layout/WorkbenchLayout";
+import { NotesView } from "@/components/notes/NotesView";
+import { OnboardingModal } from "@/components/onboarding/OnboardingModal";
 import { CourseOutlineView } from "@/components/outline/CourseOutlineView";
 import { CreateCourseModal } from "@/components/outline/CreateCourseModal";
+import { PersonalView } from "@/components/personal/PersonalView";
 import { BackgroundQuizTray } from "@/components/problems/BackgroundQuizTray";
 import { ProblemsView } from "@/components/problems/ProblemsView";
 import {
@@ -23,6 +29,7 @@ import { LeftSidebar } from "@/components/sidebar/LeftSidebar";
 import { TerminalPanel } from "@/components/terminal/TerminalPanel";
 import { useOrganonEvents } from "@/lib/useOrganonEvents";
 import { useCourseStore } from "@/stores/courseStore";
+import { useFocusStore } from "@/stores/focusStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore, type WorkbenchTab } from "@/stores/workspaceStore";
 import type { CourseDifficulty, LibraryState } from "@/types/api";
@@ -35,6 +42,10 @@ const DIFFICULTY_TEXT: Record<CourseDifficulty, string> = {
 
 export function App() {
   const loadSettings = useSettingsStore((s) => s.loadSettings);
+  const settingsLoaded = useSettingsStore((s) => s.loaded);
+  const onboardingCompleted = useSettingsStore(
+    (s) => s.settings.general.onboarding_completed !== false
+  );
   const courses = useCourseStore((s) => s.courses);
   const activeCourseId = useCourseStore((s) => s.activeCourseId);
   const kbDocs = useCourseStore((s) => s.kbDocs);
@@ -57,6 +68,7 @@ export function App() {
   const leftWidth = useWorkspaceStore((s) => s.leftWidth);
   const toggleLeft = useWorkspaceStore((s) => s.toggleLeft);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [selectedTagFilter, setSelectedTagFilter] = useState<string | null>(null);
   const [overviewNotice, setOverviewNotice] = useState<{ ok: boolean; text: string } | null>(
     null
@@ -157,6 +169,12 @@ export function App() {
           useWorkspaceStore.getState().toggleLeft();
           return;
         }
+        // Cmd/Ctrl + K: Global Command Palette
+        if (!e.shiftKey && key === "k") {
+          e.preventDefault();
+          setPaletteOpen((v) => !v);
+          return;
+        }
         // Cmd/Ctrl + J or Cmd/Ctrl + \: Toggle right dock
         if (!e.shiftKey && (key === "j" || e.key === "\\") && !isEditableTarget(e.target)) {
           e.preventDefault();
@@ -169,7 +187,7 @@ export function App() {
           useWorkspaceStore.getState().openTab({ id: "settings", kind: "settings", title: "设置" });
           return;
         }
-        // Cmd/Ctrl + 1 / 2 / 3 / 4: Quick switch top-level views (Overview is only opened via Organon logo)
+        // Cmd/Ctrl + 1..6: Quick switch top-level views
         if (!e.shiftKey && !isEditableTarget(e.target)) {
           if (e.key === "1") {
             e.preventDefault();
@@ -193,6 +211,16 @@ export function App() {
             useWorkspaceStore
               .getState()
               .openTab({ id: "problems", kind: "problems", title: "练习题库" });
+            return;
+          }
+          if (e.key === "5") {
+            e.preventDefault();
+            useWorkspaceStore.getState().openTab({ id: "notes", kind: "notes", title: "笔记" });
+            return;
+          }
+          if (e.key === "6") {
+            e.preventDefault();
+            useWorkspaceStore.getState().openTab({ id: "private", kind: "private", title: "个人" });
             return;
           }
         }
@@ -223,6 +251,10 @@ export function App() {
 
   const activeCourse = courses.find((c) => c.id === activeCourseId) ?? null;
   const uncategorizedCount = kbDocs.filter((d) => !d.category_id).length;
+
+  useEffect(() => {
+    useFocusStore.getState().bindCourse(activeCourse?.id ?? null, activeCourse?.title ?? "");
+  }, [activeCourse?.id, activeCourse?.title]);
 
   const handleSelectCourse = (courseId: string) => {
     selectCourse(courseId);
@@ -267,7 +299,7 @@ export function App() {
         const res = await refreshKBFromDisk();
         setOverviewNotice({
           ok: true,
-          text: `知识库已同步本地目录（更新路径 ${res.updated_count}，清理失效 ${res.removed_count}）`,
+          text: `知识库已同步本地目录（导入 ${res.imported_count}，更新路径 ${res.updated_count}，清理失效 ${res.removed_count}）`,
         });
       } else if (target === "library") {
         const data = await apiFetch<LibraryState>("/api/library/refresh", { method: "POST" });
@@ -350,6 +382,14 @@ export function App() {
       return <DocumentViewerTab docId={tab.docId} />;
     }
 
+    if (tab.kind === "notes") {
+      return <NotesView />;
+    }
+
+    if (tab.kind === "private") {
+      return <PersonalView />;
+    }
+
     if (tab.kind === "course-outline" && tab.courseId) {
       return <CourseOutlineView courseId={tab.courseId} />;
     }
@@ -405,7 +445,7 @@ export function App() {
             <div className="flex items-center justify-between border-b pb-2.5">
               <h2 className="text-base font-semibold flex items-center gap-2">
                 <BookOpen className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                全部课程
+                课程
                 <span className="text-xs font-mono font-normal" style={{ color: "var(--org-muted)" }}>
                   ({courses.length})
                 </span>
@@ -832,9 +872,15 @@ export function App() {
             <TerminalPanel activeCourseId={activeCourseId} />
           </ErrorBoundary>
         }
+        annotationsPanel={
+          <ErrorBoundary fallbackTitle="批注面板异常，已安全隔离">
+            <AnnotationsPanel mode="dock" />
+          </ErrorBoundary>
+        }
         questionIdeaPanel={<ActiveQuestionIdeaPanel compact />}
         questionAnswerPanel={<ActiveQuestionAnswerPanel compact />}
         questionInteractivePanel={<ActiveQuestionInteractivePanel compact />}
+        mainOverlay={<FocusCapsule />}
         floatingOverlay={<BackgroundQuizTray />}
       />
 
@@ -844,6 +890,22 @@ export function App() {
         existingTags={allCourseTags.map(([t]) => t)}
         onClose={() => setCreateModalOpen(false)}
         onCreate={handleCreateCourse}
+      />
+
+      <OnboardingModal
+        open={settingsLoaded && !onboardingCompleted}
+        onComplete={() => {
+          loadCourses();
+          loadKBDocs().catch(() => {});
+          loadQuestions().catch(() => {});
+          loadLibrary().catch(() => {});
+        }}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onSelectCourse={handleSelectCourse}
       />
 
       <ConfirmDialogHost />

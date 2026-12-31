@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Database,
   Eye,
   EyeOff,
   FolderOpen,
@@ -71,6 +72,7 @@ export function SettingsView() {
     effectiveMode,
     providerStatus,
     vecAvailable,
+    mineruAvailable,
     about,
     saving,
     loadAbout,
@@ -85,6 +87,7 @@ export function SettingsView() {
     applyPreset,
     resetCurrentModeColors,
     updateModels,
+    updateRag,
     setProviderApiKey,
     testProvider,
     applySettingsResponse,
@@ -148,6 +151,9 @@ export function SettingsView() {
     ok: boolean;
     text: string;
   } | null>(null);
+  const [generatingShortcutsFromCli, setGeneratingShortcutsFromCli] = useState(false);
+  const [shortcutNotice, setShortcutNotice] = useState<string | null>(null);
+  const [pickingDataRoot, setPickingDataRoot] = useState(false);
 
   const { general, appearance, models } = settings;
   const profile = settings.profile ?? { display_name: "", email: "", avatar_filename: "" };
@@ -169,8 +175,11 @@ export function SettingsView() {
     general.data_root,
     general.courses_dir,
     general.kb_dir,
-    general.questions_dir,
     general.library_dir,
+    general.questions_dir,
+    general.notes_dir,
+    general.private_dir,
+    general.archives_dir,
   ]);
 
   useEffect(() => {
@@ -179,8 +188,11 @@ export function SettingsView() {
     general.data_root,
     general.courses_dir,
     general.kb_dir,
-    general.questions_dir,
     general.library_dir,
+    general.questions_dir,
+    general.notes_dir,
+    general.private_dir,
+    general.archives_dir,
   ]);
 
   useEffect(() => {
@@ -253,7 +265,15 @@ export function SettingsView() {
   };
 
   const handleOpenRoot = async (
-    kind: "data_root" | "courses_root" | "kb_root" | "questions_root" | "library_root"
+    kind:
+      | "data_root"
+      | "courses_root"
+      | "kb_root"
+      | "library_root"
+      | "questions_root"
+      | "notes_root"
+      | "private_root"
+      | "archives_root"
   ) => {
     setGeneralMsg(null);
     try {
@@ -270,9 +290,29 @@ export function SettingsView() {
       data_root: nextRoot,
       courses_dir: cleanRoot ? `${cleanRoot}/courses` : "",
       kb_dir: cleanRoot ? `${cleanRoot}/kb` : "",
-      questions_dir: cleanRoot ? `${cleanRoot}/questions` : "",
       library_dir: cleanRoot ? `${cleanRoot}/library` : "",
+      questions_dir: cleanRoot ? `${cleanRoot}/questions` : "",
+      notes_dir: cleanRoot ? `${cleanRoot}/notes` : "",
+      private_dir: cleanRoot ? `${cleanRoot}/private` : "",
+      archives_dir: cleanRoot ? `${cleanRoot}/archives` : "",
     }));
+  };
+
+  const handlePickDataRoot = async () => {
+    setPickingDataRoot(true);
+    setGeneralMsg(null);
+    try {
+      const res = await apiFetch<{ cancelled: boolean; path: string }>("/api/fs/pick-folder", {
+        method: "POST",
+      });
+      if (!res.cancelled && res.path) {
+        handleDataRootChange(res.path);
+      }
+    } catch (err) {
+      setGeneralMsg({ ok: false, text: String(err) });
+    } finally {
+      setPickingDataRoot(false);
+    }
   };
 
   useEffect(() => {
@@ -386,6 +426,27 @@ export function SettingsView() {
       ...models,
       terminal_shortcuts: next,
     });
+  };
+
+  const handleGenerateShortcutsFromCli = async () => {
+    setGeneratingShortcutsFromCli(true);
+    setShortcutError(null);
+    setShortcutNotice(null);
+    try {
+      const res = await apiFetch<{
+        added_count: number;
+        used_ai: boolean;
+        message: string;
+      }>("/api/terminal/shortcuts/generate-from-cli", {
+        method: "POST",
+      });
+      await loadSettings();
+      setShortcutNotice(res.message);
+    } catch (err) {
+      setShortcutError(String(err));
+    } finally {
+      setGeneratingShortcutsFromCli(false);
+    }
   };
 
   const handleTestShortcut = async (
@@ -694,6 +755,7 @@ export function SettingsView() {
             [
               ["general", "常规", SlidersHorizontal],
               ["appearance", "外观", Palette],
+              ["rag", "知识库", Database],
               ["models", "模型", Cpu],
               ["terminal", "终端", TerminalIcon],
               ["about", "关于", Info],
@@ -835,17 +897,17 @@ export function SettingsView() {
                     />
                   </label>
                 </div>
+              </div>
 
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium cursor-pointer"
-                    style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-                  >
-                    <Save className="w-4 h-4" />
-                    保存个人信息
-                  </button>
-                </div>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium cursor-pointer"
+                  style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                >
+                  <Save className="w-4 h-4" />
+                  保存
+                </button>
               </div>
 
               {profileMsg && (
@@ -882,20 +944,36 @@ export function SettingsView() {
                         修改总路径后，下方各模块子目录将自动定位并创建（若已存在则直接读取）
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenRoot("data_root")}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer shrink-0 hover:border-[var(--org-accent)]"
-                      style={{ background: "var(--org-surface-subtle)" }}
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      打开目录
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={pickingDataRoot}
+                        onClick={handlePickDataRoot}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
+                        style={{ background: "var(--org-surface-subtle)" }}
+                      >
+                        {pickingDataRoot ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        )}
+                        切换目录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRoot("data_root")}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
+                        style={{ background: "var(--org-surface-subtle)" }}
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        打开目录
+                      </button>
+                    </div>
                   </div>
                   <input
                     value={generalDraft.data_root ?? ""}
                     onChange={(e) => handleDataRootChange(e.target.value)}
-                    placeholder="例如 ~/projects/data"
+                    placeholder="例如 ~/.organon/data"
                     className="w-full px-3.5 py-2 rounded-lg border font-mono text-xs outline-none focus:border-[var(--org-accent)]"
                     style={{ background: "var(--org-surface-subtle)" }}
                   />
@@ -909,7 +987,7 @@ export function SettingsView() {
                     className="w-full px-4 py-3 flex items-center justify-between text-xs font-medium cursor-pointer hover:bg-[var(--org-hover)] transition-colors"
                     style={{ color: "var(--org-muted)" }}
                   >
-                    <span>展开自定义各模块路径（课程 · 知识库 · 练习题 · 资料库）</span>
+                    <span>展开自定义各模块路径（学习 · 知识库 · 资料库 · 练习题 · 笔记 · 个人 · 归档）</span>
                     <span className="font-mono">{subPathsExpanded ? "收起 ▲" : "展开 ▼"}</span>
                   </button>
 
@@ -917,10 +995,13 @@ export function SettingsView() {
                     <div className="divide-y border-t">
                       {(
                         [
-                          ["courses_dir", "课程路径", "courses_root"],
-                          ["kb_dir", "知识库路径", "kb_root"],
-                          ["questions_dir", "练习题路径", "questions_root"],
-                          ["library_dir", "资料库路径", "library_root"],
+                          ["courses_dir", "学习路径（courses）", "courses_root"],
+                          ["kb_dir", "知识库路径（kb）", "kb_root"],
+                          ["library_dir", "资料库路径（library）", "library_root"],
+                          ["questions_dir", "练习题路径（questions）", "questions_root"],
+                          ["notes_dir", "笔记路径（notes · 个人笔记）", "notes_root"],
+                          ["private_dir", "个人路径（private · 日记预留）", "private_root"],
+                          ["archives_dir", "归档路径（archives · 压缩包）", "archives_root"],
                         ] as const
                       ).map(([field, label, rootKind]) => (
                         <div key={field} className="p-4 space-y-2">
@@ -951,14 +1032,27 @@ export function SettingsView() {
                 </div>
               </div>
 
-              <div className="flex justify-end">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateGeneral({
+                      ...settings.general,
+                      onboarding_completed: false,
+                    })
+                  }
+                  className="text-xs px-3 py-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)]"
+                  style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+                >
+                  重新打开首次引导页
+                </button>
                 <button
                   type="submit"
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium cursor-pointer shrink-0"
                   style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
                 >
                   <Save className="w-4 h-4" />
-                  保存路径设置
+                  保存
                 </button>
               </div>
 
@@ -1318,6 +1412,179 @@ export function SettingsView() {
           </div>
         )}
 
+        {/* RAG / KNOWLEDGE BASE */}
+        {section === "rag" && (() => {
+          const rag = settings.rag ?? {
+            top_k: 8,
+            chapter_top_k: 8,
+            question_top_k: 8,
+            chat_top_k: 6,
+            auto_refresh_before_generation: true,
+            enable_doc_diversity: true,
+            mineru_enabled: false,
+            mineru_command: "mineru",
+          };
+          const patchRag = (patch: Partial<typeof rag>) => {
+            void updateRag({ ...rag, ...patch });
+          };
+          return (
+            <div className="space-y-6">
+              {/* KB Disk Directory */}
+              <section className="space-y-2.5">
+                <h2 className="text-sm font-semibold">本机 RAG 知识库目录</h2>
+                <div
+                  className="rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3"
+                  style={{ background: "var(--org-surface)" }}
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-xs font-mono break-all">
+                      {settings.general.kb_dir || "未配置"}
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--org-muted)" }}>
+                      存放知识库原始文件、解析 Markdown、目录树与网页归档
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenRoot("kb_root")}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer shrink-0 hover:border-[var(--org-accent)]"
+                    style={{ background: "var(--org-surface-subtle)" }}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    打开目录
+                  </button>
+                </div>
+              </section>
+
+              {/* Top-K Retrieval Settings */}
+              <section className="space-y-2.5">
+                <h2 className="text-sm font-semibold">单次检索召回片段数（top_k）</h2>
+                <div
+                  className="rounded-xl border p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs"
+                  style={{ background: "var(--org-surface)" }}
+                >
+                  {(
+                    [
+                      ["top_k", "默认 / 大纲检索 top_k", 1, 30],
+                      ["chapter_top_k", "章节生成检索 top_k", 1, 30],
+                      ["question_top_k", "练习题生成检索 top_k", 1, 30],
+                      ["chat_top_k", "伴读 Chat 检索 top_k", 1, 20],
+                    ] as const
+                  ).map(([key, label, min, max]) => (
+                    <label key={key} className="space-y-1.5">
+                      <span className="font-medium" style={{ color: "var(--org-muted)" }}>
+                        {label}
+                      </span>
+                      <input
+                        type="number"
+                        min={min}
+                        max={max}
+                        value={rag[key]}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          if (!Number.isNaN(v)) {
+                            patchRag({ [key]: Math.max(min, Math.min(max, v)) });
+                          }
+                        }}
+                        className="w-full px-3 py-2 rounded-lg border font-mono text-sm outline-none focus:border-[var(--org-accent)]"
+                        style={{ background: "var(--org-surface-subtle)" }}
+                      />
+                    </label>
+                  ))}
+                </div>
+              </section>
+
+              {/* Auto-Refresh & Multi-Doc Diversity */}
+              <section className="space-y-2.5">
+                <h2 className="text-sm font-semibold">同步与多文档覆盖策略</h2>
+                <div
+                  className="rounded-xl border divide-y overflow-hidden"
+                  style={{ background: "var(--org-surface)" }}
+                >
+                  <label className="flex items-center justify-between gap-4 px-4 py-3.5 cursor-pointer">
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-medium">生成 / 重生成前自动刷新 RAG 仓库</div>
+                      <div className="text-xs" style={{ color: "var(--org-muted)" }}>
+                        生成大纲、章节、练习题前自动与本地目录同步，清理已删文件确保检索状态最新
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={rag.auto_refresh_before_generation}
+                      onChange={(e) =>
+                        patchRag({ auto_refresh_before_generation: e.target.checked })
+                      }
+                      className="w-4 h-4 shrink-0 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-4 px-4 py-3.5 cursor-pointer">
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-medium">多文档多样性配额召回</div>
+                      <div className="text-xs" style={{ color: "var(--org-muted)" }}>
+                        同类别挂载多份教材（3~8+ 份）时动态放大候选池并按文档轮询保底，避免新书被挤出
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={rag.enable_doc_diversity}
+                      onChange={(e) => patchRag({ enable_doc_diversity: e.target.checked })}
+                      className="w-4 h-4 shrink-0 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              </section>
+
+              {/* Scanned PDF MinerU OCR Fallback */}
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">扫描版 PDF 自动 OCR（MinerU）</h2>
+                  <span
+                    className="text-xs px-2.5 py-0.5 rounded-full"
+                    style={{
+                      background: mineruAvailable
+                        ? "var(--org-accent-soft)"
+                        : "var(--org-surface-subtle)",
+                      color: mineruAvailable ? "var(--org-accent)" : "var(--org-muted)",
+                    }}
+                  >
+                    {mineruAvailable ? "本机 MinerU 已就绪" : "未检测到 mineru 命令"}
+                  </span>
+                </div>
+                <div
+                  className="rounded-xl border p-4 space-y-3"
+                  style={{ background: "var(--org-surface)" }}
+                >
+                  <label className="flex items-center justify-between gap-4 cursor-pointer">
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-medium">遇到扫描版 PDF 时自动调用 MinerU 兜底</div>
+                      <div className="text-xs" style={{ color: "var(--org-muted)" }}>
+                        当 PDF 平均每页可提取文本极少时自动走本机 MinerU 解析公式、表格并裁切图表到 images/
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={rag.mineru_enabled}
+                      onChange={(e) => patchRag({ mineru_enabled: e.target.checked })}
+                      className="w-4 h-4 shrink-0 cursor-pointer"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span style={{ color: "var(--org-muted)" }}>MinerU 可执行命令</span>
+                    <input
+                      value={rag.mineru_command}
+                      onChange={(e) => patchRag({ mineru_command: e.target.value })}
+                      placeholder="mineru"
+                      className="w-full px-3 py-1.5 rounded-lg border font-mono text-xs outline-none focus:border-[var(--org-accent)]"
+                      style={{ background: "var(--org-surface-subtle)" }}
+                    />
+                  </label>
+                </div>
+              </section>
+            </div>
+          );
+        })()}
+
         {/* MODELS & CLI REGISTRY */}
         {section === "models" && (
           <div className="space-y-6">
@@ -1491,56 +1758,168 @@ export function SettingsView() {
                     })}
                   </div>
 
-                  {/* Optional Fast Direct API override for Right-Side Companion Chat */}
-                  <div
-                    className="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
-                    style={{ background: "var(--org-surface-subtle)" }}
-                  >
-                    <label className="flex items-center gap-2 text-xs cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={models.bindings.chat_override_api}
-                        onChange={(e) =>
-                          updateModels({
-                            ...models,
-                            bindings: {
-                              ...models.bindings,
-                              chat_override_api: e.target.checked,
-                            },
-                          })
-                        }
-                      />
-                      <span className="font-medium">伴读 Chat 单独使用低延迟 Direct API</span>
-                    </label>
-                    {models.bindings.chat_override_api && (
-                      <select
-                        value={`${models.bindings.chat_provider_id}::${models.bindings.chat_model}`}
-                        onChange={(e) => {
-                          const [pid, ...rest] = e.target.value.split("::");
-                          updateModels({
-                            ...models,
-                            bindings: {
-                              ...models.bindings,
-                              chat_provider_id: pid,
-                              chat_model: rest.join("::"),
-                            },
-                          });
-                        }}
-                        className="px-2.5 py-1 rounded-lg border text-xs font-mono outline-none cursor-pointer"
-                        style={{ background: "var(--org-surface)" }}
-                      >
-                        {models.providers.flatMap((p) =>
-                          (p.models.length > 0 ? p.models : ["default"]).map((m) => (
-                            <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
-                              {p.name} · {m}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    )}
-                  </div>
+                  {/* 2. Chat Model · 3. Practice Model · 4. Desktop Pet Model (Reserved) */}
                 </div>
               )}
+
+              {/* Split Model Chains: Chat / Practice / Desktop Pet (Reserved) */}
+              <div className="pt-3 border-t space-y-2.5">
+                <div className="text-xs font-medium" style={{ color: "var(--org-muted)" }}>
+                  分场景模型链路（未单独指定时自动跟随上方主模型）
+                </div>
+
+                {/* Chat Model */}
+                <div
+                  className="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                  style={{ background: "var(--org-surface-subtle)" }}
+                >
+                  <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={models.bindings.chat_override_api}
+                      onChange={(e) =>
+                        updateModels({
+                          ...models,
+                          bindings: {
+                            ...models.bindings,
+                            chat_override_api: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    <span className="font-medium">Chat 模型</span>
+                    <span style={{ color: "var(--org-muted)" }}>侧边伴读 Chat 与快速回复</span>
+                  </label>
+                  {models.bindings.chat_override_api ? (
+                    <select
+                      value={`${models.bindings.chat_provider_id}::${models.bindings.chat_model}`}
+                      onChange={(e) => {
+                        const [pid, ...rest] = e.target.value.split("::");
+                        updateModels({
+                          ...models,
+                          bindings: {
+                            ...models.bindings,
+                            chat_provider_id: pid,
+                            chat_model: rest.join("::"),
+                          },
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-lg border text-xs font-mono outline-none cursor-pointer"
+                      style={{ background: "var(--org-surface)" }}
+                    >
+                      {models.providers.flatMap((p) =>
+                        (p.models.length > 0 ? p.models : ["default"]).map((m) => (
+                          <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                            {p.name} · {m}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  ) : (
+                    <span className="text-[11px]" style={{ color: "var(--org-muted)" }}>
+                      跟随主模型
+                    </span>
+                  )}
+                </div>
+
+                {/* Practice Model */}
+                <div
+                  className="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                  style={{ background: "var(--org-surface-subtle)" }}
+                >
+                  <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(models.bindings.practice_override_api)}
+                      onChange={(e) =>
+                        updateModels({
+                          ...models,
+                          bindings: {
+                            ...models.bindings,
+                            practice_override_api: e.target.checked,
+                            practice_provider_id:
+                              models.bindings.practice_provider_id ||
+                              models.bindings.active_provider_id,
+                            practice_model:
+                              models.bindings.practice_model || models.bindings.active_model,
+                          },
+                        })
+                      }
+                    />
+                    <span className="font-medium">练习题模型</span>
+                    <span style={{ color: "var(--org-muted)" }}>
+                      费曼反问、计算/简答评分与论述/推导/综合评价
+                    </span>
+                  </label>
+                  {models.bindings.practice_override_api ? (
+                    <select
+                      value={`${
+                        models.bindings.practice_provider_id || models.bindings.active_provider_id
+                      }::${models.bindings.practice_model || models.bindings.active_model}`}
+                      onChange={(e) => {
+                        const [pid, ...rest] = e.target.value.split("::");
+                        updateModels({
+                          ...models,
+                          bindings: {
+                            ...models.bindings,
+                            practice_provider_id: pid,
+                            practice_model: rest.join("::"),
+                          },
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-lg border text-xs font-mono outline-none cursor-pointer"
+                      style={{ background: "var(--org-surface)" }}
+                    >
+                      {models.providers.flatMap((p) =>
+                        (p.models.length > 0 ? p.models : ["default"]).map((m) => (
+                          <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                            {p.name} · {m}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  ) : (
+                    <span className="text-[11px]" style={{ color: "var(--org-muted)" }}>
+                      跟随主模型
+                    </span>
+                  )}
+                </div>
+
+                {/* Desktop Pet Model (Reserved, not wired yet) */}
+                <div
+                  className="rounded-xl border border-dashed px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 opacity-80"
+                  style={{ background: "var(--org-surface-subtle)" }}
+                >
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-medium">桌宠模型</span>
+                    <span
+                      className="text-[10px] px-1.5 py-0.5 rounded-full"
+                      style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+                    >
+                      预留 · 暂未接入
+                    </span>
+                    <span style={{ color: "var(--org-muted)" }}>
+                      后续接入桌宠交互时自动读取此链路配置
+                    </span>
+                  </div>
+                  <select
+                    disabled
+                    value={`${
+                      models.bindings.pet_provider_id || models.bindings.active_provider_id
+                    }::${models.bindings.pet_model || models.bindings.active_model}`}
+                    className="px-2.5 py-1 rounded-lg border text-xs font-mono outline-none opacity-60 cursor-not-allowed"
+                    style={{ background: "var(--org-surface)" }}
+                  >
+                    {models.providers.flatMap((p) =>
+                      (p.models.length > 0 ? p.models : ["default"]).map((m) => (
+                        <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                          {p.name} · {m}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+              </div>
 
               {/* Collapsible Advanced Per-Role Overrides */}
               <div className="pt-1 border-t">
@@ -1699,9 +2078,13 @@ export function SettingsView() {
                       </div>
 
                       <div className="grid grid-cols-2 gap-3 text-xs">
-                        <label className="space-y-1">
-                          <span style={{ color: "var(--org-muted)" }}>
-                            Base URL（更换地址后将继续使用当前密钥，请确认目标可信）
+                        <label className="space-y-1 min-w-0">
+                          <span
+                            className="block truncate whitespace-nowrap"
+                            title="Base URL"
+                            style={{ color: "var(--org-muted)" }}
+                          >
+                            Base URL
                           </span>
                           <input
                             value={p.base_url}
@@ -1712,8 +2095,14 @@ export function SettingsView() {
                             style={{ background: "var(--org-surface-subtle)" }}
                           />
                         </label>
-                        <label className="space-y-1">
-                          <span style={{ color: "var(--org-muted)" }}>模型列表（逗号分隔）</span>
+                        <label className="space-y-1 min-w-0">
+                          <span
+                            className="block truncate whitespace-nowrap"
+                            title="模型列表（用逗号分隔）"
+                            style={{ color: "var(--org-muted)" }}
+                          >
+                            模型列表（用逗号分隔）
+                          </span>
                           <input
                             value={p.models.join(", ")}
                             onChange={(e) =>
@@ -1730,13 +2119,14 @@ export function SettingsView() {
                         </label>
 
                         {/* Direct API Key Input */}
-                        <div className="space-y-1">
+                        <div className="space-y-1 min-w-0">
                           <span
-                            className="inline-flex items-center gap-1"
+                            className="flex items-center gap-1 truncate whitespace-nowrap"
+                            title="API Key"
                             style={{ color: "var(--org-muted)" }}
                           >
-                            <KeyRound className="w-3 h-3" />
-                            API Key（直接填入，优先使用）
+                            <KeyRound className="w-3 h-3 shrink-0" />
+                            <span className="truncate">API Key</span>
                           </span>
                           <div className="flex items-center gap-1.5">
                             <div className="relative flex-1 min-w-0">
@@ -1804,8 +2194,12 @@ export function SettingsView() {
                           </div>
                         </div>
 
-                        <label className="space-y-1">
-                          <span style={{ color: "var(--org-muted)" }}>
+                        <label className="space-y-1 min-w-0">
+                          <span
+                            className="block truncate whitespace-nowrap"
+                            title="API Key 环境变量名（可选备用）"
+                            style={{ color: "var(--org-muted)" }}
+                          >
                             API Key 环境变量名（可选备用）
                           </span>
                           <input
@@ -1818,6 +2212,66 @@ export function SettingsView() {
                             style={{ background: "var(--org-surface-subtle)" }}
                           />
                         </label>
+
+                        {/* Context Length (tokens) */}
+                        <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="whitespace-nowrap"
+                              style={{ color: "var(--org-muted)" }}
+                            >
+                              上下文长度（tokens）
+                            </span>
+                            <input
+                              type="number"
+                              min={2048}
+                              max={2000000}
+                              step={1024}
+                              value={p.context_length ?? 128000}
+                              onChange={(e) => {
+                                const parsed = parseInt(e.target.value, 10);
+                                if (!Number.isNaN(parsed)) {
+                                  handleUpdateProvider(p.id, {
+                                    context_length: Math.max(2048, Math.min(2000000, parsed)),
+                                  });
+                                }
+                              }}
+                              className="w-28 px-2.5 py-1 rounded-md border font-mono text-xs outline-none focus:border-[var(--org-accent)]"
+                              style={{ background: "var(--org-surface-subtle)" }}
+                            />
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {(
+                              [
+                                [128000, "128K"],
+                                [256000, "256K"],
+                                [512000, "512K"],
+                                [1000000, "1M"],
+                              ] as const
+                            ).map(([preset, label]) => {
+                              const active = (p.context_length ?? 128000) === preset;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateProvider(p.id, { context_length: preset })
+                                  }
+                                  className="px-2 py-0.5 rounded-md border text-[11px] font-mono cursor-pointer transition-colors"
+                                  style={{
+                                    background: active
+                                      ? "var(--org-accent-soft)"
+                                      : "var(--org-surface-subtle)",
+                                    borderColor: active ? "var(--org-accent)" : "var(--org-border)",
+                                    color: active ? "var(--org-accent)" : "var(--org-muted)",
+                                  }}
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       </div>
 
                       {testRes && (
@@ -2184,7 +2638,7 @@ export function SettingsView() {
                     {terminalDefaultCwd ||
                       general.data_root ||
                       general.courses_dir.replace(/\/courses\/?$/, "") ||
-                      "~/projects/data"}
+                      "~/.organon/data"}
                   </span>
                   <button
                     type="button"
@@ -2205,22 +2659,53 @@ export function SettingsView() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="text-sm font-semibold">终端快捷命令</h2>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddingShortcut((v) => !v);
-                    setShortcutError(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs px-3.5 py-2 rounded-xl font-medium cursor-pointer shrink-0"
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={generatingShortcutsFromCli}
+                    onClick={handleGenerateShortcutsFromCli}
+                    className="inline-flex items-center gap-1.5 text-xs px-3 py-2 rounded-xl border font-medium cursor-pointer transition-colors hover:border-[var(--org-accent)] disabled:opacity-55"
+                    style={{ background: "var(--org-surface)" }}
+                  >
+                    {generatingShortcutsFromCli ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--org-accent)" }} />
+                    )}
+                    {generatingShortcutsFromCli ? "AI 生成中..." : "AI 从已注册 CLI 生成"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddingShortcut((v) => !v);
+                      setShortcutError(null);
+                      setShortcutNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs px-3.5 py-2 rounded-xl font-medium cursor-pointer"
+                    style={{
+                      background: "var(--org-accent)",
+                      color: "var(--org-accent-fg)",
+                    }}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    添加终端条目
+                  </button>
+                </div>
+              </div>
+
+              {shortcutNotice && (
+                <div
+                  className="text-xs px-3.5 py-2.5 rounded-xl border"
                   style={{
-                    background: "var(--org-accent)",
-                    color: "var(--org-accent-fg)",
+                    background: "var(--org-accent-soft)",
+                    borderColor: "var(--org-accent-ring)",
+                    color: "var(--org-accent)",
                   }}
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  添加终端条目
-                </button>
-              </div>
+                  {shortcutNotice}
+                </div>
+              )}
 
               {shortcutError && (
                 <div className="text-xs px-3.5 py-2.5 rounded-xl border border-red-300 text-red-600 bg-red-50/70">
@@ -2318,7 +2803,7 @@ export function SettingsView() {
                     当前终端快捷条目为空
                   </div>
                   <div>
-                    右侧终端顶栏将保持简洁无快捷按钮；点击右上角「添加终端条目」可自定义你的专属命令并让 AI 检测与安装依赖。
+                    右侧终端顶栏将保持简洁无快捷按钮；可点击「AI 从已注册 CLI 生成」一键根据「模型」中的 CLI 生成，或点击「添加终端条目」手动添加。
                   </div>
                 </div>
               ) : (

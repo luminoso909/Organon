@@ -399,6 +399,8 @@ class CourseService:
         )
 
         cat_ids = course["mounted_category_ids"]
+        if cat_ids and settings.rag.auto_refresh_before_generation:
+            self.kb.sync_for_generation()
         tocs = self.kb.get_tocs_for_categories(cat_ids)
         search_query = f"{course['title']} {course['brief']} {instruction}".strip()
         hits = (
@@ -406,7 +408,8 @@ class CourseService:
                 query=search_query,
                 embedding_cfg=settings.models.embedding,
                 category_ids=cat_ids,
-                top_k=6,
+                top_k=settings.rag.top_k,
+                enable_doc_diversity=settings.rag.enable_doc_diversity,
             )
             if cat_ids
             else []
@@ -432,8 +435,13 @@ class CourseService:
         ) or "（未启用联网）"
 
         system_prompt = (
-            "你是 Organon 的硬核课程架构师。请根据用户的学习目标、挂载资料目录（TOC）与参考片段，"
+            "你是 Organon 的全学科课程架构师。请根据用户的学习目标、挂载资料目录（TOC）与参考片段，"
             "设计一份结构严密、循序渐进的学习大纲（不强行照搬某本书原顺序，允许跨书重组专题）。\n"
+            "同时必须为每一章预先决定最适合该章的 `recommended_block_types`"
+            "（从 `markdown`、`code`、`interactive` 中按学科与内容精选，而不是一股脑全选：\n"
+            "- 人文/文学/历史/哲学/社科/语言等非编程课通常只需 `[\"markdown\"]` 或 "
+            "`[\"markdown\", \"interactive\"]`，严禁默认加 `code`；\n"
+            "- 编程/算法/计算/量化/数值类章节可按需包含 `code` 与 `interactive`）。\n"
             "严格只返回合法 JSON，不要输出多余寒暄，格式如下：\n"
             "{\n"
             '  "overview_md": "课程总体概览与学习路径说明（Markdown，含先修与目标）",\n'
@@ -441,7 +449,8 @@ class CourseService:
             "    {\n"
             '      "chapter_number": 1,\n'
             '      "title": "章节标题",\n'
-            '      "summary_md": "本章讲什么、核心定理/推导主线与学完能掌握什么（100-220字）"\n'
+            '      "summary_md": "本章讲什么、核心主线与学完能掌握什么（100-220字）",\n'
+            '      "recommended_block_types": ["markdown"]\n'
             "    }\n"
             "  ]\n"
             "}"
@@ -524,19 +533,36 @@ class CourseService:
                 """,
                 (overview_md, preserve, now, course_id),
             )
+            from organon.services.chapter_service import (
+                infer_recommended_block_types,
+                normalize_allowed_block_types,
+            )
+
             for idx, item in enumerate(raw_chapters, start=1):
                 ch_id = uuid.uuid4().hex[:12]
                 ch_num = int(item.get("chapter_number", idx))
                 ch_title = str(item.get("title", f"第 {idx} 章")).strip()
                 ch_summary = str(item.get("summary_md", "")).strip()
+                raw_rec = item.get("recommended_block_types")
+                rec_types = (
+                    normalize_allowed_block_types(raw_rec)
+                    if isinstance(raw_rec, list) and raw_rec
+                    else infer_recommended_block_types(
+                        course["title"], course.get("brief", ""), ch_title, ch_summary
+                    )
+                )
+                preset_json = json.dumps(
+                    {"recommended_block_types": rec_types}, ensure_ascii=False
+                )
                 conn.execute(
                     """
                     INSERT INTO chapters(
-                        id, course_id, chapter_number, title, summary_md, status, updated_at
+                        id, course_id, chapter_number, title, summary_md,
+                        status, quiz_preset_json, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, 'planned', ?)
+                    VALUES (?, ?, ?, ?, ?, 'planned', ?, ?)
                     """,
-                    (ch_id, course_id, ch_num, ch_title, ch_summary, now),
+                    (ch_id, course_id, ch_num, ch_title, ch_summary, preset_json, now),
                 )
 
         if reset:

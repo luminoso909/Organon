@@ -12,7 +12,7 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-const LEFT_RAIL_WIDTH = 56;
+const LEFT_RAIL_WIDTH = "3.5rem";
 
 interface ResizeHandleProps {
   orientation: "vertical" | "horizontal";
@@ -216,9 +216,11 @@ interface WorkbenchLayoutProps {
   renderTabContent: (tab: WorkbenchTab) => React.ReactNode;
   chatPanel: React.ReactNode;
   terminalPanel: React.ReactNode;
+  annotationsPanel: React.ReactNode;
   questionIdeaPanel: React.ReactNode;
   questionAnswerPanel: React.ReactNode;
   questionInteractivePanel: React.ReactNode;
+  mainOverlay?: React.ReactNode;
   floatingOverlay?: React.ReactNode;
 }
 
@@ -227,9 +229,11 @@ export function WorkbenchLayout({
   renderTabContent,
   chatPanel,
   terminalPanel,
+  annotationsPanel,
   questionIdeaPanel,
   questionAnswerPanel,
   questionInteractivePanel,
+  mainOverlay,
   floatingOverlay,
 }: WorkbenchLayoutProps) {
   const leftWidth = useWorkspaceStore((s) => s.leftWidth);
@@ -380,7 +384,7 @@ export function WorkbenchLayout({
 
   return (
     <div className="h-screen w-screen flex overflow-hidden relative">
-      {/* Left Sidebar (Glides smoothly between Expanded Sidebar and 56px Vertical Icon Rail) */}
+      {/* Left Sidebar (Glides smoothly between Expanded Sidebar and 3.5rem Vertical Icon Rail) */}
       <div
         ref={leftColRef}
         style={{
@@ -409,6 +413,7 @@ export function WorkbenchLayout({
           isTopRight={true}
           renderTabContent={renderTabContent}
         />
+        {mainOverlay}
       </main>
 
       {!rightCollapsed && (
@@ -437,6 +442,7 @@ export function WorkbenchLayout({
           <RightDock
             chatPanel={chatPanel}
             terminalPanel={terminalPanel}
+            annotationsPanel={annotationsPanel}
             questionIdeaPanel={questionIdeaPanel}
             questionAnswerPanel={questionAnswerPanel}
             questionInteractivePanel={questionInteractivePanel}

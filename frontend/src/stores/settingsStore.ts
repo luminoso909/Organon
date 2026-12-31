@@ -10,15 +10,31 @@ import type {
   ModelsSettings,
   ProfileSettings,
   ProviderRuntimeStatus,
+  RAGSettings,
   SettingsResponse,
 } from "@/types/api";
 
 const DEFAULT_GENERAL: GeneralSettings = {
-  data_root: "~/projects/data",
-  courses_dir: "~/projects/data/courses",
-  kb_dir: "~/projects/data/kb",
-  questions_dir: "~/projects/data/questions",
-  library_dir: "~/projects/data/library",
+  data_root: "~/.organon/data",
+  courses_dir: "~/.organon/data/courses",
+  kb_dir: "~/.organon/data/kb",
+  library_dir: "~/.organon/data/library",
+  questions_dir: "~/.organon/data/questions",
+  notes_dir: "~/.organon/data/notes",
+  private_dir: "~/.organon/data/private",
+  archives_dir: "~/.organon/data/archives",
+  onboarding_completed: true,
+};
+
+const DEFAULT_RAG: RAGSettings = {
+  top_k: 8,
+  chapter_top_k: 8,
+  question_top_k: 8,
+  chat_top_k: 6,
+  auto_refresh_before_generation: true,
+  enable_doc_diversity: true,
+  mineru_enabled: false,
+  mineru_command: "mineru",
 };
 
 const DEFAULT_PROFILE: ProfileSettings = {
@@ -53,6 +69,7 @@ const DEFAULT_MODELS: ModelsSettings = {
       base_url: "https://api.deepseek.com",
       api_key_env: "DEEPSEEK_API_KEY",
       models: ["deepseek-chat", "deepseek-reasoner"],
+      context_length: 128000,
       enabled: true,
     },
   ],
@@ -72,6 +89,12 @@ const DEFAULT_MODELS: ModelsSettings = {
     chat_override_api: false,
     chat_provider_id: "deepseek",
     chat_model: "deepseek-chat",
+    practice_override_api: false,
+    practice_provider_id: "deepseek",
+    practice_model: "deepseek-chat",
+    pet_enabled: false,
+    pet_provider_id: "deepseek",
+    pet_model: "deepseek-chat",
     outline_provider_id: "deepseek",
     outline_model: "deepseek-chat",
     chapter_provider_id: "deepseek",
@@ -96,6 +119,7 @@ interface SettingsState {
   cliAgents: CLIStatusItem[];
   providerStatus: ProviderRuntimeStatus[];
   vecAvailable: boolean;
+  mineruAvailable: boolean;
   about: AboutResponse | null;
   saving: boolean;
   loadSettings: () => Promise<void>;
@@ -108,6 +132,7 @@ interface SettingsState {
   applyPreset: (presetId: string) => Promise<void>;
   resetCurrentModeColors: () => Promise<void>;
   updateModels: (models: ModelsSettings) => Promise<void>;
+  updateRag: (rag: RAGSettings) => Promise<void>;
   setProviderApiKey: (providerId: string, apiKey: string) => Promise<void>;
   testProvider: (providerId: string) => Promise<{ ok: boolean; message: string }>;
   applySettingsResponse: (resp: SettingsResponse) => void;
@@ -124,10 +149,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     profile: DEFAULT_PROFILE,
     appearance: DEFAULT_APPEARANCE,
     models: DEFAULT_MODELS,
+    rag: DEFAULT_RAG,
   },
   cliAgents: [],
   providerStatus: [],
   vecAvailable: false,
+  mineruAvailable: false,
   about: null,
   saving: false,
 
@@ -139,10 +166,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({
         loaded: true,
         effectiveMode: eff,
-        settings: resp.settings,
+        settings: { ...resp.settings, rag: resp.settings.rag ?? DEFAULT_RAG },
         cliAgents: resp.cli_agents,
         providerStatus: resp.provider_status,
         vecAvailable: resp.vec_available,
+        mineruAvailable: Boolean(resp.mineru_available),
       });
     } catch (err) {
       set({ loaded: false, loadError: String(err) });
@@ -166,10 +194,30 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         body: JSON.stringify({ general }),
       });
       set({
-        settings: resp.settings,
+        settings: { ...resp.settings, rag: resp.settings.rag ?? DEFAULT_RAG },
         cliAgents: resp.cli_agents,
         providerStatus: resp.provider_status,
         vecAvailable: resp.vec_available,
+        mineruAvailable: Boolean(resp.mineru_available),
+      });
+    } finally {
+      set({ saving: false });
+    }
+  },
+
+  updateRag: async (rag) => {
+    set((s) => ({ saving: true, settings: { ...s.settings, rag } }));
+    try {
+      const resp = await apiFetch<SettingsResponse>("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ rag }),
+      });
+      set({
+        settings: { ...resp.settings, rag: resp.settings.rag ?? DEFAULT_RAG },
+        cliAgents: resp.cli_agents,
+        providerStatus: resp.provider_status,
+        vecAvailable: resp.vec_available,
+        mineruAvailable: Boolean(resp.mineru_available),
       });
     } finally {
       set({ saving: false });

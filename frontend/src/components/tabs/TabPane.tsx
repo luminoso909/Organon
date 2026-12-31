@@ -10,10 +10,12 @@ import {
   Library,
   Lightbulb,
   ListChecks,
+  NotebookPen,
   PanelRightOpen,
   Rows2,
   Settings,
   Sparkles,
+  User,
   X,
   XCircle,
 } from "lucide-react";
@@ -51,6 +53,10 @@ function TabIcon({ kind }: { kind: TabKind }) {
       return <Database className={cls} />;
     case "kb-doc":
       return <BookOpen className={cls} />;
+    case "notes":
+      return <NotebookPen className={cls} />;
+    case "private":
+      return <User className={cls} />;
     case "course-outline":
       return <BookOpen className={cls} />;
     case "chapter":
@@ -382,6 +388,8 @@ export function TabPane({
           >
           {tabs.map((tab, idx) => {
             const active = tab.id === activeTab?.id;
+            const nextActive = idx < tabs.length - 1 && tabs[idx + 1]?.id === activeTab?.id;
+            const showDivider = idx < tabs.length - 1 && !active && !nextActive;
             const isBeingDragged =
               draggingTab?.tabId === tab.id && draggingTab?.sourcePaneId === node.id;
             const showLeftIndicator = barInsertIndex === idx;
@@ -389,56 +397,64 @@ export function TabPane({
               idx === tabs.length - 1 && barInsertIndex === tabs.length;
 
             return (
-              <div
-                key={tab.id}
-                draggable
-                onDragStart={(e) => handleTabDragStart(e, tab.id)}
-                onDragEnd={handleTabDragEnd}
-                onDragOver={(e) => handleTabItemDragOver(e, idx)}
-                onDrop={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const isAfter = e.clientX > rect.left + rect.width / 2;
-                  handleTabStripDrop(e, isAfter ? idx + 1 : idx);
-                }}
-                onClick={() => setActiveTab(tab.id, node.id)}
-                title={`${tab.title}（可拖动到其他分栏或边缘自由分屏）`}
-                className="relative group flex items-center gap-2 px-3 h-8 rounded-lg text-sm font-medium cursor-grab active:cursor-grabbing transition-colors shrink-0 max-w-[210px]"
-                style={{
-                  background: active ? "var(--org-surface)" : "transparent",
-                  color: active ? "var(--org-fg)" : "var(--org-muted)",
-                  opacity: isBeingDragged ? 0.45 : 1,
-                  boxShadow:
-                    active && isFocused
-                      ? "inset 0 -2px 0 var(--org-accent), 0 1px 2px rgba(0,0,0,0.05)"
-                      : active
-                      ? "0 1px 2px rgba(0,0,0,0.05)"
-                      : "none",
-                }}
-              >
-                {showLeftIndicator && (
-                  <span
-                    className="absolute left-0 top-1 bottom-1 w-0.5 rounded-full pointer-events-none"
-                    style={{ background: "var(--org-accent)" }}
-                  />
-                )}
-                <TabIcon kind={tab.kind} />
-                <span className="truncate">{tab.title}</span>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeTab(tab.id, node.id);
+              <div key={tab.id} className="flex items-center shrink-0">
+                <div
+                  draggable
+                  onDragStart={(e) => handleTabDragStart(e, tab.id)}
+                  onDragEnd={handleTabDragEnd}
+                  onDragOver={(e) => handleTabItemDragOver(e, idx)}
+                  onDrop={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const isAfter = e.clientX > rect.left + rect.width / 2;
+                    handleTabStripDrop(e, isAfter ? idx + 1 : idx);
                   }}
-                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/10 cursor-pointer"
-                  title="关闭标签页"
+                  onClick={() => setActiveTab(tab.id, node.id)}
+                  title={tab.title}
+                  className="relative group flex items-center gap-1.5 px-2.5 h-8 rounded-lg text-sm font-medium cursor-grab active:cursor-grabbing transition-colors shrink-0"
+                  style={{
+                    background: active ? "var(--org-surface)" : "transparent",
+                    color: active ? "var(--org-fg)" : "var(--org-muted)",
+                    opacity: isBeingDragged ? 0.45 : 1,
+                    boxShadow:
+                      active && isFocused
+                        ? "inset 0 -2px 0 var(--org-accent), 0 1px 2px rgba(0,0,0,0.05)"
+                        : active
+                        ? "0 1px 2px rgba(0,0,0,0.05)"
+                        : "none",
+                  }}
                 >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-                {showRightIndicator && (
+                  {showLeftIndicator && (
+                    <span
+                      className="absolute left-0 top-1 bottom-1 w-0.5 rounded-full pointer-events-none"
+                      style={{ background: "var(--org-accent)" }}
+                    />
+                  )}
+                  <TabIcon kind={tab.kind} />
+                  <span className="truncate max-w-[5.2em]">{tab.title}</span>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(tab.id, node.id);
+                    }}
+                    className="w-4 h-4 flex items-center justify-center rounded hover:bg-black/10 cursor-pointer shrink-0 opacity-0 group-hover:opacity-100 transition-opacity"
+                    title="关闭标签页"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                  {showRightIndicator && (
+                    <span
+                      className="absolute right-0 top-1 bottom-1 w-0.5 rounded-full pointer-events-none"
+                      style={{ background: "var(--org-accent)" }}
+                    />
+                  )}
+                </div>
+                {showDivider && (
                   <span
-                    className="absolute right-0 top-1 bottom-1 w-0.5 rounded-full pointer-events-none"
-                    style={{ background: "var(--org-accent)" }}
+                    aria-hidden="true"
+                    className="w-px h-4 mx-0.5 shrink-0 pointer-events-none"
+                    style={{ background: "var(--org-border-strong)", opacity: 0.55 }}
                   />
                 )}
               </div>

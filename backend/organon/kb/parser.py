@@ -6,6 +6,8 @@ import html
 import posixpath
 import re
 import shutil
+import subprocess
+import tempfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
@@ -558,12 +560,101 @@ class PyMuPDFParser(BaseDocumentParser):
         return toc
 
 
+class MinerUDocumentParser(BaseDocumentParser):
+    """Level 2 OCR/layout parser powered by local MinerU CLI (`mineru`)."""
+
+    name = "mineru"
+
+    def __init__(self, command: str = "mineru", timeout_seconds: float = 300.0) -> None:
+        self.command = (command or "mineru").strip() or "mineru"
+        self.timeout_seconds = timeout_seconds
+
+    def parse(self, file_path: Path, title: str | None = None) -> ParsedDocument:
+        resolved = shutil.which(self.command)
+        if not resolved:
+            raise RuntimeError(
+                f"未在本机检测到 MinerU 命令「{self.command}」，"
+                "请先安装 MinerU 后再启用扫描版 PDF OCR。"
+            )
+        doc_title = title or file_path.stem
+        with tempfile.TemporaryDirectory(prefix="organon_mineru_") as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [resolved, "-p", str(file_path), "-o", str(out_dir)],
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()[:300]
+                raise RuntimeError(f"MinerU 解析失败：{err or f'exit {proc.returncode}'}")
+
+            md_files = sorted(out_dir.rglob("*.md"))
+            if not md_files:
+                raise RuntimeError("MinerU 执行完成但未生成 Markdown 输出文件")
+            md_file = max(md_files, key=lambda p: p.stat().st_size)
+            md_text = md_file.read_text(encoding="utf-8", errors="replace").strip()
+
+            # Copy extracted images alongside the document folder if present
+            dest_images = file_path.parent / "images"
+            for img_dir in out_dir.rglob("images"):
+                if img_dir.is_dir():
+                    dest_images.mkdir(parents=True, exist_ok=True)
+                    for img in img_dir.iterdir():
+                        if img.is_file():
+                            shutil.copy2(img, dest_images / img.name)
+
+        toc: list[TOCItem] = []
+        for line in md_text.splitlines():
+            m = re.match(r"^(#{1,4})\s+(.+)$", line.strip())
+            if m:
+                toc.append(TOCItem(level=len(m.group(1)), title=m.group(2).strip(), page=1))
+        return ParsedDocument(
+            title=doc_title,
+            parser_type="mineru",
+            page_count=1,
+            toc=toc,
+            pages=[ParsedPage(page_number=1, markdown=md_text)],
+            markdown=md_text,
+            meta={"ocr_engine": "mineru"},
+        )
+
+
+def is_likely_scanned_pdf(parsed: ParsedDocument) -> bool:
+    """Heuristic check for image-only scanned PDFs with almost no extractable text."""
+    if parsed.page_count <= 0:
+        return False
+    plain = re.sub(r"\s+", "", parsed.markdown or "")
+    return (len(plain) / max(1, parsed.page_count)) < 30
+
+
+def html_to_markdown(raw_html: str) -> tuple[str, str]:
+    """Convert raw webpage HTML into (title, clean_markdown) using stdlib HTMLParser."""
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    title = html.unescape(re.sub(r"\s+", " ", title_match.group(1)).strip()) if title_match else ""
+
+    # Strip noisy chrome blocks before conversion
+    cleaned = re.sub(
+        r"<(script|style|noscript|nav|footer|aside|iframe)\b[^>]*>.*?</\1>",
+        "",
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    conv = _HTMLToMarkdownConverter()
+    conv.feed(cleaned)
+    conv.close()
+    md = conv.to_markdown()
+    return title, md
+
+
 class ParserRegistry:
     """Registry allowing future Level 2 parsers (MinerU / VLM) without changing callers."""
 
     def __init__(self) -> None:
         self._parsers: dict[str, BaseDocumentParser] = {}
         self.register(PyMuPDFParser())
+        self.register(MinerUDocumentParser())
 
     def register(self, parser: BaseDocumentParser) -> None:
         self._parsers[parser.name] = parser

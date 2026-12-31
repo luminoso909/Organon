@@ -44,13 +44,30 @@ import type {
   QuestionUnitItem,
 } from "@/types/api";
 
+const ACTIVE_QUESTION_TYPES: QuestionType[] = [
+  "choice",
+  "calculation",
+  "short_answer",
+  "essay",
+  "interactive",
+  "code",
+  "proof",
+  "feynman",
+  "synthesis",
+];
+
 const TYPE_LABELS: Record<QuestionType, string> = {
   choice: "选择",
-  problem: "大题",
+  calculation: "计算",
   short_answer: "简答",
   essay: "论述",
   interactive: "交互",
-  creative: "创新",
+  code: "代码",
+  proof: "推导",
+  feynman: "费曼反问",
+  synthesis: "综合",
+  problem: "计算",
+  creative: "综合",
 };
 
 const DIFF_LABELS: Record<QuestionDifficulty, string> = {
@@ -96,6 +113,71 @@ function triggerMarkdownDownload(filename: string, content: string) {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+function escapeHtmlForPrint(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function triggerPdfPrint(title: string, markdown: string) {
+  const safeTitle = escapeHtmlForPrint(title.replace(/\.md$/i, ""));
+  const bodyHtml = escapeHtmlForPrint(markdown)
+    .replace(/^### (.+)$/gm, "<h3>$1</h3>")
+    .replace(/^## (.+)$/gm, "<h2>$1</h2>")
+    .replace(/^# (.+)$/gm, "<h1>$1</h1>")
+    .replace(/^---$/gm, "<hr/>")
+    .replace(/\n/g, "<br/>");
+  const iframe = document.createElement("iframe");
+  iframe.style.position = "fixed";
+  iframe.style.right = "0";
+  iframe.style.bottom = "0";
+  iframe.style.width = "0";
+  iframe.style.height = "0";
+  iframe.style.border = "0";
+  document.body.appendChild(iframe);
+  const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
+  if (!doc) {
+    document.body.removeChild(iframe);
+    return;
+  }
+  doc.open();
+  doc.write(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle}</title>
+  <style>
+    @page { margin: 18mm; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: #1f2328;
+      line-height: 1.7;
+      font-size: 13px;
+      white-space: normal;
+      word-break: break-word;
+    }
+    h1 { font-size: 20px; border-bottom: 1px solid #d0d7de; padding-bottom: 6px; margin: 16px 0 10px; }
+    h2 { font-size: 16px; margin: 16px 0 8px; }
+    h3 { font-size: 14px; margin: 12px 0 6px; }
+    hr { border: 0; border-top: 1px solid #d0d7de; margin: 14px 0; }
+  </style>
+</head>
+<body>${bodyHtml}</body>
+</html>`);
+  doc.close();
+  window.setTimeout(() => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } finally {
+      window.setTimeout(() => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      }, 1000);
+    }
+  }, 120);
 }
 
 interface ProblemsViewProps {
@@ -218,7 +300,7 @@ export function ProblemsView({
   const [regenOpen, setRegenOpen] = useState(false);
   const [regenInstruction, setRegenInstruction] = useState("");
   const [regenDifficulty, setRegenDifficulty] = useState<QuestionDifficulty>("medium");
-  const [regenType, setRegenType] = useState<QuestionType>("problem");
+  const [regenType, setRegenType] = useState<QuestionType>("calculation");
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
 
   const [editingQuestion, setEditingQuestion] = useState(false);
@@ -382,8 +464,8 @@ export function ProblemsView({
     }
     const rect = exportBtnRef.current?.getBoundingClientRect();
     if (rect) {
-      const menuW = 240;
-      const menuH = 260;
+      const menuW = 192;
+      const menuH = 160;
       const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
       const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - menuH - 8));
       setExportMenuPos({ top, left });
@@ -511,14 +593,24 @@ export function ProblemsView({
     }
   };
 
+  const resolveDefaultExportScope = (): "single" | "selected" | "round" | "chapter" | "all" => {
+    if (selectedIds.size > 0) return "selected";
+    if (activeChapterIdForRound && roundFilter !== "__all__") return "round";
+    if (activeChapterIdForRound || scopedChapterId) return "chapter";
+    if (selectedQuestion && isChapterScoped) return "single";
+    return "all";
+  };
+
   const handleExport = async (
     scope: "single" | "selected" | "round" | "chapter" | "all",
     override?: {
       question_id?: string;
       chapter_id?: string;
       round_number?: number;
+      format?: "markdown" | "pdf";
     }
   ) => {
+    const fmt = override?.format ?? "markdown";
     setExporting(true);
     setExportMenuOpen(false);
     setError(null);
@@ -549,8 +641,13 @@ export function ProblemsView({
         setError("当前导出范围内暂无可导出的题目。");
         return;
       }
-      triggerMarkdownDownload(res.filename, res.markdown);
-      setNotice(`已导出 ${res.count} 道题目至 Obsidian Markdown（${res.filename}）。`);
+      if (fmt === "pdf") {
+        triggerPdfPrint(res.filename, res.markdown);
+        setNotice(`已准备 ${res.count} 道题目的 PDF 打印视图，请在打印弹窗中选择「存储为 PDF」。`);
+      } else {
+        triggerMarkdownDownload(res.filename, res.markdown);
+        setNotice(`已导出 ${res.count} 道题目至 Markdown（${res.filename}）。`);
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -772,8 +869,6 @@ export function ProblemsView({
   };
 
   const stemBlock = selectedQuestion?.blocks.find((b) => b.type === "stem");
-  const interactiveBlock = selectedQuestion?.blocks.find((b) => b.type === "interactive");
-  const hasInteractiveContent = Boolean(interactiveBlock && interactiveBlock.content.trim());
   const sourceMode = String(selectedQuestion?.extra_meta?.source_mode ?? "");
   const sourceCitations = Array.isArray(selectedQuestion?.extra_meta?.source_citations)
     ? (selectedQuestion?.extra_meta?.source_citations as string[])
@@ -782,16 +877,16 @@ export function ProblemsView({
   type SidePanelKey = "idea" | "answer" | "interactive";
   const ideaInSide = isSidePlacement(ideaPlacement);
   const answerInSide = isSidePlacement(answerPlacement);
-  const interactiveInSide = hasInteractiveContent && isSidePlacement(interactivePlacement);
+  const interactiveInSide = isSidePlacement(interactivePlacement);
   const sidePanels: Array<{ key: SidePanelKey; label: string; placement: QuestionPanelPlacement }> = [
     ...(interactiveInSide
-      ? [{ key: "interactive" as const, label: "交互作答", placement: interactivePlacement }]
+      ? [{ key: "interactive" as const, label: "作答区", placement: interactivePlacement }]
       : []),
     ...(ideaInSide
-      ? [{ key: "idea" as const, label: "想法与解法", placement: ideaPlacement }]
+      ? [{ key: "idea" as const, label: "笔记", placement: ideaPlacement }]
       : []),
     ...(answerInSide
-      ? [{ key: "answer" as const, label: "标准答案", placement: answerPlacement }]
+      ? [{ key: "answer" as const, label: "解答", placement: answerPlacement }]
       : []),
   ];
   const showSideColumn = sidePanels.length > 0;
@@ -1084,123 +1179,82 @@ export function ProblemsView({
                 <FileText className="w-4 h-4" />
               </button>
             )}
-            {/* Obsidian Markdown Export Dropdown (viewport-clamped fixed popover) */}
-            <div className="relative">
-              <button
-                ref={exportBtnRef}
-                type="button"
-                disabled={exporting || scopedQuestions.length === 0}
-                onClick={handleToggleExportMenu}
-                title="导出 Markdown"
-                className={
-                  isChapterScoped
-                    ? "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
-                    : "px-3.5 py-1.5 rounded-lg text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-50"
-                }
-                style={
-                  isChapterScoped
-                    ? { background: "var(--org-surface)" }
-                    : { background: "var(--org-accent)", color: "var(--org-accent-fg)" }
-                }
-              >
-                {exporting ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Download className="w-4 h-4" />
-                )}
-                {!isChapterScoped && <span>导出 Markdown</span>}
-              </button>
-
-              {exportMenuOpen && exportMenuPos && (
-                <div
-                  ref={exportMenuRef}
-                  className="fixed w-60 rounded-xl border shadow-xl p-2 z-[70] space-y-1 text-xs"
-                  style={{
-                    top: exportMenuPos.top,
-                    left: exportMenuPos.left,
-                    background: "var(--org-surface)",
-                  }}
+            {/* Export Dropdown (only in chapter-scoped problem view; removed from global 练习题库 header) */}
+            {isChapterScoped && (
+              <div className="relative">
+                <button
+                  ref={exportBtnRef}
+                  type="button"
+                  disabled={exporting || scopedQuestions.length === 0}
+                  onClick={handleToggleExportMenu}
+                  title="导出"
+                  className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
+                  style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
                 >
+                  {exporting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                </button>
+
+                {exportMenuOpen && exportMenuPos && (
                   <div
-                    className="px-2 py-1.5 border-b space-y-1.5"
-                    style={{ color: "var(--org-muted)" }}
+                    ref={exportMenuRef}
+                    className="fixed w-48 rounded-xl border shadow-xl p-1.5 z-[70] space-y-1 text-xs"
+                    style={{
+                      top: exportMenuPos.top,
+                      left: exportMenuPos.left,
+                      background: "var(--org-surface)",
+                    }}
                   >
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={exportIncludeAnswers}
-                        onChange={(e) => setExportIncludeAnswers(e.target.checked)}
-                      />
-                      <span>包含参考答案与解析</span>
-                    </label>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={exportIncludeIdeas}
-                        onChange={(e) => setExportIncludeIdeas(e.target.checked)}
-                      />
-                      <span>包含个人想法记录</span>
-                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleExport(resolveDefaultExportScope(), { format: "markdown" })
+                      }
+                      className="w-full text-left px-2.5 py-2 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-hover)] flex items-center gap-2"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--org-accent)" }} />
+                      <span>导出 Markdown</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleExport(resolveDefaultExportScope(), { format: "pdf" })
+                      }
+                      className="w-full text-left px-2.5 py-2 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-hover)] flex items-center gap-2"
+                    >
+                      <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--org-accent)" }} />
+                      <span>导出 PDF</span>
+                    </button>
+
+                    <div
+                      className="px-2 pt-1.5 pb-1 border-t space-y-1.5"
+                      style={{ color: "var(--org-muted)" }}
+                    >
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={exportIncludeAnswers}
+                          onChange={(e) => setExportIncludeAnswers(e.target.checked)}
+                        />
+                        <span>包含解答</span>
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={exportIncludeIdeas}
+                          onChange={(e) => setExportIncludeIdeas(e.target.checked)}
+                        />
+                        <span>包含笔记</span>
+                      </label>
+                    </div>
                   </div>
-
-                  {selectedQuestion && (
-                    <button
-                      type="button"
-                      onClick={() => handleExport("single")}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
-                    >
-                      导出当前单题
-                    </button>
-                  )}
-
-                  {selectedIds.size > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => handleExport("selected")}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-accent-soft)]"
-                      style={{ color: "var(--org-accent)" }}
-                    >
-                      导出已勾选题目（{selectedIds.size} 题）
-                    </button>
-                  )}
-
-                  {(activeChapterIdForRound && roundFilter !== "__all__") ||
-                  (selectedQuestion && selectedQuestion.chapter_id) ? (
-                    <button
-                      type="button"
-                      onClick={() => handleExport("round")}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
-                    >
-                      导出整轮题目（第{" "}
-                      {roundFilter !== "__all__"
-                        ? roundFilter
-                        : selectedQuestion?.round_number ?? 1}{" "}
-                      轮）
-                    </button>
-                  ) : null}
-
-                  {activeChapterIdForRound || selectedQuestion?.chapter_id ? (
-                    <button
-                      type="button"
-                      onClick={() => handleExport("chapter")}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
-                    >
-                      导出本章全部题目（{scopedQuestions.length} 题）
-                    </button>
-                  ) : null}
-
-                  {!isChapterScoped && (
-                    <button
-                      type="button"
-                      onClick={() => handleExport("all")}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
-                    >
-                      导出全部题库（{questions.length} 题）
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
@@ -1474,7 +1528,7 @@ export function ProblemsView({
             style={{ background: "var(--org-surface)" }}
           >
             <option value="__all__">全部题型</option>
-            {(Object.keys(TYPE_LABELS) as QuestionType[]).map((k) => (
+            {ACTIVE_QUESTION_TYPES.map((k) => (
               <option key={k} value={k}>
                 {TYPE_LABELS[k]}
               </option>
@@ -1549,8 +1603,8 @@ export function ProblemsView({
           <div className="org-content-container space-y-3 pb-16">
             {courseChapterCatalog.length === 0 ? (
               <div
-                className="rounded-2xl border border-dashed p-10 text-center max-w-md mx-auto space-y-2"
-                style={{ background: "var(--org-surface-subtle)" }}
+                className="rounded-2xl border border-dashed px-6 py-12 text-center space-y-2"
+                style={{ background: "var(--org-surface)" }}
               >
                 <div className="text-sm font-semibold">暂无可浏览的课程章节</div>
                 <p className="text-xs leading-relaxed" style={{ color: "var(--org-muted)" }}>
@@ -2178,7 +2232,7 @@ export function ProblemsView({
                             className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
                             style={{ background: "var(--org-surface)" }}
                           >
-                            {(Object.keys(TYPE_LABELS) as QuestionType[]).map((k) => (
+                            {ACTIVE_QUESTION_TYPES.map((k) => (
                               <option key={k} value={k}>
                                 题型：{TYPE_LABELS[k]}
                               </option>
@@ -2265,7 +2319,7 @@ export function ProblemsView({
                               className="w-full px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
                               style={{ background: "var(--org-surface)" }}
                             >
-                              {(Object.keys(TYPE_LABELS) as QuestionType[]).map((k) => (
+                              {ACTIVE_QUESTION_TYPES.map((k) => (
                                 <option key={k} value={k}>
                                   {TYPE_LABELS[k]}
                                 </option>
@@ -2404,45 +2458,46 @@ export function ProblemsView({
                     style={{ background: "var(--org-surface)" }}
                   >
                     <div
-                      className="px-4 py-2.5 border-b text-xs font-semibold"
+                      className="min-h-[44px] px-3.5 py-2 border-b text-sm font-semibold flex items-center gap-2"
                       style={{ background: "var(--org-surface-subtle)" }}
                     >
-                      题干
+                      <FileText
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: "var(--org-accent)" }}
+                      />
+                      <span>题干</span>
                     </div>
-                    <div className="px-6 py-5 min-w-0 overflow-x-auto">
+                    <div className="px-5 py-4 min-w-0 overflow-x-auto">
                       <MarkdownRenderer content={stemBlock?.content ?? "_无题干内容_"} />
                     </div>
                   </section>
 
-                  {/* Optional Interactive Question Canvas (draggable & dockable like Idea/Answer) */}
-                  {hasInteractiveContent &&
-                    (interactivePlacement === "inline" ? (
-                      <QuestionInteractivePanel
-                        question={selectedQuestion}
-                        placement={interactivePlacement}
-                        onChangePlacement={(p) => setQuestionPanelPlacement("interactive", p)}
-                      />
-                    ) : !interactiveInSide ? (
-                      <div
-                        className="flex items-center justify-between px-3.5 py-2 rounded-xl border text-xs"
-                        style={{
-                          background: "var(--org-surface-subtle)",
-                          color: "var(--org-muted)",
-                        }}
+                  {/* Unified Draggable Practice Area (all question types) */}
+                  {interactivePlacement === "inline" ? (
+                    <QuestionInteractivePanel
+                      question={selectedQuestion}
+                      placement={interactivePlacement}
+                      onChangePlacement={(p) => setQuestionPanelPlacement("interactive", p)}
+                    />
+                  ) : !interactiveInSide ? (
+                    <div
+                      className="flex items-center justify-between px-3.5 py-2 rounded-xl border text-xs"
+                      style={{
+                        background: "var(--org-surface-subtle)",
+                        color: "var(--org-muted)",
+                      }}
+                    >
+                      <span>「作答区」已停靠至：{PLACEMENT_SHORT[interactivePlacement]}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQuestionPanelPlacement("interactive", "inline")}
+                        className="text-xs font-medium cursor-pointer hover:underline"
+                        style={{ color: "var(--org-accent)" }}
                       >
-                        <span>
-                          「交互作答区」已停靠至：{PLACEMENT_SHORT[interactivePlacement]}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setQuestionPanelPlacement("interactive", "inline")}
-                          className="text-xs font-medium cursor-pointer hover:underline"
-                          style={{ color: "var(--org-accent)" }}
-                        >
-                          还原至题干下方
-                        </button>
-                      </div>
-                    ) : null)}
+                        还原至题干下方
+                      </button>
+                    </div>
+                  ) : null}
 
                   {/* Inline Idea Panel (or compact docked indicator pill) */}
                   {ideaPlacement === "inline" ? (
@@ -2459,7 +2514,7 @@ export function ProblemsView({
                         color: "var(--org-muted)",
                       }}
                     >
-                      <span>「想法与解法」已停靠至：{PLACEMENT_SHORT[ideaPlacement]}</span>
+                      <span>「笔记」已停靠至：{PLACEMENT_SHORT[ideaPlacement]}</span>
                       <button
                         type="button"
                         onClick={() => setQuestionPanelPlacement("idea", "inline")}
@@ -2486,7 +2541,7 @@ export function ProblemsView({
                         color: "var(--org-muted)",
                       }}
                     >
-                      <span>「标准答案」已停靠至：{PLACEMENT_SHORT[answerPlacement]}</span>
+                      <span>「解答」已停靠至：{PLACEMENT_SHORT[answerPlacement]}</span>
                       <button
                         type="button"
                         onClick={() => setQuestionPanelPlacement("answer", "inline")}

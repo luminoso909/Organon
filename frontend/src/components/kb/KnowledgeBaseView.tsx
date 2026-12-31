@@ -7,6 +7,7 @@ import {
   FileText,
   FolderOpen,
   FolderPlus,
+  Globe,
   Loader2,
   Pencil,
   RefreshCw,
@@ -58,6 +59,8 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
 
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [webUrl, setWebUrl] = useState("");
+  const [importingUrl, setImportingUrl] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -224,6 +227,36 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
     }
   };
 
+  const handleImportWebpage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = webUrl.trim();
+    if (!url) return;
+    setImportingUrl(true);
+    setUploadError(null);
+    setUploadNotice(null);
+    try {
+      const targetCat =
+        uploadTargetCatId ||
+        (filterCatId !== "__all__" && filterCatId !== "__uncategorized__" ? filterCatId : "");
+      const created = await apiFetch<SourceDocument>("/api/kb/import-url", {
+        method: "POST",
+        body: JSON.stringify({
+          url,
+          category_id: targetCat || null,
+        }),
+      });
+      await Promise.all([loadKBDocs(), loadKBCategories()]);
+      setSelectedDocId(created.id);
+      setWebUrl("");
+      setUploadNotice(`已抓取网页并归档入库：「${created.title}」`);
+      onDocumentsChanged?.();
+    } catch (err) {
+      setUploadError(String(err));
+    } finally {
+      setImportingUrl(false);
+    }
+  };
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -333,7 +366,7 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
     try {
       const res = await refreshKBFromDisk();
       setUploadNotice(
-        `知识库已同步本地目录（清理失效条目 ${res.removed_count} 项，更新路径 ${res.updated_count} 项）`
+        `知识库已同步本地目录（导入 ${res.imported_count} 项，更新路径 ${res.updated_count} 项，清理失效 ${res.removed_count} 项）`
       );
       onDocumentsChanged?.();
     } catch (err) {
@@ -482,6 +515,31 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
             </button>
           </div>
         </div>
+
+        {/* Webpage URL Archive & RAG Ingest */}
+        <form
+          onSubmit={handleImportWebpage}
+          className="rounded-xl border px-4 py-2.5 flex flex-wrap items-center gap-2.5"
+          style={{ background: "var(--org-surface)" }}
+        >
+          <Globe className="w-4 h-4 shrink-0" style={{ color: "var(--org-accent)" }} />
+          <input
+            type="url"
+            value={webUrl}
+            onChange={(e) => setWebUrl(e.target.value)}
+            placeholder="输入网页 URL（http/https），自动提取正文归档为 Markdown 并入库检索..."
+            className="flex-1 min-w-[220px] bg-transparent text-sm outline-none"
+          />
+          <button
+            type="submit"
+            disabled={importingUrl || !webUrl.trim()}
+            className="px-3.5 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-45 shrink-0"
+            style={{ background: "var(--org-surface-subtle)" }}
+          >
+            {importingUrl && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {importingUrl ? "抓取中..." : "抓取网页入库"}
+          </button>
+        </form>
 
         {uploadNotice && (
           <div
@@ -654,247 +712,6 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
           </div>
         </section>
 
-        {/* Documents List + TOC Viewer */}
-        <div className="grid grid-cols-12 gap-4">
-          <div
-            className="col-span-8 rounded-xl border overflow-hidden"
-            style={{ background: "var(--org-surface)" }}
-          >
-            <div
-              className="px-4 py-2.5 border-b text-sm font-semibold flex flex-wrap items-center justify-between gap-2"
-              style={{ background: "var(--org-surface-subtle)" }}
-            >
-              <div className="flex items-center gap-2.5">
-                <span>资料列表 ({visibleDocs.length})</span>
-                {visibleDocs.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleToggleSelectAllOrNoneDocs}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-                    style={{
-                      background: hasAnySelectedDoc
-                        ? "var(--org-accent-soft)"
-                        : "var(--org-surface)",
-                      borderColor: hasAnySelectedDoc
-                        ? "var(--org-accent-ring)"
-                        : "var(--org-border)",
-                      color: hasAnySelectedDoc ? "var(--org-accent)" : "var(--org-fg)",
-                    }}
-                  >
-                    {hasAnySelectedDoc ? (
-                      <CheckSquare className="w-3.5 h-3.5" />
-                    ) : (
-                      <Square className="w-3.5 h-3.5" />
-                    )}
-                    <span>{hasAnySelectedDoc ? "全不选" : "全选"}</span>
-                  </button>
-                )}
-                {hasAnySelectedDoc && (
-                  <span className="font-mono text-xs font-normal" style={{ color: "var(--org-accent)" }}>
-                    已选 {selectedDocIds.size}
-                  </span>
-                )}
-              </div>
-
-              {hasAnySelectedDoc && (
-                <div className="flex items-center gap-1.5">
-                  <select
-                    disabled={batchBusy}
-                    value=""
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (!val) return;
-                      handleBatchAssignCategory(val === "__none__" ? null : val);
-                    }}
-                    className="px-2 py-1 rounded-lg border text-xs font-normal outline-none cursor-pointer"
-                    style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
-                  >
-                    <option value="">批量改类...</option>
-                    <option value="__none__">未分类</option>
-                    {kbCategories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={batchBusy}
-                    onClick={handleBatchDeleteDocs}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-300 text-red-600 text-xs font-medium cursor-pointer hover:bg-red-50/70 disabled:opacity-50"
-                    style={{ background: "var(--org-surface)" }}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    删除
-                  </button>
-                </div>
-              )}
-            </div>
-            {visibleDocs.length === 0 ? (
-              <div className="p-10 text-center text-sm" style={{ color: "var(--org-muted)" }}>
-                暂无资料，可拖拽 PDF / Markdown / EPUB / AZW3 / MOBI 到上方上传
-              </div>
-            ) : (
-              <div className="divide-y max-h-[360px] overflow-y-auto">
-                {visibleDocs.map((doc) => {
-                  const active = doc.id === selectedDocId;
-                  const checked = selectedDocIds.has(doc.id);
-                  return (
-                    <div
-                      key={doc.id}
-                      onClick={() => setSelectedDocId(doc.id)}
-                      onDoubleClick={() => openDocumentReader(doc)}
-                      title="双击在标签页内直接阅读文档"
-                      className="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer transition-colors"
-                      style={{
-                        background: active ? "var(--org-accent-soft)" : "transparent",
-                      }}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => handleToggleOneDoc(doc.id)}
-                          onClick={(e) => e.stopPropagation()}
-                          aria-label={`选择资料 ${doc.title}`}
-                          className="w-3.5 h-3.5 rounded cursor-pointer shrink-0 accent-[var(--org-accent)]"
-                        />
-                        <FileText className="w-4 h-4 shrink-0 opacity-70" />
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium truncate">{doc.title}</div>
-                          <div
-                            className="text-xs flex items-center gap-2 mt-0.5"
-                            style={{ color: "var(--org-muted)" }}
-                          >
-                            <span>{doc.page_count} 页</span>
-                            <span>·</span>
-                            <span>{doc.chunk_count} chunks</span>
-                            <span>·</span>
-                            <span className="font-mono">{doc.embedding_model || "fts-only"}</span>
-                            {doc.chunk_count === 0 && (
-                              <span
-                                className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                                style={{
-                                  background: "rgba(217, 119, 6, 0.12)",
-                                  color: "#B45309",
-                                }}
-                                title="该文档未提取到可检索文字（常见于纯扫描图片 PDF），请先 OCR 后重新上传"
-                              >
-                                无文本层 · 需 OCR
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div
-                        className="flex items-center gap-2 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <select
-                          value={doc.category_id ?? ""}
-                          onChange={(e) =>
-                            handleAssignCategory(doc.id, e.target.value ? e.target.value : null)
-                          }
-                          className="px-2.5 py-1.5 rounded-lg border text-xs outline-none cursor-pointer"
-                          style={{
-                            background: doc.category_id
-                              ? "var(--org-surface)"
-                              : "var(--org-surface-subtle)",
-                            color: doc.category_id ? "var(--org-fg)" : "var(--org-muted)",
-                          }}
-                          title="切换类别"
-                        >
-                          <option value="">未分类</option>
-                          {kbCategories.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-
-                        <button
-                          type="button"
-                          onClick={() => openDocumentReader(doc)}
-                          title="在客户端内直接阅读文档"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] transition-colors"
-                          style={{
-                            background: "var(--org-accent-soft)",
-                            borderColor: "var(--org-accent-ring)",
-                            color: "var(--org-accent)",
-                          }}
-                        >
-                          <BookOpen className="w-3.5 h-3.5" />
-                          阅读
-                        </button>
-
-                        <button
-                          onClick={() => handleOpenDocFolder(doc.id)}
-                          title="打开目录"
-                          className="p-1.5 rounded-lg cursor-pointer opacity-70 hover:opacity-100"
-                        >
-                          <FolderOpen className="w-4 h-4" />
-                        </button>
-
-                        <button
-                          onClick={() => handleDeleteDoc(doc.id)}
-                          title="删除"
-                          className="p-1.5 rounded-lg cursor-pointer opacity-60 hover:opacity-100"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Extracted TOC Panel */}
-          <div
-            className="col-span-4 rounded-xl border overflow-hidden flex flex-col"
-            style={{ background: "var(--org-surface)" }}
-          >
-            <div
-              className="px-4 py-3 border-b text-sm font-semibold flex items-center gap-1.5"
-              style={{ background: "var(--org-surface-subtle)" }}
-            >
-              <BookOpen className="w-4 h-4" />
-              文档目录树
-            </div>
-            <div className="p-3.5 max-h-[360px] overflow-y-auto text-xs space-y-1.5">
-              {!selectedDoc ? (
-                <div style={{ color: "var(--org-muted)" }}>
-                  {visibleDocs.length === 0 ? "当前分类下暂无资料" : "点击左侧资料查看目录树"}
-                </div>
-              ) : selectedDoc.chunk_count === 0 ? (
-                <div style={{ color: "#B45309" }}>
-                  该文件未提取到可检索文字（常见于纯扫描版 PDF，文件内无嵌入文本层），请先 OCR 后重新上传。
-                </div>
-              ) : selectedDoc.toc.length === 0 ? (
-                <div style={{ color: "var(--org-muted)" }}>未检测到显式书签或标题层级</div>
-              ) : (
-                selectedDoc.toc.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-baseline justify-between gap-2 py-0.5"
-                    style={{ paddingLeft: `${Math.max(0, item.level - 1) * 12}px` }}
-                  >
-                    <span className="truncate">{item.title}</span>
-                    <span
-                      className="font-mono text-[11px] shrink-0"
-                      style={{ color: "var(--org-muted)" }}
-                    >
-                      p.{item.page}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
-
         {/* Category-Scoped Hybrid Retrieval Verification */}
         <section
           className="rounded-xl border p-4 space-y-3"
@@ -985,6 +802,246 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
             </div>
           )}
         </section>
+
+        {/* Documents List + TOC Viewer */}
+        <div className="grid grid-cols-12 gap-4">
+          <div
+            className="col-span-9 rounded-xl border overflow-hidden"
+            style={{ background: "var(--org-surface)" }}
+          >
+            <div
+              className="px-4 py-2.5 border-b text-sm font-semibold flex flex-wrap items-center justify-between gap-2"
+              style={{ background: "var(--org-surface-subtle)" }}
+            >
+              <div className="flex items-center gap-2.5">
+                <span>资料列表 ({visibleDocs.length})</span>
+                {visibleDocs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleToggleSelectAllOrNoneDocs}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors hover:border-[var(--org-accent)]"
+                    style={{
+                      background: hasAnySelectedDoc
+                        ? "var(--org-accent-soft)"
+                        : "var(--org-surface)",
+                      borderColor: hasAnySelectedDoc
+                        ? "var(--org-accent-ring)"
+                        : "var(--org-border)",
+                      color: hasAnySelectedDoc ? "var(--org-accent)" : "var(--org-fg)",
+                    }}
+                  >
+                    {hasAnySelectedDoc ? (
+                      <CheckSquare className="w-3.5 h-3.5" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5" />
+                    )}
+                    <span>{hasAnySelectedDoc ? "全不选" : "全选"}</span>
+                  </button>
+                )}
+                {hasAnySelectedDoc && (
+                  <span className="font-mono text-xs font-normal" style={{ color: "var(--org-accent)" }}>
+                    已选 {selectedDocIds.size}
+                  </span>
+                )}
+              </div>
+
+              {hasAnySelectedDoc && (
+                <div className="flex items-center gap-1.5">
+                  <select
+                    disabled={batchBusy}
+                    value=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (!val) return;
+                      handleBatchAssignCategory(val === "__none__" ? null : val);
+                    }}
+                    className="px-2 py-1 rounded-lg border text-xs font-normal outline-none cursor-pointer"
+                    style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+                  >
+                    <option value="">批量改类...</option>
+                    <option value="__none__">未分类</option>
+                    {kbCategories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={handleBatchDeleteDocs}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-red-300 text-red-600 text-xs font-medium cursor-pointer hover:bg-red-50/70 disabled:opacity-50"
+                    style={{ background: "var(--org-surface)" }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    删除
+                  </button>
+                </div>
+              )}
+            </div>
+            {visibleDocs.length === 0 ? (
+              <div className="p-10 text-center text-sm" style={{ color: "var(--org-muted)" }}>
+                暂无资料，可拖拽 PDF / Markdown / EPUB / AZW3 / MOBI 到上方上传
+              </div>
+            ) : (
+              <div className="divide-y min-h-[360px] max-h-[620px] overflow-y-auto">
+                {visibleDocs.map((doc) => {
+                  const active = doc.id === selectedDocId;
+                  const checked = selectedDocIds.has(doc.id);
+                  return (
+                    <div
+                      key={doc.id}
+                      onClick={() => setSelectedDocId(doc.id)}
+                      onDoubleClick={() => openDocumentReader(doc)}
+                      title="双击在标签页内直接阅读文档"
+                      className="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer transition-colors"
+                      style={{
+                        background: active ? "var(--org-accent-soft)" : "transparent",
+                      }}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleOneDoc(doc.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          aria-label={`选择资料 ${doc.title}`}
+                          className="w-3.5 h-3.5 rounded cursor-pointer shrink-0 accent-[var(--org-accent)]"
+                        />
+                        <FileText className="w-4 h-4 shrink-0 opacity-70" />
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium truncate">{doc.title}</div>
+                          <div
+                            className="text-xs flex items-center gap-2 mt-0.5"
+                            style={{ color: "var(--org-muted)" }}
+                          >
+                            <span>{doc.page_count} 页</span>
+                            <span>·</span>
+                            <span>{doc.chunk_count} chunks</span>
+                            <span>·</span>
+                            <span className="font-mono">{doc.embedding_model || "fts-only"}</span>
+                            {doc.chunk_count === 0 && (
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                style={{
+                                  background: "rgba(217, 119, 6, 0.12)",
+                                  color: "#B45309",
+                                }}
+                                title="该文档未提取到可检索文字（常见于纯扫描图片 PDF），请先 OCR 后重新上传"
+                              >
+                                无文本层 · 需 OCR
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        className="flex items-center gap-2 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <select
+                          value={doc.category_id ?? ""}
+                          onChange={(e) =>
+                            handleAssignCategory(doc.id, e.target.value ? e.target.value : null)
+                          }
+                          className="px-2.5 py-1.5 rounded-lg border text-xs outline-none cursor-pointer"
+                          style={{
+                            background: doc.category_id
+                              ? "var(--org-surface)"
+                              : "var(--org-surface-subtle)",
+                            color: doc.category_id ? "var(--org-fg)" : "var(--org-muted)",
+                          }}
+                          title="切换类别"
+                        >
+                          <option value="">未分类</option>
+                          {kbCategories.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          onClick={() => openDocumentReader(doc)}
+                          title="阅读文档"
+                          className="p-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)] transition-colors"
+                          style={{
+                            background: "var(--org-accent-soft)",
+                            borderColor: "var(--org-accent-ring)",
+                            color: "var(--org-accent)",
+                          }}
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                        </button>
+
+                        <button
+                          onClick={() => handleOpenDocFolder(doc.id)}
+                          title="打开目录"
+                          className="p-1.5 rounded-lg cursor-pointer opacity-70 hover:opacity-100"
+                        >
+                          <FolderOpen className="w-4 h-4" />
+                        </button>
+
+                        <button
+                          onClick={() => handleDeleteDoc(doc.id)}
+                          title="删除"
+                          className="p-1.5 rounded-lg cursor-pointer opacity-60 hover:opacity-100"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Extracted TOC Panel */}
+          <div
+            className="col-span-3 rounded-xl border overflow-hidden flex flex-col"
+            style={{ background: "var(--org-surface)" }}
+          >
+            <div
+              className="px-4 py-3 border-b text-sm font-semibold flex items-center gap-1.5"
+              style={{ background: "var(--org-surface-subtle)" }}
+            >
+              <BookOpen className="w-4 h-4" />
+              文档目录树
+            </div>
+            <div className="p-3.5 min-h-[360px] max-h-[620px] overflow-y-auto text-xs space-y-1.5">
+              {!selectedDoc ? (
+                <div style={{ color: "var(--org-muted)" }}>
+                  {visibleDocs.length === 0 ? "当前分类下暂无资料" : "点击左侧资料查看目录树"}
+                </div>
+              ) : selectedDoc.chunk_count === 0 ? (
+                <div style={{ color: "#B45309" }}>
+                  该文件未提取到可检索文字（常见于纯扫描版 PDF，文件内无嵌入文本层），请先 OCR 后重新上传。
+                </div>
+              ) : selectedDoc.toc.length === 0 ? (
+                <div style={{ color: "var(--org-muted)" }}>未检测到显式书签或标题层级</div>
+              ) : (
+                selectedDoc.toc.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-baseline justify-between gap-2 py-0.5"
+                    style={{ paddingLeft: `${Math.max(0, item.level - 1) * 12}px` }}
+                  >
+                    <span className="truncate">{item.title}</span>
+                    <span
+                      className="font-mono text-[11px] shrink-0"
+                      style={{ color: "var(--org-muted)" }}
+                    >
+                      p.{item.page}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

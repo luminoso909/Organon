@@ -70,12 +70,15 @@ const QUESTION_TYPE_OPTIONS: Array<{
   label: string;
   hint: string;
 }> = [
-  { id: "choice", label: "选择", hint: "概念辨析与精准计算" },
-  { id: "problem", label: "大题", hint: "多小问梯度推导/计算" },
-  { id: "short_answer", label: "简答", hint: "核心直觉与反例构造" },
-  { id: "essay", label: "论述", hint: "体系对比与多视角融通" },
-  { id: "interactive", label: "交互", hint: "依赖 HTML 交互画图/填数" },
-  { id: "creative", label: "创新", hint: "跨学科迁移与开放构造" },
+  { id: "choice", label: "选择", hint: "纯客观 A/B/C/D 诊断选项" },
+  { id: "calculation", label: "计算", hint: "求解具体数值/闭式解，AI 评分" },
+  { id: "short_answer", label: "简答", hint: "名词解释/填空/要点，AI 评分" },
+  { id: "essay", label: "论述", hint: "案例与多视角分析，AI 评阅" },
+  { id: "interactive", label: "交互", hint: "围绕 HTML5 交互组件作答" },
+  { id: "code", label: "代码", hint: "写代码、读代码或改错" },
+  { id: "proof", label: "推导", hint: "严谨证明，支持文字与传图" },
+  { id: "feynman", label: "费曼反问", hint: "2~5 轮讲解追问，逐轮评分" },
+  { id: "synthesis", label: "综合", hint: "跨章节/跨学科综合，AI 软评价" },
 ];
 
 const DIFF_ORDER: Record<QuestionDifficulty, number> = {
@@ -131,7 +134,7 @@ export function GenerateQuestionsModal({
   const [countText, setCountText] = useState<string>("10");
   const [selectedTypes, setSelectedTypes] = useState<QuestionType[]>([
     "choice",
-    "problem",
+    "calculation",
     "short_answer",
   ]);
 
@@ -166,7 +169,7 @@ export function GenerateQuestionsModal({
       );
       setCount(roundItems.length);
       setCountText(String(roundItems.length));
-      setSelectedTypes(prevTypes.length > 0 ? prevTypes : ["choice", "problem", "short_answer"]);
+      setSelectedTypes(prevTypes.length > 0 ? prevTypes : ["choice", "calculation", "short_answer"]);
     } else {
       setDirection("");
       setDifficulty(preset?.difficulty ?? "medium");
@@ -176,7 +179,7 @@ export function GenerateQuestionsModal({
       setSelectedTypes(
         preset?.question_types && preset.question_types.length > 0
           ? preset.question_types
-          : ["choice", "problem", "short_answer"]
+          : ["choice", "calculation", "short_answer"]
       );
     }
     setLocalError(null);

@@ -17,14 +17,149 @@ from organon.db.connection import Database
 from organon.db.schema import ensure_vec_table
 from organon.kb.chunker import chunk_parsed_document
 from organon.kb.embedder import BaseEmbedder, build_embedder
-from organon.kb.parser import PostParseAuditHook, default_parser_registry
+from organon.kb.parser import (
+    MinerUDocumentParser,
+    ParsedDocument,
+    ParsedPage,
+    PostParseAuditHook,
+    TOCItem,
+    default_parser_registry,
+    is_likely_scanned_pdf,
+)
 from organon.models.settings import EmbeddingConfig
 from organon.storage.course_fs import (
     ResourceDirectoryMissingError,
     ascii_kb_folder,
     atomic_write_json,
     atomic_write_text,
+    read_json,
 )
+
+SUPPORTED_KB_EXTS: frozenset[str] = frozenset(
+    {".pdf", ".md", ".markdown", ".txt", ".epub", ".azw3", ".mobi"}
+)
+
+
+_PAGE_MARKER_RE = re.compile(r"(?:^|\n)<!--\s*page:\s*(\d+)\s*-->\s*\n?")
+
+
+def _extract_pdf_title_fast(pdf_path: Path) -> str:
+    if pdf_path.suffix.lower() != ".pdf":
+        return ""
+    try:
+        import pymupdf
+
+        with pymupdf.open(str(pdf_path)) as pdf:
+            raw = str((pdf.metadata or {}).get("title") or "").strip()
+            if raw and raw.lower() not in {"original", "untitled", "document"}:
+                return raw[:120]
+    except Exception:
+        pass
+    return ""
+
+
+def _infer_title_from_artifacts(
+    source_file: Path,
+    toc_dicts: list[dict[str, Any]],
+    markdown: str,
+    title_override: str | None = None,
+) -> str:
+    if title_override and title_override.strip() and title_override.strip().lower() != "original":
+        return title_override.strip()[:120]
+    if source_file.stem.strip() and source_file.stem.strip().lower() != "original":
+        return source_file.stem.strip()[:120]
+    pdf_title = _extract_pdf_title_fast(source_file)
+    if pdf_title:
+        return pdf_title
+    for item in toc_dicts:
+        t = str(item.get("title") or "").strip()
+        if t and len(t) >= 2 and t.lower() not in {"contents", "目录", "封面", "cover"}:
+            return t[:120]
+    for line in markdown.splitlines()[:40]:
+        s = line.strip()
+        if not s or s.startswith("<!--"):
+            continue
+        if s.startswith("#"):
+            cand = s.lstrip("#").strip()
+            if cand and cand.lower() != "original":
+                return cand[:120]
+        elif len(s) >= 4:
+            return s[:60]
+    return source_file.parent.name or source_file.stem
+
+
+def _reconstruct_parsed_from_cache(
+    parsed_md_path: Path,
+    toc_json_path: Path,
+    source_file: Path,
+    title_override: str | None = None,
+) -> ParsedDocument | None:
+    """Fast path: rebuild ParsedDocument from cached parsed.md + toc.json without re-parsing PDF."""
+    if not parsed_md_path.is_file():
+        return None
+    try:
+        markdown = parsed_md_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not markdown.strip():
+        return None
+
+    toc_dicts: list[dict[str, Any]] = []
+    if toc_json_path.is_file():
+        try:
+            raw_toc = read_json(toc_json_path)
+            if isinstance(raw_toc, list):
+                toc_dicts = [x for x in raw_toc if isinstance(x, dict)]
+        except (OSError, ValueError):
+            toc_dicts = []
+
+    toc_items: list[TOCItem] = []
+    for item in toc_dicts:
+        try:
+            toc_items.append(
+                TOCItem(
+                    level=max(1, int(item.get("level", 1))),
+                    title=str(item.get("title", "")).strip(),
+                    page=max(1, int(item.get("page", 1))),
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+
+    pages: list[ParsedPage] = []
+    matches = list(_PAGE_MARKER_RE.finditer(markdown))
+    if matches:
+        for i, m in enumerate(matches):
+            pno = max(1, int(m.group(1)))
+            start = m.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(markdown)
+            body = markdown[start:end].strip()
+            if body:
+                pages.append(ParsedPage(page_number=pno, markdown=body))
+    if not pages:
+        pages = [ParsedPage(page_number=1, markdown=markdown.strip())]
+
+    max_page = max((p.page_number for p in pages), default=1)
+    if toc_items:
+        max_page = max(max_page, max(t.page for t in toc_items))
+
+    title = _infer_title_from_artifacts(source_file, toc_dicts, markdown, title_override)
+    return ParsedDocument(
+        title=title,
+        page_count=max_page,
+        markdown=markdown,
+        pages=pages,
+        toc=toc_items,
+        parser_type="cached",
+    )
+
+
+def _is_within_dir(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _pack_f32(vec: list[float]) -> bytes:
@@ -214,7 +349,34 @@ class KBService:
                 "UPDATE source_documents SET category_id = ? WHERE id = ?",
                 (category_id, doc_id),
             )
+        self._sync_doc_meta(doc_id)
         return self.get_document(doc_id)
+
+    def _sync_doc_meta(self, doc_id: str) -> None:
+        """Persist lightweight meta.json inside doc folder so title/category survive migration."""
+        doc = self.get_document(doc_id)
+        if doc is None:
+            return
+        folder = self.kb_dir / ascii_kb_folder(doc_id)
+        if not folder.is_dir():
+            fp = Path(str(doc.get("file_path") or ""))
+            if fp.parent.is_dir() and fp.parent.parent == self.kb_dir:
+                folder = fp.parent
+            else:
+                return
+        try:
+            atomic_write_json(
+                folder / "meta.json",
+                {
+                    "id": doc["id"],
+                    "title": doc["title"],
+                    "category_id": doc.get("category_id"),
+                    "category_name": doc.get("category_name") or "",
+                    "original_filename": Path(str(doc.get("file_path") or "")).name,
+                },
+            )
+        except OSError:
+            pass
 
     def resolve_doc_ids_for_categories(self, category_ids: list[str] | None) -> list[str]:
         """Resolve categorized document IDs matching the given categories."""
@@ -245,6 +407,8 @@ class KBService:
         category_id: str | None = None,
         audit_hook: PostParseAuditHook | None = None,
         embedder_override: BaseEmbedder | None = None,
+        mineru_enabled: bool = False,
+        mineru_command: str = "mineru",
     ) -> dict[str, Any]:
         if category_id is not None and self.get_category(category_id) is None:
             raise ValueError(f"Category '{category_id}' not found")
@@ -257,6 +421,7 @@ class KBService:
             await self._index_upload(
                 doc_id, doc_dir, filename, content, embedding_cfg, title, parser_type,
                 category_id, audit_hook, embedder_override,
+                mineru_enabled=mineru_enabled, mineru_command=mineru_command,
             )
         except BaseException:
             shutil.rmtree(doc_dir, ignore_errors=True)
@@ -268,6 +433,8 @@ class KBService:
         embedding_cfg: EmbeddingConfig, title: str | None, parser_type: str,
         category_id: str | None, audit_hook: PostParseAuditHook | None,
         embedder_override: BaseEmbedder | None,
+        mineru_enabled: bool = False,
+        mineru_command: str = "mineru",
     ) -> None:
         suffix = Path(filename).suffix.lower() or ".pdf"
         original_path = doc_dir / f"original{suffix}"
@@ -291,12 +458,38 @@ class KBService:
             raise
         except RuntimeError as exc:
             raise ValueError("文档解析失败，请检查文件是否损坏或加密") from exc
+
+        # Automatic MinerU OCR fallback for scanned PDFs when enabled & installed
+        if (
+            suffix == ".pdf"
+            and mineru_enabled
+            and is_likely_scanned_pdf(parsed)
+            and shutil.which((mineru_command or "mineru").strip() or "mineru")
+        ):
+            mineru_parser = MinerUDocumentParser(command=mineru_command)
+            try:
+                parsed = await asyncio.to_thread(
+                    mineru_parser.parse, original_path, title or Path(filename).stem
+                )
+            except RuntimeError:
+                pass
         if audit_hook is not None:
             parsed = await audit_hook(parsed)
 
         toc_dicts = [asdict(item) for item in parsed.toc]
         atomic_write_text(doc_dir / "parsed.md", parsed.markdown)
         atomic_write_json(doc_dir / "toc.json", toc_dicts)
+        cat_obj = self.get_category(category_id) if category_id else None
+        atomic_write_json(
+            doc_dir / "meta.json",
+            {
+                "id": doc_id,
+                "title": parsed.title,
+                "category_id": category_id,
+                "category_name": cat_obj["name"] if cat_obj else "",
+                "original_filename": filename,
+            },
+        )
 
         chunks = await asyncio.to_thread(chunk_parsed_document, parsed)
         if not chunks:
@@ -437,55 +630,306 @@ class KBService:
                         (doc_id,),
                     )
             conn.execute("DELETE FROM source_documents WHERE id = ?", (doc_id,))
-        for candidate in {
-            Path(file_path).parent if file_path else None,
+        doc_folders = {
             self.kb_dir / ascii_kb_folder(doc_id),
             self.kb_dir / doc_id,
-        }:
-            if candidate is not None and candidate.exists() and candidate.parent == self.kb_dir:
+        }
+        for candidate in doc_folders:
+            if candidate.exists() and candidate.parent == self.kb_dir:
                 shutil.rmtree(candidate, ignore_errors=True)
+        if file_path:
+            fp = Path(file_path)
+            if fp.is_file() and _is_within_dir(fp, self.kb_dir) and fp.parent not in doc_folders:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return True
+
+    def _import_disk_file_sync(
+        self,
+        source_file: Path,
+        *,
+        doc_id: str | None = None,
+        doc_dir: Path | None = None,
+        title_override: str | None = None,
+        category_id: str | None = None,
+    ) -> bool:
+        """Synchronously parse (or reuse cached parsed.md), chunk, and index a local KB file."""
+        if not source_file.is_file() or source_file.stat().st_size == 0:
+            return False
+        resolved_id = doc_id or uuid.uuid4().hex[:12]
+        target_dir = doc_dir or (self.kb_dir / ascii_kb_folder(resolved_id))
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fast path: reuse existing parsed.md + toc.json if present (avoids slow PDF re-parse)
+        parsed = _reconstruct_parsed_from_cache(
+            target_dir / "parsed.md",
+            target_dir / "toc.json",
+            source_file,
+            title_override=title_override,
+        )
+        if parsed is None:
+            fallback_title = (
+                title_override.strip()
+                if title_override and title_override.strip().lower() != "original"
+                else (
+                    source_file.stem
+                    if source_file.stem.lower() != "original"
+                    else (_extract_pdf_title_fast(source_file) or resolved_id)
+                )
+            )
+            parser = default_parser_registry.get("pymupdf")
+            try:
+                parsed = parser.parse(source_file, fallback_title)
+            except Exception:
+                return False
+            toc_dicts = [asdict(item) for item in parsed.toc]
+            parsed.title = _infer_title_from_artifacts(
+                source_file, toc_dicts, parsed.markdown, title_override
+            )
+            atomic_write_text(target_dir / "parsed.md", parsed.markdown)
+            atomic_write_json(target_dir / "toc.json", toc_dicts)
+        else:
+            toc_dicts = [asdict(item) for item in parsed.toc]
+
+        cat_obj = self.get_category(category_id) if category_id else None
+        try:
+            atomic_write_json(
+                target_dir / "meta.json",
+                {
+                    "id": resolved_id,
+                    "title": parsed.title,
+                    "category_id": category_id,
+                    "category_name": cat_obj["name"] if cat_obj else "",
+                    "original_filename": source_file.name,
+                },
+            )
+        except OSError:
+            pass
+
+        chunks = chunk_parsed_document(parsed)
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self.db.session() as conn:
+                if conn.execute(
+                    "SELECT 1 FROM source_documents WHERE id = ?", (resolved_id,)
+                ).fetchone():
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO source_documents(
+                        id, title, file_path, parser_type, status, toc_json,
+                        page_count, embedding_model, embedding_dim, category_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, 'ready', ?, ?, 'fts-only', 0, ?, ?)
+                    """,
+                    (
+                        resolved_id,
+                        parsed.title,
+                        str(source_file.resolve()),
+                        parsed.parser_type,
+                        json.dumps(toc_dicts, ensure_ascii=False),
+                        parsed.page_count,
+                        category_id,
+                        now,
+                    ),
+                )
+                for ch in chunks:
+                    chunk_id = f"{resolved_id}_{ch.chunk_index:04d}"
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO doc_chunks(
+                            id, doc_id, chunk_index, page_start, page_end,
+                            heading_path, content, meta_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, '{}')
+                        """,
+                        (
+                            chunk_id,
+                            resolved_id,
+                            ch.chunk_index,
+                            ch.page_start,
+                            ch.page_end,
+                            ch.heading_path,
+                            ch.content,
+                        ),
+                    )
+        except Exception:
+            return False
         return True
 
     def refresh_from_disk(self) -> dict[str, Any]:
-        """Reconcile SQLite KB records with actual local folders under kb_dir."""
+        """Reconcile SQLite KB records with actual local folders and files under kb_dir."""
         self.kb_dir.mkdir(parents=True, exist_ok=True)
+        kb_root = self.kb_dir.resolve()
         removed = 0
         updated = 0
+        imported = 0
+
         with self.db.session() as conn:
             rows = conn.execute("SELECT id, file_path FROM source_documents").fetchall()
+
+        tracked_ids: set[str] = set()
+        tracked_files: set[Path] = set()
+        tracked_doc_dirs: set[Path] = set()
 
         for row in rows:
             doc_id = str(row["id"])
             fp = Path(str(row["file_path"])) if row["file_path"] else None
             folder_ok = False
             resolved_file: Path | None = None
-            if fp and fp.parent.is_dir() and fp.parent.parent == self.kb_dir:
+            if fp and fp.is_file() and _is_within_dir(fp, kb_root):
                 folder_ok = True
-                resolved_file = fp
-            else:
+                resolved_file = fp.resolve()
+            elif fp and fp.parent.is_dir() and fp.parent.resolve().parent == kb_root:
+                origs = [p for p in fp.parent.glob("original.*") if p.is_file()]
+                if origs:
+                    folder_ok = True
+                    resolved_file = origs[0].resolve()
+            if not folder_ok:
                 for cand_dir in (self.kb_dir / ascii_kb_folder(doc_id), self.kb_dir / doc_id):
                     if cand_dir.is_dir():
-                        folder_ok = True
-                        origs = list(cand_dir.glob("original.*"))
-                        resolved_file = origs[0] if origs else (cand_dir / "original.pdf")
-                        break
+                        origs = [p for p in cand_dir.glob("original.*") if p.is_file()]
+                        if origs:
+                            folder_ok = True
+                            resolved_file = origs[0].resolve()
+                            break
             if not folder_ok:
                 self.delete_document(doc_id)
                 removed += 1
-            elif resolved_file is not None and str(resolved_file) != str(row["file_path"]):
-                with self.db.session() as conn:
-                    conn.execute(
-                        "UPDATE source_documents SET file_path = ? WHERE id = ?",
-                        (str(resolved_file), doc_id),
-                    )
-                updated += 1
+            else:
+                tracked_ids.add(doc_id)
+                if resolved_file is not None:
+                    tracked_files.add(resolved_file)
+                    if str(resolved_file) != str(row["file_path"]):
+                        with self.db.session() as conn:
+                            conn.execute(
+                                "UPDATE source_documents SET file_path = ? WHERE id = ?",
+                                (str(resolved_file), doc_id),
+                            )
+                        updated += 1
+                for cand_dir in (self.kb_dir / ascii_kb_folder(doc_id), self.kb_dir / doc_id):
+                    if cand_dir.is_dir():
+                        tracked_doc_dirs.add(cand_dir.resolve())
+                        if not (cand_dir / "meta.json").is_file():
+                            self._sync_doc_meta(doc_id)
+
+        categories_by_name = {
+            c["name"].strip().lower(): c["id"] for c in self.list_categories() if c.get("name")
+        }
+
+        # 1. Discover untracked doc_<id> folders (e.g. copied from another data root)
+        for child in sorted(self.kb_dir.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            resolved_child = child.resolve()
+            if resolved_child in tracked_doc_dirs:
+                continue
+            origs = [
+                p
+                for p in child.glob("original.*")
+                if p.is_file() and p.suffix.lower() in SUPPORTED_KB_EXTS
+            ]
+            if not origs:
+                continue
+            orig_file = origs[0].resolve()
+            if orig_file in tracked_files:
+                tracked_doc_dirs.add(resolved_child)
+                continue
+            meta: dict[str, Any] = {}
+            meta_path = child / "meta.json"
+            if meta_path.is_file():
+                try:
+                    raw_meta = read_json(meta_path)
+                    if isinstance(raw_meta, dict):
+                        meta = raw_meta
+                except (OSError, ValueError):
+                    meta = {}
+            cand_id = str(meta.get("id") or "").strip()
+            if not cand_id:
+                cand_id = (
+                    child.name[4:]
+                    if child.name.startswith("doc_") and len(child.name) > 4
+                    else child.name
+                )
+            if not cand_id or cand_id in tracked_ids:
+                cand_id = uuid.uuid4().hex[:12]
+            cat_id: str | None = None
+            meta_cat_id = str(meta.get("category_id") or "").strip()
+            meta_cat_name = str(meta.get("category_name") or "").strip()
+            if meta_cat_id and self.get_category(meta_cat_id) is not None:
+                cat_id = meta_cat_id
+            elif meta_cat_name:
+                cat_id = categories_by_name.get(meta_cat_name.lower())
+                if cat_id is None:
+                    try:
+                        created_cat = self.create_category(meta_cat_name)
+                        cat_id = created_cat["id"]
+                        categories_by_name[meta_cat_name.lower()] = cat_id
+                    except Exception:
+                        cat_id = None
+            title_hint = str(meta.get("title") or "").strip() or None
+            if self._import_disk_file_sync(
+                orig_file,
+                doc_id=cand_id,
+                doc_dir=child,
+                title_override=title_hint,
+                category_id=cat_id,
+            ):
+                imported += 1
+                tracked_ids.add(cand_id)
+                tracked_files.add(orig_file)
+                tracked_doc_dirs.add(resolved_child)
+
+        # 2. Discover newly dropped raw files directly inside kb_dir or category subfolders
+        for fp in sorted(self.kb_dir.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(self.kb_dir)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if fp.suffix.lower() not in SUPPORTED_KB_EXTS:
+                continue
+            resolved_fp = fp.resolve()
+            if resolved_fp in tracked_files:
+                continue
+            if any(_is_within_dir(resolved_fp, d) for d in tracked_doc_dirs):
+                continue
+            # Skip internal parsed.md inside any doc_* folder
+            if fp.name == "parsed.md" and fp.parent.name.startswith("doc_"):
+                continue
+            cat_id = None
+            if len(rel.parts) >= 2:
+                cat_id = categories_by_name.get(rel.parts[0].strip().lower())
+            new_id = uuid.uuid4().hex[:12]
+            new_doc_dir = self.kb_dir / ascii_kb_folder(new_id)
+            if self._import_disk_file_sync(
+                resolved_fp,
+                doc_id=new_id,
+                doc_dir=new_doc_dir,
+                title_override=fp.stem,
+                category_id=cat_id,
+            ):
+                imported += 1
+                tracked_ids.add(new_id)
+                tracked_files.add(resolved_fp)
+                tracked_doc_dirs.add(new_doc_dir.resolve())
 
         return {
             "documents": self.list_documents(),
             "categories": self.list_categories(),
             "removed_count": removed,
             "updated_count": updated,
+            "imported_count": imported,
         }
+
+    def sync_for_generation(self) -> dict[str, Any]:
+        """Auto-refresh RAG repository against disk right before generation/regeneration."""
+        try:
+            return self.refresh_from_disk()
+        except Exception:
+            return {"removed_count": 0, "updated_count": 0}
 
     # ---------- Category-Enforced Hybrid Search ----------
 
@@ -496,8 +940,9 @@ class KBService:
         category_ids: list[str] | None = None,
         top_k: int = 8,
         embedder_override: BaseEmbedder | None = None,
+        enable_doc_diversity: bool = True,
     ) -> list[dict[str, Any]]:
-        """Hybrid FTS5 + sqlite-vec RRF search restricted strictly to categorized documents."""
+        """Hybrid FTS5 + sqlite-vec RRF search with multi-document diversity coverage."""
         query = query.strip()
         if not query:
             return []
@@ -505,6 +950,15 @@ class KBService:
         allowed_doc_ids = self.resolve_doc_ids_for_categories(category_ids)
         if not allowed_doc_ids:
             return []
+
+        doc_count = len(allowed_doc_ids)
+        # Dynamically scale effective top_k and candidate pool when many docs are mounted
+        if enable_doc_diversity and doc_count >= 3:
+            effective_top_k = max(top_k, min(doc_count * 2, top_k + 6))
+            candidate_limit = max(effective_top_k * 4, doc_count * 4)
+        else:
+            effective_top_k = top_k
+            candidate_limit = max(top_k * 3, 12)
 
         fts_ranks: dict[str, int] = {}
         vec_ranks: dict[str, int] = {}
@@ -519,7 +973,7 @@ class KBService:
                     f"WHERE doc_chunks_fts MATCH ? AND doc_id IN ({placeholders}) "
                     f"ORDER BY bm25(doc_chunks_fts) LIMIT ?"
                 )
-                rows = conn.execute(sql, [fts_expr, *allowed_doc_ids, top_k * 3]).fetchall()
+                rows = conn.execute(sql, [fts_expr, *allowed_doc_ids, candidate_limit]).fetchall()
                 for rank, r in enumerate(rows, start=1):
                     fts_ranks[r["chunk_id"]] = rank
 
@@ -528,7 +982,7 @@ class KBService:
                 rows = conn.execute(
                     f"SELECT id AS chunk_id FROM doc_chunks "
                     f"WHERE doc_id IN ({placeholders}) AND content LIKE ? LIMIT ?",
-                    [*allowed_doc_ids, like_pat, top_k * 2],
+                    [*allowed_doc_ids, like_pat, candidate_limit],
                 ).fetchall()
                 for rank, r in enumerate(rows, start=1):
                     fts_ranks[r["chunk_id"]] = rank
@@ -548,7 +1002,7 @@ class KBService:
                             "WHERE embedding MATCH ? AND k = ? AND chunk_id IN "
                             f"(SELECT id FROM doc_chunks WHERE doc_id IN ({placeholders})) "
                             "ORDER BY distance",
-                            (_pack_f32(q_vecs[0]), top_k * 4, *allowed_doc_ids),
+                            (_pack_f32(q_vecs[0]), candidate_limit, *allowed_doc_ids),
                         ).fetchall()
                         for rank, hit in enumerate(raw_hits, start=1):
                             vec_ranks[hit["chunk_id"]] = rank
@@ -571,10 +1025,10 @@ class KBService:
             scored.append((cid, s_fts + s_vec, source))
 
         scored.sort(key=lambda item: item[1], reverse=True)
-        top_items = scored[:top_k]
-        top_ids = [item[0] for item in top_items]
+        pool_items = scored[: max(effective_top_k * 3, candidate_limit)]
+        pool_ids = [item[0] for item in pool_items]
 
-        hit_placeholders = ",".join("?" for _ in top_ids)
+        hit_placeholders = ",".join("?" for _ in pool_ids)
         # Categories may have changed while awaiting the embedding provider.
         category_filter = ""
         if category_ids:
@@ -592,9 +1046,44 @@ class KBService:
                 WHERE c.id IN ({hit_placeholders}) AND d.category_id IS NOT NULL
                 {category_filter}
                 """,
-                [*top_ids, *(category_ids or [])],
+                [*pool_ids, *(category_ids or [])],
             ).fetchall()
         row_map = {r["id"]: r for r in rows}
+
+        # 4. Two-stage diversity rerank across documents so newly added books aren't crowded out
+        if enable_doc_diversity and doc_count >= 2:
+            per_doc: dict[str, list[tuple[str, float, str]]] = {}
+            doc_order: list[str] = []
+            for item in pool_items:
+                r = row_map.get(item[0])
+                if r is None:
+                    continue
+                did = str(r["doc_id"])
+                if did not in per_doc:
+                    per_doc[did] = []
+                    doc_order.append(did)
+                per_doc[did].append(item)
+
+            selected: list[tuple[str, float, str]] = []
+            seen_cids: set[str] = set()
+            # Stage A: guarantee top-1 hit from each matched document first
+            for did in doc_order:
+                if len(selected) >= effective_top_k:
+                    break
+                best = per_doc[did][0]
+                selected.append(best)
+                seen_cids.add(best[0])
+            # Stage B: fill remaining quota by global RRF score
+            for item in pool_items:
+                if len(selected) >= effective_top_k:
+                    break
+                if item[0] in seen_cids or item[0] not in row_map:
+                    continue
+                selected.append(item)
+                seen_cids.add(item[0])
+            top_items = selected
+        else:
+            top_items = [item for item in pool_items if item[0] in row_map][:effective_top_k]
 
         results: list[dict[str, Any]] = []
         for cid, score, source in top_items:

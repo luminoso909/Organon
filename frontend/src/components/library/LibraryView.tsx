@@ -39,11 +39,7 @@ export function LibraryView() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [addingFolder, setAddingFolder] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
-  const [folderPathInput, setFolderPathInput] = useState("");
-  const [folderNameInput, setFolderNameInput] = useState("");
-  const [savingFolder, setSavingFolder] = useState(false);
 
   const [search, setSearch] = useState("");
   const [extFilter, setExtFilter] = useState<string>("__all__");
@@ -100,37 +96,11 @@ export function LibraryView() {
         body: JSON.stringify({ path: picked.path, name: "" }),
       });
       setState(data);
-      setAddingFolder(false);
       setNotice(`已链接文件夹并解包扫描，共索引 ${data.items.length} 个文档文件。`);
     } catch (err) {
       setError(String(err));
-      setAddingFolder(true);
     } finally {
       setPickingFolder(false);
-    }
-  };
-
-  const handleAddFolder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const path = folderPathInput.trim();
-    if (!path) return;
-    setSavingFolder(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const data = await apiFetch<LibraryState>("/api/library/folders", {
-        method: "POST",
-        body: JSON.stringify({ path, name: folderNameInput.trim() }),
-      });
-      setState(data);
-      setFolderPathInput("");
-      setFolderNameInput("");
-      setAddingFolder(false);
-      setNotice(`已链接文件夹并解包扫描，共索引 ${data.items.length} 个文档文件。`);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setSavingFolder(false);
     }
   };
 
@@ -254,7 +224,8 @@ export function LibraryView() {
               type="button"
               onClick={handlePickNativeFolder}
               disabled={pickingFolder}
-              className="px-3.5 py-1.5 rounded-lg text-sm font-medium flex items-center gap-1.5 cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-60"
+              title="选择本地文件夹"
+              className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-60"
               style={{
                 background: "var(--org-accent)",
                 color: "var(--org-accent-fg)",
@@ -265,16 +236,6 @@ export function LibraryView() {
               ) : (
                 <FolderPlus className="w-4 h-4" />
               )}
-              选择本地文件夹
-            </button>
-            <button
-              type="button"
-              onClick={() => setAddingFolder((v) => !v)}
-              title="手动输入路径"
-              className="h-8 px-2.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
-            >
-              手动路径
             </button>
             <button
               type="button"
@@ -288,54 +249,6 @@ export function LibraryView() {
             </button>
           </div>
         </div>
-
-        {/* Add Linked Folder Form */}
-        {addingFolder && (
-          <form
-            onSubmit={handleAddFolder}
-            className="rounded-xl border p-4 space-y-3"
-            style={{ background: "var(--org-surface-subtle)" }}
-          >
-            <div className="text-xs font-semibold">添加本地链接文件夹（支持递归解包嵌套目录，如 Zotero storage）</div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              <input
-                type="text"
-                value={folderPathInput}
-                onChange={(e) => setFolderPathInput(e.target.value)}
-                placeholder="本地文件夹路径，例如 ~/Zotero/storage 或 ~/Books"
-                className="md:col-span-2 px-3 py-2 rounded-lg border text-xs font-mono outline-none focus:border-[var(--org-accent)]"
-                style={{ background: "var(--org-surface)" }}
-              />
-              <input
-                type="text"
-                value={folderNameInput}
-                onChange={(e) => setFolderNameInput(e.target.value)}
-                placeholder="来源备注名（可选）"
-                className="px-3 py-2 rounded-lg border text-xs outline-none focus:border-[var(--org-accent)]"
-                style={{ background: "var(--org-surface)" }}
-              />
-            </div>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setAddingFolder(false)}
-                className="px-3 py-1.5 rounded-lg border text-xs cursor-pointer"
-                style={{ background: "var(--org-surface)" }}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={savingFolder || !folderPathInput.trim()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
-                style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-              >
-                {savingFolder && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                确认链接并扫描
-              </button>
-            </div>
-          </form>
-        )}
 
         {error && (
           <div className="text-xs px-3.5 py-2.5 rounded-xl border border-red-300 text-red-600 bg-red-50/70">
@@ -355,7 +268,57 @@ export function LibraryView() {
           </div>
         )}
 
-        {/* Linked Source Folders Strip */}
+        {/* 1. Search + Format Filter (top, aligned with 学习 view) */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search
+              className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              style={{ color: "var(--org-muted)" }}
+            />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索资料库"
+              className="w-full pl-9 pr-3 py-2 rounded-lg border text-sm outline-none focus:border-[var(--org-accent)]"
+              style={{ background: "var(--org-surface)" }}
+            />
+          </div>
+
+          {state.items.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setExtFilter("__all__")}
+                className="px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer"
+                style={{
+                  background: extFilter === "__all__" ? "var(--org-accent-soft)" : "var(--org-surface)",
+                  borderColor: extFilter === "__all__" ? "var(--org-accent)" : "var(--org-border)",
+                  color: extFilter === "__all__" ? "var(--org-accent)" : "var(--org-muted)",
+                }}
+              >
+                全部 ({state.items.length})
+              </button>
+              {availableExts.map((ext) => (
+                <button
+                  key={ext}
+                  type="button"
+                  onClick={() => setExtFilter(ext)}
+                  className="px-2.5 py-1.5 rounded-lg border text-xs font-mono cursor-pointer"
+                  style={{
+                    background: extFilter === ext ? "var(--org-accent-soft)" : "var(--org-surface)",
+                    borderColor: extFilter === ext ? "var(--org-accent)" : "var(--org-border)",
+                    color: extFilter === ext ? "var(--org-accent)" : "var(--org-muted)",
+                  }}
+                >
+                  {ext.replace(/^\./, "").toUpperCase()}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 2. Linked Source Folders Strip (middle) */}
         <section className="space-y-2">
           <div className="text-xs font-semibold" style={{ color: "var(--org-muted)" }}>
             已链接文件夹 ({state.folders.length})
@@ -398,78 +361,51 @@ export function LibraryView() {
           )}
         </section>
 
-        {/* Search + Format Filter */}
-        {state.items.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search
-                className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2"
-                style={{ color: "var(--org-muted)" }}
-              />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索资料名称..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg border text-xs outline-none focus:border-[var(--org-accent)]"
-                style={{ background: "var(--org-surface)" }}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setExtFilter("__all__")}
-                className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer"
-                style={{
-                  background: extFilter === "__all__" ? "var(--org-accent-soft)" : "var(--org-surface)",
-                  borderColor: extFilter === "__all__" ? "var(--org-accent)" : "var(--org-border)",
-                  color: extFilter === "__all__" ? "var(--org-accent)" : "var(--org-muted)",
-                }}
-              >
-                全部 ({state.items.length})
-              </button>
-              {availableExts.map((ext) => (
-                <button
-                  key={ext}
-                  type="button"
-                  onClick={() => setExtFilter(ext)}
-                  className="px-2.5 py-1 rounded-lg border text-xs font-mono cursor-pointer"
-                  style={{
-                    background: extFilter === ext ? "var(--org-accent-soft)" : "var(--org-surface)",
-                    borderColor: extFilter === ext ? "var(--org-accent)" : "var(--org-border)",
-                    color: extFilter === ext ? "var(--org-accent)" : "var(--org-muted)",
-                  }}
-                >
-                  {ext.replace(/^\./, "").toUpperCase()}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Flattened File Items (No paths displayed, no folder grouping, read-only) */}
-        <section
-          className="rounded-xl border overflow-hidden"
-          style={{ background: "var(--org-surface)" }}
-        >
-          {loading ? (
-            <div
-              className="p-8 flex items-center justify-center gap-2 text-xs"
-              style={{ color: "var(--org-muted)" }}
+        {/* 3. Flattened File Items (bottom, empty state aligned with 学习 view) */}
+        {loading ? (
+          <section
+            className="rounded-2xl border px-6 py-12 flex items-center justify-center gap-2 text-xs"
+            style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+          >
+            <Loader2 className="w-4 h-4 animate-spin" />
+            正在加载资料库...
+          </section>
+        ) : state.items.length === 0 ? (
+          <section
+            className="rounded-2xl border px-6 py-12 text-center space-y-3"
+            style={{ background: "var(--org-surface)" }}
+          >
+            <p className="text-sm" style={{ color: "var(--org-muted)" }}>
+              还没有任何资料，点击下方「选择本地文件夹」开启资料库。
+            </p>
+            <button
+              type="button"
+              onClick={handlePickNativeFolder}
+              disabled={pickingFolder}
+              className="px-4 py-2 rounded-lg text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-60"
+              style={{
+                background: "var(--org-accent)",
+                color: "var(--org-accent-fg)",
+              }}
             >
-              <Loader2 className="w-4 h-4 animate-spin" />
-              正在加载资料库...
-            </div>
-          ) : state.items.length === 0 ? (
-            <div className="p-10 text-center text-sm" style={{ color: "var(--org-muted)" }}>
-              无
-            </div>
-          ) : filteredItems.length === 0 ? (
-            <div className="p-8 text-center text-xs" style={{ color: "var(--org-muted)" }}>
-              没有匹配的资料文件
-            </div>
-          ) : (
+              {pickingFolder ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FolderPlus className="w-4 h-4" />
+              )}
+              选择本地文件夹
+            </button>
+          </section>
+        ) : (
+          <section
+            className="rounded-2xl border overflow-hidden"
+            style={{ background: "var(--org-surface)" }}
+          >
+            {filteredItems.length === 0 ? (
+              <div className="p-8 text-center text-xs" style={{ color: "var(--org-muted)" }}>
+                没有匹配的资料文件
+              </div>
+            ) : (
             <div className="divide-y">
               {filteredItems.map((item) => {
                 const isEditing = editingItemId === item.id;
@@ -615,6 +551,7 @@ export function LibraryView() {
             </div>
           )}
         </section>
+        )}
       </div>
     </div>
   );

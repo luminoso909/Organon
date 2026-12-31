@@ -38,8 +38,11 @@ class OpenFolderRequest(BaseModel):
         "data_root",
         "courses_root",
         "kb_root",
-        "questions_root",
         "library_root",
+        "questions_root",
+        "notes_root",
+        "private_root",
+        "archives_root",
     ]
     resource_id: str | None = None
     course_id: str | None = None
@@ -137,6 +140,12 @@ async def open_local_folder(payload: OpenFolderRequest, request: Request) -> dic
         target = cfg.questions_dir
     elif rtype == "library_root":
         target = cfg.library_dir
+    elif rtype == "notes_root":
+        target = cfg.notes_dir
+    elif rtype == "private_root":
+        target = cfg.private_dir
+    elif rtype == "archives_root":
+        target = cfg.archives_dir
     elif rtype == "course":
         if not rid:
             raise HTTPException(status_code=400, detail="缺少课程 ID")

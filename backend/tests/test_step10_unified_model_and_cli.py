@@ -243,7 +243,7 @@ def test_prepare_cli_terminal_task_and_watcher_hot_sync(
         assert q_task.status_code == 200
         q_task_text = Path(q_task.json()["task_file"]).read_text(encoding="utf-8")
         assert "round_number = 1" in q_task_text
-        assert "Python 验算" in q_task_text
+        assert "学科自适应核验" in q_task_text
 
 
 @pytest.mark.asyncio

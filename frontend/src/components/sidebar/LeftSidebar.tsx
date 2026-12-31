@@ -13,12 +13,14 @@ import {
   Library,
   ListChecks,
   MoreHorizontal,
+  NotebookPen,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   RefreshCw,
   Settings,
   Terminal as TerminalIcon,
+  User,
 } from "lucide-react";
 import { getActiveModelSummary } from "@/lib/activeModel";
 import { useCourseStore } from "@/stores/courseStore";
@@ -37,7 +39,7 @@ interface LeftSidebarProps {
   onCreateCourseClick: () => void;
 }
 
-type SidebarNavId = "library" | "courses" | "kb" | "problems";
+type SidebarNavId = "library" | "courses" | "kb" | "problems" | "notes" | "private";
 
 interface SidebarNavConfig {
   order: SidebarNavId[];
@@ -45,11 +47,25 @@ interface SidebarNavConfig {
 }
 
 const SIDEBAR_NAV_STORAGE_KEY = "organon.sidebar.navConfig.v1";
-const DEFAULT_NAV_ORDER: SidebarNavId[] = ["courses", "kb", "library", "problems"];
+const DEFAULT_NAV_ORDER: SidebarNavId[] = [
+  "courses",
+  "kb",
+  "library",
+  "problems",
+  "notes",
+  "private",
+];
 
 function normalizeLegacyNavId(id: string): SidebarNavId | null {
   if (id === "welcome") return "courses";
-  if (id === "library" || id === "courses" || id === "kb" || id === "problems") {
+  if (
+    id === "library" ||
+    id === "courses" ||
+    id === "kb" ||
+    id === "problems" ||
+    id === "notes" ||
+    id === "private"
+  ) {
     return id;
   }
   return null;
@@ -205,6 +221,16 @@ export function LeftSidebar({
         label: "练习题库",
         icon: ListChecks,
         onClick: () => openTab({ id: "problems", kind: "problems", title: "练习题库" }),
+      },
+      notes: {
+        label: "笔记",
+        icon: NotebookPen,
+        onClick: () => openTab({ id: "notes", kind: "notes", title: "笔记" }),
+      },
+      private: {
+        label: "个人",
+        icon: User,
+        onClick: () => openTab({ id: "private", kind: "private", title: "个人" }),
       },
     }),
     [openTab]
@@ -391,10 +417,10 @@ export function LeftSidebar({
       className="relative h-full w-full border-r select-none overflow-hidden"
       style={{ background: "var(--org-bg)" }}
     >
-      {/* 1. Collapsed Slim Vertical Icon Rail (56px wide) */}
+      {/* 1. Collapsed Slim Vertical Icon Rail (scales with root font-size via 3.5rem parent) */}
       <div
         aria-hidden={!collapsed}
-        className="absolute inset-y-0 left-0 w-14 flex flex-col items-center transition-opacity duration-200"
+        className="absolute inset-0 w-full flex flex-col items-center transition-opacity duration-200"
         style={{
           opacity: collapsed ? 1 : 0,
           pointerEvents: collapsed ? "auto" : "none",
@@ -406,14 +432,14 @@ export function LeftSidebar({
             type="button"
             onClick={onToggleCollapse}
             title="展开左侧栏"
-            className="org-nav-btn org-nav-muted w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer"
+            className="org-nav-btn org-nav-muted w-10 h-9 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <PanelLeftOpen className="w-[18px] h-[18px]" />
+            <PanelLeftOpen className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Upper Vertical Navigation Icons (pixel-locked to expanded nav) */}
-        <div className="flex-1 w-full py-1.5 flex flex-col items-center gap-0.5">
+        {/* Upper Vertical Navigation Icons */}
+        <div className="flex-1 w-full py-2 flex flex-col items-center gap-1.5">
           {visibleNavIds.map((id) => {
             const meta = navMetaMap[id];
             const Icon = meta.icon;
@@ -424,9 +450,9 @@ export function LeftSidebar({
                 onClick={meta.onClick}
                 data-active={activePrimaryTabId === id ? "true" : "false"}
                 title={meta.label}
-                className="org-nav-btn w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+                className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
               >
-                <Icon className="w-4 h-4" />
+                <Icon className="w-5 h-5" />
               </button>
             );
           })}
@@ -437,26 +463,26 @@ export function LeftSidebar({
             onClick={() => handleToggleMorePopover(moreBtnCollapsedRef.current)}
             data-active={morePopover ? "true" : "false"}
             title="更多 / 编辑侧栏"
-            className="org-nav-btn org-nav-muted w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+            className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <MoreHorizontal className="w-4 h-4" />
+            <MoreHorizontal className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Bottom: Active CLI / Model Icon (above Settings) + Settings Icon (pixel-locked to expanded footer) */}
-        <div className="w-full py-1.5 border-t flex flex-col items-center gap-0.5 shrink-0">
+        {/* Bottom: Active CLI / Model Icon (above Settings) + Settings Icon */}
+        <div className="w-full py-2 border-t flex flex-col items-center gap-1.5 shrink-0">
           <button
             ref={railModelBtnRef}
             type="button"
             onClick={handleToggleCollapsedModelBubble}
             data-active={modelBubblePos ? "true" : "false"}
             title={activeModelInfo.label}
-            className="org-nav-btn org-nav-muted w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+            className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
             {activeModelInfo.engine === "cli" ? (
-              <TerminalIcon className="w-4 h-4" />
+              <TerminalIcon className="w-5 h-5" />
             ) : (
-              <Cpu className="w-4 h-4" />
+              <Cpu className="w-5 h-5" />
             )}
           </button>
 
@@ -465,9 +491,9 @@ export function LeftSidebar({
             onClick={() => openTab({ id: "settings", kind: "settings", title: "设置" })}
             data-active={activePrimaryTabId === "settings" ? "true" : "false"}
             title="设置"
-            className="org-nav-btn org-nav-muted w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+            className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
           >
-            <Settings className="w-4 h-4" />
+            <Settings className="w-5 h-5" />
           </button>
         </div>
       </div>

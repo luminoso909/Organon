@@ -19,10 +19,16 @@ import {
 } from "lucide-react";
 import { apiFetch, streamSSE } from "@/api/client";
 import { AutoHeightIframe } from "@/components/common/AutoHeightIframe";
+import { ExportMenuButton } from "@/components/common/ExportMenuButton";
 import { ChapterGenerateModal } from "@/components/document/ChapterGenerateModal";
 import { MarkdownRenderer } from "@/components/document/MarkdownRenderer";
 import { GenerateQuestionsModal } from "@/components/problems/GenerateQuestionsModal";
 import { dispatchTerminalCLITask, isTerminalCLIMode } from "@/lib/activeModel";
+import {
+  formatChapterMarkdown,
+  triggerMarkdownDownload,
+  triggerPdfPrint,
+} from "@/lib/exportUtils";
 import { highlightCodeToHtml } from "@/lib/shikiHighlighter";
 import { alertAction, confirmAction } from "@/stores/confirmStore";
 import { useCourseStore } from "@/stores/courseStore";
@@ -154,7 +160,34 @@ function findQuoteRangeInElement(rootEl: HTMLElement, quoteText: string): Range 
     }
   }
 
-  // 4. Short prefix fallback
+  // 4. Formula-resilient prose-segment anchor match (handles KaTeX MathML/LaTeX in selections)
+  const proseSegments = trimmed
+    .split(/[\s$\\\n\r{}^_]+/)
+    .map((s) => s.replace(/[^\u4e00-\u9fffA-Za-z0-9，。、；：！？（）]/g, ""))
+    .filter((s) => s.length >= 4);
+
+  if (proseSegments.length > 0) {
+    let firstHit = -1;
+    let firstLen = 0;
+    let lastEnd = -1;
+    for (const seg of proseSegments) {
+      const searchFrom = firstHit >= 0 ? firstHit : 0;
+      const idx = compactText.indexOf(seg, searchFrom);
+      if (idx < 0) continue;
+      if (firstHit < 0) {
+        firstHit = idx;
+        firstLen = seg.length;
+        lastEnd = idx + seg.length;
+      } else if (idx + seg.length - firstHit <= Math.max(compactQuote.length * 2.5, 420)) {
+        lastEnd = Math.max(lastEnd, idx + seg.length);
+      }
+    }
+    if (firstHit >= 0) {
+      return buildRange(compactMap, firstHit, Math.max(firstHit + firstLen, lastEnd));
+    }
+  }
+
+  // 5. Short prefix fallback
   const prefixLen = Math.min(14, compactQuote.length);
   if (prefixLen >= 4) {
     const prefixIdx = compactText.indexOf(compactQuote.slice(0, prefixLen));
@@ -503,7 +536,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
             setQuoteFlashOverlay((cur) =>
               cur && cur.nonce === highlightedBlock.nonce ? null : cur
             );
-          }, 2350);
+          }, 3400);
         } else {
           scrollToBlock(highlightedBlock.blockId);
         }
@@ -1134,6 +1167,20 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                       </span>
                     )}
                   </button>
+
+                  <ExportMenuButton
+                    onExportMarkdown={() => {
+                      const md = formatChapterMarkdown(detail);
+                      triggerMarkdownDownload(
+                        `Ch${detail.chapter_number}-${detail.title}.md`,
+                        md
+                      );
+                    }}
+                    onExportPdf={() => {
+                      const md = formatChapterMarkdown(detail);
+                      triggerPdfPrint(`第 ${detail.chapter_number} 章 · ${detail.title}`, md);
+                    }}
+                  />
 
                   <button
                     type="button"
@@ -1901,6 +1948,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
         chapterNumber={detail.chapter_number}
         chapterTitle={detail.title}
         isRegenerate={blocksToRender.length > 0}
+        recommendedBlockTypes={detail.recommended_block_types}
         onClose={() => setGenerateModalOpen(false)}
         onConfirm={handleConfirmGenerateChapter}
       />

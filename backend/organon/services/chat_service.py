@@ -45,7 +45,8 @@ class ChatService:
                 query=last_user,
                 embedding_cfg=settings.models.embedding,
                 category_ids=cat_ids,
-                top_k=4,
+                top_k=settings.rag.chat_top_k,
+                enable_doc_diversity=settings.rag.enable_doc_diversity,
             )
 
         ref_lines = []
@@ -64,7 +65,7 @@ class ChatService:
         ]
 
         sys_prompt = (
-            "你是 Organon 工作台右侧的精准伴读助手，擅长数学推导、论文精读与直觉拆解。\n"
+            "你是 Organon 工作台右侧的精准伴读助手，擅长全学科精读、机制剖析与直觉拆解。\n"
             "回答要求：\n"
             "1. 简洁直击核心，行内公式用 $...$，独立公式用 $$...$$；\n"
             "2. 当你回指用户引用的正文片段时，在合适处插入可点击反向定位锚点，"

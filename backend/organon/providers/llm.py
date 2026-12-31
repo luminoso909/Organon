@@ -25,7 +25,7 @@ from organon.models.settings import APIProviderConfig, AppSettings
 
 logger = logging.getLogger(__name__)
 
-TaskRole = Literal["chat", "outline", "chapter"]
+TaskRole = Literal["chat", "outline", "chapter", "practice"]
 
 
 @dataclass
@@ -35,10 +35,30 @@ class LLMMessage:
 
 
 class BaseLLMProvider:
+    context_length: int = 128000
+
     async def complete(
         self, messages: list[LLMMessage], temperature: float = 0.3
     ) -> str:  # pragma: no cover - abstract
         raise NotImplementedError
+
+    async def complete_multimodal(
+        self,
+        system_prompt: str,
+        user_text: str,
+        image_data_urls: list[str],
+        temperature: float = 0.2,
+    ) -> str:
+        """Default fallback when a provider does not natively support image inputs."""
+        if not image_data_urls:
+            return await self.complete(
+                [LLMMessage("system", system_prompt), LLMMessage("user", user_text)],
+                temperature=temperature,
+            )
+        raise RuntimeError(
+            "当前练习题模型为命令行 CLI 或不支持图像输入，请在「设置 → 模型 → 练习题模型」"
+            "选择支持视觉的 Direct API 模型后再进行图片识别。"
+        )
 
     async def stream(
         self, messages: list[LLMMessage], temperature: float = 0.4
@@ -53,6 +73,7 @@ class DirectAPIProvider(BaseLLMProvider):
     def __init__(self, config: APIProviderConfig, model: str) -> None:
         self.config = config
         self.model = model
+        self.context_length = max(2048, int(getattr(config, "context_length", 128000) or 128000))
         direct_key = config.api_key.strip() if config.api_key else ""
         env_key = get_env_secret(config.api_key_env) if config.api_key_env else None
         api_key = direct_key or env_key or ("ollama" if config.kind == "ollama" else None)
@@ -67,10 +88,57 @@ class DirectAPIProvider(BaseLLMProvider):
             timeout=120.0,
         )
 
+    def _trim_messages(self, messages: list[LLMMessage]) -> list[dict[str, str]]:
+        """Trim middle history messages when total prompt size exceeds configured context_length."""
+        max_chars = max(4000, int(self.context_length * 0.75 * 2.2))
+        total = sum(len(m.content) for m in messages)
+        if total <= max_chars or len(messages) <= 2:
+            return [{"role": m.role, "content": m.content} for m in messages]
+
+        system_msgs = [m for m in messages if m.role == "system"]
+        non_system = [m for m in messages if m.role != "system"]
+        if not non_system:
+            return [{"role": m.role, "content": m.content} for m in messages]
+
+        kept_tail: list[LLMMessage] = [non_system[-1]]
+        budget = max_chars - sum(len(m.content) for m in system_msgs) - len(non_system[-1].content)
+        for m in reversed(non_system[:-1]):
+            if budget - len(m.content) < 0:
+                break
+            kept_tail.append(m)
+            budget -= len(m.content)
+        kept_tail.reverse()
+        return [{"role": m.role, "content": m.content} for m in [*system_msgs, *kept_tail]]
+
     async def complete(self, messages: list[LLMMessage], temperature: float = 0.3) -> str:
         resp = await self._client.chat.completions.create(
             model=self.model,
-            messages=[{"role": m.role, "content": m.content} for m in messages],
+            messages=self._trim_messages(messages),
+            temperature=temperature,
+        )
+        return resp.choices[0].message.content or ""
+
+    async def complete_multimodal(
+        self,
+        system_prompt: str,
+        user_text: str,
+        image_data_urls: list[str],
+        temperature: float = 0.2,
+    ) -> str:
+        if not image_data_urls:
+            return await self.complete(
+                [LLMMessage("system", system_prompt), LLMMessage("user", user_text)],
+                temperature=temperature,
+            )
+        user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+        for url in image_data_urls:
+            user_parts.append({"type": "image_url", "image_url": {"url": url}})
+        resp = await self._client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_parts},
+            ],
             temperature=temperature,
         )
         return resp.choices[0].message.content or ""
@@ -80,7 +148,7 @@ class DirectAPIProvider(BaseLLMProvider):
     ) -> AsyncIterator[str]:
         stream = await self._client.chat.completions.create(
             model=self.model,
-            messages=[{"role": m.role, "content": m.content} for m in messages],
+            messages=self._trim_messages(messages),
             temperature=temperature,
             stream=True,
         )
@@ -384,18 +452,33 @@ def _build_cli_provider(
 def resolve_llm_provider(settings: AppSettings, role: TaskRole) -> BaseLLMProvider:
     bindings = settings.models.bindings
 
-    # 1. Unified Active Model Mode (default)
-    if not bindings.use_role_overrides:
+    # Practice role: dedicated Practice Model (Feynman questioning & exercise grading/evaluation)
+    if role == "practice":
+        if bindings.practice_override_api:
+            cfg = _find_provider(settings, bindings.practice_provider_id)
+            return DirectAPIProvider(cfg, model=bindings.practice_model)
         if bindings.active_engine == "cli":
-            if role == "chat" and bindings.chat_override_api:
+            if bindings.chat_override_api:
                 cfg = _find_provider(settings, bindings.chat_provider_id)
                 return DirectAPIProvider(cfg, model=bindings.chat_model)
+            return _build_cli_provider(settings, bindings.active_cli, fallback=None)
+        cfg = _find_provider(settings, bindings.active_provider_id)
+        return DirectAPIProvider(cfg, model=bindings.active_model)
+
+    # Chat role: dedicated Chat Model when enabled (works regardless of whether main is API or CLI)
+    if role == "chat" and bindings.chat_override_api:
+        cfg = _find_provider(settings, bindings.chat_provider_id)
+        return DirectAPIProvider(cfg, model=bindings.chat_model)
+
+    # 1. Unified Main Model Mode (default)
+    if not bindings.use_role_overrides:
+        if bindings.active_engine == "cli":
             return _build_cli_provider(settings, bindings.active_cli, fallback=None)
 
         cfg = _find_provider(settings, bindings.active_provider_id)
         return DirectAPIProvider(cfg, model=bindings.active_model)
 
-    # 2. Advanced Per-Role Overrides Mode
+    # 2. Legacy Per-Role Overrides Mode
     if role == "outline":
         provider_id, model = bindings.outline_provider_id, bindings.outline_model
     elif role == "chapter":

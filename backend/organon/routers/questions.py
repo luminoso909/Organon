@@ -5,20 +5,30 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from organon.routers.settings import load_settings
-from organon.services.question_service import QuestionService
+from organon.services.question_service import QuestionService, normalize_question_type
 
 router = APIRouter(prefix="/api", tags=["questions"])
 
 DifficultyLiteral = Literal["easy", "medium", "hard", "expert"]
 QuestionTypeLiteral = Literal[
-    "choice", "problem", "short_answer", "essay", "interactive", "creative"
+    "choice",
+    "calculation",
+    "short_answer",
+    "essay",
+    "interactive",
+    "code",
+    "proof",
+    "feynman",
+    "synthesis",
+    "problem",
+    "creative",
 ]
 QuestionStatusLiteral = Literal["todo", "mastered", "wrong"]
 
@@ -28,9 +38,25 @@ class GenerateQuestionsRequest(BaseModel):
     difficulty: DifficultyLiteral = "medium"
     count: int = Field(default=10, ge=1, le=30)
     question_types: list[QuestionTypeLiteral] = Field(
-        default_factory=lambda: ["choice", "problem", "short_answer"]
+        default_factory=lambda: ["choice", "calculation", "short_answer"]
     )
     replace_round_number: int | None = Field(default=None, ge=1)
+
+
+class PracticeSaveRequest(BaseModel):
+    user_answer: str | None = None
+    choice_selected: list[str] | None = None
+    choice_checked: bool | None = None
+    choice_sub_index: int | None = Field(default=None, ge=0)
+
+
+class PracticeEvaluateRequest(BaseModel):
+    user_answer: str = ""
+
+
+class FeynmanTurnRequest(BaseModel):
+    explanation: str = ""
+    reset: bool = False
 
 
 class QuestionPatchRequest(BaseModel):
@@ -193,7 +219,11 @@ async def patch_question(
         idea_md=payload.idea_md,
         title=payload.title,
         difficulty=payload.difficulty,
-        question_type=payload.question_type,
+        question_type=(
+            normalize_question_type(payload.question_type)
+            if payload.question_type is not None
+            else None
+        ),
         knowledge_points=payload.knowledge_points,
         stem_md=payload.stem_md,
         answer_md=payload.answer_md,
@@ -216,7 +246,11 @@ async def regenerate_single_question(
             settings=settings,
             instruction=payload.instruction,
             difficulty=payload.difficulty,
-            question_type=payload.question_type,
+            question_type=(
+                normalize_question_type(payload.question_type)
+                if payload.question_type is not None
+                else None
+            ),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -232,3 +266,96 @@ async def delete_question(question_id: str, request: Request) -> dict[str, Any]:
     if result is None:
         raise HTTPException(status_code=404, detail="Question not found")
     return result
+
+
+@router.post("/questions/{question_id}/practice/save")
+async def save_practice_answer(
+    question_id: str, payload: PracticeSaveRequest, request: Request
+) -> dict[str, Any]:
+    svc: QuestionService = request.app.state.question_service
+    updated = svc.save_practice_state(
+        question_id,
+        user_answer=payload.user_answer,
+        choice_selected=payload.choice_selected,
+        choice_checked=payload.choice_checked,
+        choice_sub_index=payload.choice_sub_index,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return updated
+
+
+@router.post("/questions/{question_id}/practice/evaluate")
+async def evaluate_practice_answer(
+    question_id: str, payload: PracticeEvaluateRequest, request: Request
+) -> dict[str, Any]:
+    svc: QuestionService = request.app.state.question_service
+    settings = load_settings(request.app.state.db)
+    try:
+        updated = await svc.evaluate_practice_answer(
+            question_id, settings=settings, user_answer=payload.user_answer
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return updated
+
+
+@router.post("/questions/{question_id}/practice/feynman")
+async def submit_feynman_turn(
+    question_id: str, payload: FeynmanTurnRequest, request: Request
+) -> dict[str, Any]:
+    svc: QuestionService = request.app.state.question_service
+    settings = load_settings(request.app.state.db)
+    try:
+        updated = await svc.submit_feynman_turn(
+            question_id,
+            settings=settings,
+            explanation=payload.explanation,
+            reset=payload.reset,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return updated
+
+
+@router.post("/questions/{question_id}/practice/proof-image")
+async def upload_proof_image(
+    question_id: str,
+    request: Request,
+    file: Annotated[UploadFile, File(...)],
+) -> dict[str, Any]:
+    svc: QuestionService = request.app.state.question_service
+    raw = await file.read()
+    try:
+        updated = svc.upload_proof_image(question_id, file.filename or "proof.png", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return updated
+
+
+@router.get("/questions/{question_id}/practice/proof-image/{filename}")
+async def get_proof_image(
+    question_id: str, filename: str, request: Request
+) -> FileResponse:
+    svc: QuestionService = request.app.state.question_service
+    path = svc.get_proof_image_path(question_id, filename)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Proof image not found")
+    return FileResponse(path)
+
+
+@router.delete("/questions/{question_id}/practice/proof-image/{filename}")
+async def delete_proof_image(
+    question_id: str, filename: str, request: Request
+) -> dict[str, Any]:
+    svc: QuestionService = request.app.state.question_service
+    updated = svc.delete_proof_image(question_id, filename)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Question not found")
+    return updated

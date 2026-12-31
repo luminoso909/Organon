@@ -4,6 +4,7 @@ import {
   FileCode2,
   Lightbulb,
   MessageSquare,
+  NotebookPen,
   PanelRightClose,
   Terminal as TerminalIcon,
   X,
@@ -22,9 +23,10 @@ const PANEL_META: Record<
 > = {
   chat: { label: "Chat", closable: false, Icon: MessageSquare },
   terminal: { label: "Terminal", closable: false, Icon: TerminalIcon },
+  annotations: { label: "批注", closable: false, Icon: NotebookPen },
   "question-idea": { label: "题目想法", closable: true, Icon: Lightbulb },
   "question-answer": { label: "题目答案", closable: true, Icon: CheckCircle2 },
-  "question-interactive": { label: "交互作答", closable: true, Icon: FileCode2 },
+  "question-interactive": { label: "作答区", closable: true, Icon: FileCode2 },
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -34,6 +36,7 @@ function clamp(v: number, min: number, max: number): number {
 interface RightDockProps {
   chatPanel: React.ReactNode;
   terminalPanel: React.ReactNode;
+  annotationsPanel: React.ReactNode;
   questionIdeaPanel: React.ReactNode;
   questionAnswerPanel: React.ReactNode;
   questionInteractivePanel: React.ReactNode;
@@ -50,6 +53,7 @@ interface RightDockProps {
 export function RightDock({
   chatPanel,
   terminalPanel,
+  annotationsPanel,
   questionIdeaPanel,
   questionAnswerPanel,
   questionInteractivePanel,
@@ -100,6 +104,7 @@ export function RightDock({
       if (
         raw === "chat" ||
         raw === "terminal" ||
+        raw === "annotations" ||
         raw === "question-idea" ||
         raw === "question-answer" ||
         raw === "question-interactive"
@@ -385,6 +390,7 @@ export function RightDock({
 
   const chatProps = getPanelContainerProps("chat");
   const termProps = getPanelContainerProps("terminal");
+  const annoProps = getPanelContainerProps("annotations");
   const ideaProps = getPanelContainerProps("question-idea");
   const ansProps = getPanelContainerProps("question-answer");
   const interProps = getPanelContainerProps("question-interactive");
@@ -444,6 +450,15 @@ export function RightDock({
         className="w-full flex-col overflow-hidden"
       >
         {terminalPanel}
+      </div>
+
+      <div
+        key="dock-annotations"
+        ref={annoProps.ref}
+        style={annoProps.style}
+        className="w-full flex-col overflow-hidden"
+      >
+        {annotationsPanel}
       </div>
 
       {/* Optionally Docked Question Idea / Answer Panels */}

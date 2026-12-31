@@ -15,16 +15,22 @@ import signal
 import struct
 import subprocess
 import termios
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from organon.models.settings import TerminalShortcut
 from organon.providers.llm import LLMMessage, extract_json_payload, resolve_llm_provider
-from organon.routers.settings import load_settings
+from organon.routers.settings import (
+    default_general_from_config,
+    load_settings,
+    save_settings,
+)
 
 router = APIRouter(tags=["terminal"])
 
@@ -267,6 +273,134 @@ async def test_terminal_shortcut(
     return await asyncio.to_thread(_probe_command_sync, payload.command, cwd)
 
 
+@router.post("/api/terminal/shortcuts/generate-from-cli")
+async def generate_terminal_shortcuts_from_cli(request: Request) -> dict[str, Any]:
+    """Generate terminal shortcut entries from registered CLI agents (AI-assisted with fallback)."""
+    db = request.app.state.db
+    default_gen = default_general_from_config(request.app.state.config)
+    settings = load_settings(db, default_general=default_gen)
+    agents = list(settings.models.registered_cli_agents or [])
+    if not agents:
+        raise HTTPException(
+            status_code=400,
+            detail="「模型」中暂无已注册的本机 CLI，请先前往「设置 → 模型」扫描或注册 CLI。",
+        )
+
+    existing_shortcuts = list(settings.models.terminal_shortcuts or [])
+    existing_cmds = {s.command.strip().lower() for s in existing_shortcuts if s.command.strip()}
+    pending_agents = [a for a in agents if a.command.strip().lower() not in existing_cmds]
+    if not pending_agents:
+        return {
+            "added_count": 0,
+            "used_ai": False,
+            "shortcuts": [s.model_dump() for s in existing_shortcuts],
+            "message": "已注册的 CLI 均已有对应的终端快捷命令，无需重复生成。",
+        }
+
+    agent_specs = [
+        {
+            "id": a.id,
+            "name": a.name,
+            "command": a.command,
+            "version": a.version,
+            "path": a.path,
+            "invocation_style": a.invocation_style,
+        }
+        for a in pending_agents
+    ]
+
+    ai_items: list[dict[str, str]] = []
+    used_ai = False
+    sys_prompt = (
+        "你是命令行与 AI CLI 工具配置助手。请根据用户已注册的本机 CLI 列表，"
+        "为每个 CLI 生成一条简洁的终端交互快捷命令条目（用于在右侧交互终端一键启动该 CLI）。\n"
+        "规则：\n"
+        "1. label 保持极简（3~10 字符，如 agy / claude / codex / gemini），方便显示在终端顶栏；\n"
+        "2. command 必须是可以直接在交互终端执行的启动命令"
+        "（通常直接是该 CLI 命令名，不要附带 -p 等非交互参数）；\n"
+        "3. notes 用一句话简明说明用途或版本。\n"
+        "严格只返回 JSON 数组：\n"
+        '[{"label": "codex", "command": "codex", "notes": "OpenAI Codex CLI 交互终端"}]'
+    )
+    try:
+        llm = resolve_llm_provider(settings, role="chat")
+        raw = await llm.complete(
+            [
+                LLMMessage("system", sys_prompt),
+                LLMMessage("user", json.dumps(agent_specs, ensure_ascii=False)),
+            ],
+            temperature=0.1,
+        )
+        parsed = extract_json_payload(raw)
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    continue
+                cmd = str(entry.get("command") or "").strip()
+                lbl = str(entry.get("label") or cmd).strip()[:24]
+                notes = str(entry.get("notes") or "").strip()[:120]
+                if cmd and cmd.lower() not in existing_cmds:
+                    ai_items.append({"label": lbl, "command": cmd, "notes": notes})
+            if ai_items:
+                used_ai = True
+    except Exception:
+        ai_items = []
+
+    # Ensure every pending registered CLI is covered even if AI omitted one or was unavailable
+    covered_cmds = {item["command"].strip().lower() for item in ai_items}
+    for a in pending_agents:
+        cmd = a.command.strip()
+        if not cmd or cmd.lower() in covered_cmds or cmd.lower() in existing_cmds:
+            continue
+        ver_suffix = f"（{a.version}）" if a.version else ""
+        ai_items.append(
+            {
+                "label": cmd[:24],
+                "command": cmd,
+                "notes": f"{a.name}{ver_suffix}"[:120],
+            }
+        )
+        covered_cmds.add(cmd.lower())
+
+    cwd = resolve_terminal_root(request.app)
+    probes = await asyncio.gather(
+        *(asyncio.to_thread(_probe_command_sync, item["command"], cwd) for item in ai_items)
+    )
+
+    new_shortcuts: list[TerminalShortcut] = []
+    for item, probe in zip(ai_items, probes, strict=False):
+        ok = bool(probe.get("ok"))
+        new_shortcuts.append(
+            TerminalShortcut(
+                id=f"term-{uuid.uuid4().hex[:8]}",
+                label=item["label"],
+                command=item["command"],
+                notes=item["notes"],
+                verified=ok,
+                last_test_ok=ok,
+                last_test_output=str(probe.get("diagnosis") or probe.get("probe_output") or ""),
+            )
+        )
+
+    latest = load_settings(db, default_general=default_gen)
+    latest_existing = list(latest.models.terminal_shortcuts or [])
+    latest_cmds = {s.command.strip().lower() for s in latest_existing if s.command.strip()}
+    actually_added = [s for s in new_shortcuts if s.command.strip().lower() not in latest_cmds]
+    latest.models.terminal_shortcuts = [*latest_existing, *actually_added]
+    save_settings(db, latest)
+
+    return {
+        "added_count": len(actually_added),
+        "used_ai": used_ai,
+        "shortcuts": [s.model_dump() for s in latest.models.terminal_shortcuts],
+        "message": (
+            f"已根据「模型」中已注册的 CLI 自动生成 {len(actually_added)} 条终端快捷命令。"
+            if actually_added
+            else "已注册的 CLI 均已有对应的终端快捷命令。"
+        ),
+    }
+
+
 @router.post("/api/terminal/shortcuts/ai-assist")
 async def ai_assist_terminal_shortcut(
     payload: TerminalShortcutAssistRequest, request: Request
@@ -504,8 +638,8 @@ async def ws_terminal(
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGHUP)
-                except ProcessLookupError:
-                    pass
+                except (ProcessLookupError, PermissionError):
+                    proc.terminate()
                 try:
                     await asyncio.to_thread(proc.wait, timeout=1.5)
                 except subprocess.TimeoutExpired:

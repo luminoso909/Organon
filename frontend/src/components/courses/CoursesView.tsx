@@ -1,13 +1,19 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   FolderOpen,
   GraduationCap,
+  Loader2,
   Plus,
   RefreshCw,
   Search,
+  Trash2,
 } from "lucide-react";
+import { apiFetch } from "@/api/client";
+import { confirmAction } from "@/stores/confirmStore";
 import { useCourseStore } from "@/stores/courseStore";
-import type { Course, CourseDifficulty } from "@/types/api";
+import type { ArchivedCourseItem, Course, CourseDifficulty } from "@/types/api";
 
 const DIFFICULTY_TEXT: Record<CourseDifficulty, string> = {
   beginner: "入门",
@@ -34,6 +40,61 @@ export function CoursesView({
   const [selectedDifficulty, setSelectedDifficulty] = useState<CourseDifficulty | "all">("all");
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [archives, setArchives] = useState<ArchivedCourseItem[]>([]);
+  const [restoringFile, setRestoringFile] = useState<string | null>(null);
+
+  const loadArchives = useCallback(async () => {
+    try {
+      const list = await apiFetch<ArchivedCourseItem[]>("/api/courses/archives");
+      setArchives(list);
+    } catch {
+      // Ignore archive probe errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadArchives();
+  }, [loadArchives, courses.length]);
+
+  const handleRestoreArchive = async (item: ArchivedCourseItem) => {
+    setRestoringFile(item.filename);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/courses/archives/${encodeURIComponent(item.filename)}/restore`, {
+        method: "POST",
+      });
+      await Promise.all([
+        useCourseStore.getState().loadCourses(),
+        useCourseStore.getState().loadQuestions(),
+        loadArchives(),
+      ]);
+      setNotice({ ok: true, text: `已从归档包解压还原「${item.title}」` });
+    } catch (err) {
+      setNotice({ ok: false, text: String(err) });
+    } finally {
+      setRestoringFile(null);
+    }
+  };
+
+  const handleDeleteArchive = async (item: ArchivedCourseItem) => {
+    const ok = await confirmAction({
+      title: `永久删除归档「${item.title}」`,
+      description: `确认永久删除压缩包 ${item.filename}？删除后无法恢复。`,
+      confirmLabel: "永久删除",
+      danger: true,
+    });
+    if (!ok) return;
+    setNotice(null);
+    try {
+      await apiFetch(`/api/courses/archives/${encodeURIComponent(item.filename)}`, {
+        method: "DELETE",
+      });
+      await loadArchives();
+      setNotice({ ok: true, text: `已删除归档压缩包「${item.title}」` });
+    } catch (err) {
+      setNotice({ ok: false, text: String(err) });
+    }
+  };
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -108,14 +169,14 @@ export function CoursesView({
             <button
               type="button"
               onClick={onCreateCourseClick}
-              className="px-3.5 py-1.5 rounded-lg text-sm font-medium flex items-center gap-1.5 cursor-pointer transition-opacity hover:opacity-90"
+              title="新建课程"
+              className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-90"
               style={{
                 background: "var(--org-accent)",
                 color: "var(--org-accent-fg)",
               }}
             >
               <Plus className="w-4 h-4" />
-              新建课程
             </button>
             <button
               type="button"
@@ -345,6 +406,78 @@ export function CoursesView({
               );
             })}
           </div>
+        )}
+
+        {/* Archived Projects (.zip bundles in archives/) — always expanded, compact single-row strip */}
+        {archives.length > 0 && (
+          <section
+            className="rounded-xl border overflow-hidden"
+            style={{ background: "var(--org-surface)" }}
+          >
+            <div
+              className="px-4 py-2 border-b flex items-center justify-between gap-2 text-xs font-semibold"
+              style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Archive className="w-3.5 h-3.5" />
+                <span>已归档 ({archives.length})</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void openLocalFolder("archives_root")}
+                title="打开归档目录"
+                className="p-1 rounded hover:bg-[var(--org-hover)] cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="divide-y">
+              {archives.map((item) => (
+                <div
+                  key={item.filename}
+                  className="px-4 py-2 flex items-center justify-between gap-3 text-xs hover:bg-[var(--org-hover)] transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <Archive className="w-3.5 h-3.5 shrink-0 opacity-60" />
+                    <span className="font-medium truncate">{item.title}</span>
+                    <span className="shrink-0" style={{ color: "var(--org-muted)" }}>
+                      {item.chapter_count} 章 · {item.question_count} 题 ·{" "}
+                      {(item.size_bytes / 1024).toFixed(1)} KB
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={restoringFile === item.filename}
+                      onClick={() => void handleRestoreArchive(item)}
+                      title="解压还原"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
+                      style={{ background: "var(--org-surface)" }}
+                    >
+                      {restoringFile === item.filename ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ArchiveRestore
+                          className="w-3 h-3"
+                          style={{ color: "var(--org-accent)" }}
+                        />
+                      )}
+                      <span>还原</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteArchive(item)}
+                      title="永久删除归档"
+                      className="p-1 rounded-lg cursor-pointer opacity-60 hover:opacity-100 hover:text-red-600"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
         )}
       </div>
     </div>

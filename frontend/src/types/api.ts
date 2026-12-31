@@ -2,8 +2,37 @@ export interface GeneralSettings {
   data_root?: string;
   courses_dir: string;
   kb_dir: string;
-  questions_dir: string;
   library_dir?: string;
+  questions_dir: string;
+  notes_dir?: string;
+  private_dir?: string;
+  archives_dir?: string;
+  onboarding_completed?: boolean;
+}
+
+export interface ArchivedCourseItem {
+  filename: string;
+  size_bytes: number;
+  course_id: string;
+  slug: string;
+  title: string;
+  brief: string;
+  difficulty: string;
+  tags: string[];
+  chapter_count: number;
+  question_count: number;
+  archived_at: string;
+}
+
+export interface RAGSettings {
+  top_k: number;
+  chapter_top_k: number;
+  question_top_k: number;
+  chat_top_k: number;
+  auto_refresh_before_generation: boolean;
+  enable_doc_diversity: boolean;
+  mineru_enabled: boolean;
+  mineru_command: string;
 }
 
 export interface ProfileSettings {
@@ -46,6 +75,7 @@ export interface APIProviderConfig {
   base_url: string;
   api_key_env: string;
   models: string[];
+  context_length?: number;
   enabled: boolean;
 }
 
@@ -85,6 +115,12 @@ export interface TaskModelBindings {
 
   chat_provider_id: string;
   chat_model: string;
+  practice_override_api?: boolean;
+  practice_provider_id?: string;
+  practice_model?: string;
+  pet_enabled?: boolean;
+  pet_provider_id?: string;
+  pet_model?: string;
   outline_provider_id: string;
   outline_model: string;
   chapter_provider_id: string;
@@ -123,6 +159,7 @@ export interface AppSettings {
   profile: ProfileSettings;
   appearance: AppearanceSettings;
   models: ModelsSettings;
+  rag?: RAGSettings;
 }
 
 export interface CLIStatusItem {
@@ -145,6 +182,7 @@ export interface SettingsResponse {
   cli_agents: CLIStatusItem[];
   provider_status: ProviderRuntimeStatus[];
   vec_available: boolean;
+  mineru_available?: boolean;
 }
 
 export interface AboutResponse {
@@ -282,6 +320,7 @@ export interface ChapterQuizPreset {
 
 export interface ChapterDetail extends ChapterSummary {
   quiz_preset?: ChapterQuizPreset;
+  recommended_block_types?: BlockType[];
   blocks: ChapterBlock[];
 }
 
@@ -349,11 +388,82 @@ export interface ChatMessage {
 export type QuestionDifficulty = "easy" | "medium" | "hard" | "expert";
 export type QuestionType =
   | "choice"
-  | "problem"
+  | "calculation"
   | "short_answer"
   | "essay"
   | "interactive"
+  | "code"
+  | "proof"
+  | "feynman"
+  | "synthesis"
+  | "problem"
   | "creative";
+
+export interface ChoiceOption {
+  key: string;
+  text: string;
+}
+
+export interface ChoiceSubQuestion {
+  index: number;
+  options: ChoiceOption[];
+  correct_options: string[];
+  multi?: boolean;
+}
+
+export interface ChoiceData {
+  options: ChoiceOption[];
+  correct_options: string[];
+  multi?: boolean;
+  sub_questions?: ChoiceSubQuestion[];
+}
+
+export interface ProofImageEntry {
+  filename: string;
+  ocr_latex: string;
+  uploaded_at: string;
+}
+
+export interface PracticeAIFeedback {
+  mode: "score" | "soft" | "essay";
+  score?: number;
+  max_score?: number;
+  is_correct?: boolean;
+  summary: string;
+  matched_points?: string[];
+  missing_points?: string[];
+  strengths?: string[];
+  weaknesses?: string[];
+  updated_at: string;
+}
+
+export interface FeynmanTurn {
+  round: number;
+  user_explanation: string;
+  ai_score: number;
+  ai_feedback: string;
+  ai_followup: string;
+  completed: boolean;
+  created_at: string;
+}
+
+export interface ChoiceSubAnswer {
+  selected?: string[];
+  checked?: boolean;
+  correct?: boolean | null;
+}
+
+export interface QuestionPracticeState {
+  user_answer?: string;
+  choice_selected?: string[];
+  choice_checked?: boolean;
+  choice_correct?: boolean;
+  choice_sub_answers?: Record<string, ChoiceSubAnswer>;
+  proof_images?: ProofImageEntry[];
+  ai_feedback?: PracticeAIFeedback;
+  feynman_turns?: FeynmanTurn[];
+  updated_at?: string;
+}
 
 export interface ChapterRoundSummary {
   round_number: number;

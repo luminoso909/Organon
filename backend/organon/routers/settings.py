@@ -400,11 +400,15 @@ def load_settings(
         row = conn.execute(
             "SELECT value_json FROM app_settings WHERE key = ?", (SETTINGS_KEY,)
         ).fetchone()
-    settings = (
-        AppSettings()
-        if row is None
-        else AppSettings.model_validate(json.loads(row["value_json"]))
-    )
+    raw_dict = json.loads(row["value_json"]) if row is not None else None
+    settings = AppSettings() if raw_dict is None else AppSettings.model_validate(raw_dict)
+    # Existing users upgrading from earlier versions without `onboarding_completed` key
+    # should not be blocked by the first-launch wizard.
+    if (
+        raw_dict is not None
+        and "onboarding_completed" not in (raw_dict.get("general") or {})
+    ):
+        settings.general.onboarding_completed = True
     if default_general is not None:
         if not settings.general.data_root.strip():
             settings.general.data_root = default_general.data_root
@@ -433,6 +437,24 @@ def load_settings(
                 if settings.general.data_root.strip()
                 else default_general.library_dir
             )
+        if not settings.general.notes_dir.strip():
+            settings.general.notes_dir = (
+                str(root_base / "notes")
+                if settings.general.data_root.strip()
+                else default_general.notes_dir
+            )
+        if not settings.general.private_dir.strip():
+            settings.general.private_dir = (
+                str(root_base / "private")
+                if settings.general.data_root.strip()
+                else default_general.private_dir
+            )
+        if not settings.general.archives_dir.strip():
+            settings.general.archives_dir = (
+                str(root_base / "archives")
+                if settings.general.data_root.strip()
+                else default_general.archives_dir
+            )
     secrets = load_provider_secrets(db) if with_secrets else {}
     for provider in settings.models.providers:
         provider.api_key = secrets.get(provider.id, "")
@@ -444,9 +466,17 @@ def default_general_from_config(cfg: object) -> GeneralSettings:
         data_root=str(getattr(cfg, "data_dir", "")),
         courses_dir=str(getattr(cfg, "courses_dir", "")),
         kb_dir=str(getattr(cfg, "kb_dir", "")),
-        questions_dir=str(getattr(cfg, "questions_dir", "")),
         library_dir=str(getattr(cfg, "library_dir", "")),
+        questions_dir=str(getattr(cfg, "questions_dir", "")),
+        notes_dir=str(getattr(cfg, "notes_dir", "")),
+        private_dir=str(getattr(cfg, "private_dir", "")),
+        archives_dir=str(getattr(cfg, "archives_dir", "")),
     )
+
+
+def detect_mineru_available(command: str = "mineru") -> bool:
+    cmd = (command or "mineru").strip() or "mineru"
+    return _resolve_binary_in_shell(cmd) is not None
 
 
 def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
@@ -460,13 +490,19 @@ def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
         general.data_root,
         general.courses_dir,
         general.kb_dir,
-        general.questions_dir,
         general.library_dir,
+        general.questions_dir,
+        general.notes_dir,
+        general.private_dir,
+        general.archives_dir,
     ):
         if value.strip():
             Path(value).expanduser().resolve().mkdir(parents=True, exist_ok=True)
     if general.data_root.strip():
-        cfg.data_dir = Path(general.data_root).expanduser().resolve()
+        root = Path(general.data_root).expanduser().resolve()
+        cfg.data_dir = root
+        cfg.profile_dir = root / "profile"
+        cfg.profile_dir.mkdir(parents=True, exist_ok=True)
     if general.courses_dir.strip():
         c_dir = Path(general.courses_dir).expanduser().resolve()
         cfg.courses_dir = c_dir
@@ -485,6 +521,15 @@ def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
         cfg.library_dir = l_dir
         if hasattr(state, "library_service"):
             state.library_service.library_dir = l_dir
+    if general.notes_dir.strip():
+        n_dir = Path(general.notes_dir).expanduser().resolve()
+        cfg.notes_dir = n_dir
+    if general.private_dir.strip():
+        p_dir = Path(general.private_dir).expanduser().resolve()
+        cfg.private_dir = p_dir
+    if general.archives_dir.strip():
+        a_dir = Path(general.archives_dir).expanduser().resolve()
+        cfg.archives_dir = a_dir
 
 
 def save_settings(db: Database, settings: AppSettings) -> AppSettings:
@@ -556,6 +601,7 @@ async def get_settings(request: Request) -> SettingsResponse:
         cli_agents=detect_cli_agents(),
         provider_status=build_provider_status(settings),
         vec_available=db.vec_available,
+        mineru_available=detect_mineru_available(settings.rag.mineru_command),
     )
 
 
@@ -669,6 +715,7 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
                 ("profile", payload.profile),
                 ("appearance", payload.appearance),
                 ("models", payload.models),
+                ("rag", payload.rag),
             )
             if v is not None
         }
@@ -695,16 +742,32 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
                 .expanduser()
                 .resolve()
             ),
-            questions_dir=str(
-                Path(payload.general.questions_dir.strip() or (resolved_root / "questions"))
-                .expanduser()
-                .resolve()
-            ),
             library_dir=str(
                 Path(payload.general.library_dir.strip() or (resolved_root / "library"))
                 .expanduser()
                 .resolve()
             ),
+            questions_dir=str(
+                Path(payload.general.questions_dir.strip() or (resolved_root / "questions"))
+                .expanduser()
+                .resolve()
+            ),
+            notes_dir=str(
+                Path(payload.general.notes_dir.strip() or (resolved_root / "notes"))
+                .expanduser()
+                .resolve()
+            ),
+            private_dir=str(
+                Path(payload.general.private_dir.strip() or (resolved_root / "private"))
+                .expanduser()
+                .resolve()
+            ),
+            archives_dir=str(
+                Path(payload.general.archives_dir.strip() or (resolved_root / "archives"))
+                .expanduser()
+                .resolve()
+            ),
+            onboarding_completed=payload.general.onboarding_completed,
         )
         try:
             apply_general_paths_to_app(request.app, updated.general)

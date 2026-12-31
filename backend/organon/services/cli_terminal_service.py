@@ -156,16 +156,19 @@ class CLITerminalService:
         }
 
     async def _gather_rag(
-        self, course: dict[str, Any], query: str, settings: AppSettings, top_k: int = 8
+        self, course: dict[str, Any], query: str, settings: AppSettings, top_k: int | None = None
     ) -> str:
         cat_ids = course.get("mounted_category_ids", [])
         if not cat_ids:
             return "（当前课程未挂载知识库类别，请基于严谨的学科教材标准编写）"
+        if settings.rag.auto_refresh_before_generation:
+            self.kb.sync_for_generation()
         hits = await self.kb.search(
             query=query,
             embedding_cfg=settings.models.embedding,
             category_ids=cat_ids,
-            top_k=top_k,
+            top_k=top_k if top_k is not None else settings.rag.top_k,
+            enable_doc_diversity=settings.rag.enable_doc_diversity,
         )
         if not hits:
             return "（未检索到直接匹配的片段）"
@@ -247,18 +250,21 @@ class CLITerminalService:
         type_rules: list[str] = []
         if "markdown" in allowed_types:
             type_rules.append(
-                "   - `markdown`：严谨精讲、核心概念/推导（行内 `$...$`，独立 `$$...$$`）、"
-                "具体案例或非退化数值例子与反例；"
+                "   - `markdown`：按课程学科自适应编写精讲正文——理工/量化课含严谨推导"
+                "（行内 `$...$`，独立 `$$...$$`）与非退化实例；人文/社科/文学/历史/语言课"
+                "重文本细读、原著案例对照、理论脉络与反例质询，严禁硬造数值公式或矩阵；"
             )
         if "code" in allowed_types:
             type_rules.append(
-                "   - `code`：纯 Python/代码验证笔记（不要在 `content` 里包 Markdown 围栏）；"
+                "   - `code`：纯代码实现或验证块（不要在 `content` 里包 Markdown 围栏；"
+                "仅适用于编程/算法/计算类内容，非编程人文课严禁硬凑无意义脚本）；"
             )
         if "interactive" in allowed_types:
             type_rules.append(
                 "   - `interactive`（每章至多 1 个）：纯自包含 HTML5 文档"
-                "（`<!doctype html>` 到 `</html>`，"
-                "零外部 CDN，禁止夹杂 Markdown 说明），并同步写入\n"
+                "（`<!doctype html>` 到 `</html>`，零外部 CDN，禁止夹杂 Markdown 说明），"
+                "交互形态贴合学科（理工可用参数/几何实验，人文可用叙事弧线/脉络对比/概念图谱），"
+                "并同步写入\n"
                 f"     `{html_dir}/ch{ch_num:02d}_<block_id>.html`。"
             )
         allowed_summary = "、".join(f"`{t}`" for t in allowed_types)
@@ -287,8 +293,8 @@ class CLITerminalService:
      代码块含 `language`，交互块含 `html_filename`）。
 3. 同步填写 `quiz_preset`（严禁填题目方向）：
    - `difficulty`（`easy|medium|hard|expert`）、`count`（默认 `10`）、
-     `question_types`（从 `choice|problem|short_answer|essay|interactive|creative`
-     中选 2~4 项）、`rationale`。
+     `question_types`（从 `choice|calculation|short_answer|essay|interactive` /
+     `code|proof|feynman|synthesis` 中选 2~4 项）、`rationale`。
 4. 将完整 JSON 写入 `{ch_json}`（`status` 设为 `"ready"`），
    写盘后 Organon 会自动同步数据库并热刷新页面。
 """
@@ -321,7 +327,7 @@ class CLITerminalService:
 - 目标章节文件：`{ch_json}`
 - 目标块 ID：`{block_id}`（原标题：{target_blk["short_title"]}）
 - 目标块类型：`{target_type}`（`markdown | code | interactive`）
-- 用户重写指令：{instruction or "提升清晰度、数学严谨性与直觉示例质量"}
+- 用户重写指令：{instruction or "提升清晰度、学科严谨性与典型案例质量"}
 
 ## 执行要求
 1. 读取 `{ch_json}`，结合前序块上下文，仅重写 `id == "{block_id}"` 的内容块。
@@ -386,7 +392,7 @@ class CLITerminalService:
         direction = str(opts.get("direction", "")).strip()
         tier = str(opts.get("difficulty", "medium")).strip().lower()
         count = max(1, min(int(opts.get("count", 10)), 30))
-        qtypes = opts.get("question_types") or ["choice", "problem", "short_answer"]
+        qtypes = opts.get("question_types") or ["choice", "calculation", "short_answer"]
         diff_plan = compute_difficulty_plan(tier, count)
         type_plan = compute_type_plan(qtypes, count)
 
@@ -417,7 +423,7 @@ class CLITerminalService:
         ) / "chapter.json"
         q_root = self.question_service.questions_dir
 
-        md = f"""# Organon 终端 CLI 任务：命制并验算章节练习题（第 {next_round} 轮）
+        md = f"""# Organon 终端 CLI 任务：命制并审校章节练习题（第 {next_round} 轮）
 
 - 课程：《{course["title"]}》（ID: `{course["id"]}`）
 - 章节：第 {detail["chapter_number"]} 章《{detail["title"]}》（ID: `{chapter_id}`）
@@ -436,20 +442,27 @@ class CLITerminalService:
 ## 教材 RAG 参考
 {rag[:4000]}
 
-## 命制与验算硬要求
-仅在逐题完成验算且结果通过时，才将对应题目的 review.verified 设为 true 并记录实际核验结果。
-1. **务必用 Python 验算所有数值与矩阵/公式计算**，确保 100% 精确无误，
-   优先采用 3 维以上非退化数值。
+## 命制与审校硬要求
+仅在逐题完成核验且结果通过时，才将对应题目的 review.verified 设为 true 并记录实际核验结果。
+1. **学科自适应核验**：
+   - 若为理工/数学/CS/量化类题目，务必校验所有数值、公式推导与边界条件确保精确自洽
+     （必要时用代码验算，矩阵/数值题优先采用非退化实例）；
+   - 若为人文/文学/历史/哲学/社科/语言类题目，聚焦文本细读、原著案例对照、理论脉络与
+     反例质询，严禁强行编造数值模拟、量化打分公式、矩阵或无意义的脚本。
 2. 每道题尽量设计 2~4 个递进小问（梯度曲线）；可来自教材 RAG、原创或混合
    （`extra_meta.source_mode` 标注 `rag|llm|hybrid`）。
-3. 若 `question_type == "interactive"`，题目必须依赖交互 HTML（画图/拖动/填数），
-   将纯净 HTML5 写入 `blocks` 的 `{{"type": "interactive", "content": "..."}}`
-   及 `{q_root}/q_<id>/interactive.html`。
+3. 若 `question_type == "interactive"`，题目必须依赖贴合学科的交互 HTML
+   （如参数实验、叙事弧线、脉络对比或概念图谱），将纯净 HTML5 写入 `blocks` 的
+   `{{"type": "interactive", "content": "..."}}` 及 `{q_root}/q_<id>/interactive.html`。
 4. 每道题的 `question.json` 必须包含：`id`, `course_id`, `chapter_id`,
    `chapter_number`, `round_number`, `question_type`, `title`, `difficulty`,
    `status: "todo"`, `flagged: false`, `answer_revealed: false`,
-   `knowledge_points`, `extra_meta`, `blocks`（含 `stem`、[可选 `interactive`]、
-   `answer`、`idea`）, `review: {{"verified": false, "notes": "待核验"}}`,
+   `knowledge_points`, `extra_meta`（须包含 `round_id`、`source_mode`、以及
+   `hint_md`——2~3 条循序渐进的思考提示 Markdown 列表，只点拨思路与易错点，
+   严禁剧透最终答案或正确选项字母）, `blocks`（含 `stem`、[可选 `interactive`]、
+   `answer`、`idea`——注意 `idea` 块是用户的空白笔记区，`content` 必须留空 `""`，
+   严禁写入任何文字）,
+   `review: {{"verified": false, "notes": "待核验"}}`,
    `updated_at`。
 5. 写入完成后，Organon 后台监听器会自动导入题库并热刷新前端。
 """

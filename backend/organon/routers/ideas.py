@@ -13,7 +13,7 @@ router = APIRouter(prefix="/api", tags=["ideas"])
 
 
 class IdeaCreateRequest(BaseModel):
-    source_type: Literal["document", "chat"] = "document"
+    source_type: Literal["document", "chat", "pdf", "webpage", "question"] = "document"
     chapter_id: str | None = None
     block_id: str | None = None
     anchor: dict[str, Any] | None = None
@@ -23,6 +23,16 @@ class IdeaCreateRequest(BaseModel):
 
 class IdeaPatchRequest(BaseModel):
     content_md: str
+
+
+@router.get("/ideas")
+async def list_all_ideas(
+    request: Request,
+    course_id: str | None = Query(default=None),
+    source_type: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    svc: IdeaService = request.app.state.idea_service
+    return svc.list_all_ideas(course_id=course_id, source_type=source_type)
 
 
 @router.get("/courses/{course_id}/ideas")

@@ -223,6 +223,28 @@ export function applyThemeToDocument(appearance: AppearanceSettings): "light" | 
   root.style.setProperty("--org-size-reading", `${appearance.font_size_reading}px`);
   root.style.setProperty("--org-size-terminal", `${appearance.font_size_terminal}px`);
 
+  // Persist resolved theme snapshot for zero-flash first-paint boot in index.html
+  try {
+    const vars: Record<string, string> = {};
+    for (let i = 0; i < root.style.length; i += 1) {
+      const prop = root.style[i];
+      if (prop.startsWith("--org-")) {
+        vars[prop] = root.style.getPropertyValue(prop);
+      }
+    }
+    window.localStorage.setItem(
+      "organon.theme.boot.v1",
+      JSON.stringify({
+        theme: effective,
+        mdTinted: root.dataset.mdTinted ?? "true",
+        fontSize: root.style.fontSize,
+        vars,
+      })
+    );
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+
   return effective;
 }
 

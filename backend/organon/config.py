@@ -8,17 +8,21 @@ from pathlib import Path
 
 
 def _default_data_root() -> Path:
-    return Path.home() / "projects" / "data"
+    return Path.home() / ".organon" / "data"
 
 
 @dataclass
 class AppConfig:
     data_dir: Path
     db_path: Path
-    kb_dir: Path
+    profile_dir: Path
     courses_dir: Path
-    questions_dir: Path
+    kb_dir: Path
     library_dir: Path
+    questions_dir: Path
+    notes_dir: Path
+    private_dir: Path
+    archives_dir: Path
     static_dir: Path
     host: str
     port: int
@@ -35,10 +39,14 @@ class AppConfig:
         return cls(
             data_dir=resolved_data,
             db_path=resolved_data / "organon.db",
-            kb_dir=resolved_data / "kb",
+            profile_dir=resolved_data / "profile",
             courses_dir=resolved_data / "courses",
-            questions_dir=resolved_data / "questions",
+            kb_dir=resolved_data / "kb",
             library_dir=resolved_data / "library",
+            questions_dir=resolved_data / "questions",
+            notes_dir=resolved_data / "notes",
+            private_dir=resolved_data / "private",
+            archives_dir=resolved_data / "archives",
             static_dir=Path(__file__).resolve().parent / "static",
             host=os.environ.get("ORGANON_HOST", "127.0.0.1"),
             port=int(os.environ.get("ORGANON_PORT", "8765")),
@@ -46,10 +54,14 @@ class AppConfig:
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.kb_dir.mkdir(parents=True, exist_ok=True)
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.courses_dir.mkdir(parents=True, exist_ok=True)
-        self.questions_dir.mkdir(parents=True, exist_ok=True)
+        self.kb_dir.mkdir(parents=True, exist_ok=True)
         self.library_dir.mkdir(parents=True, exist_ok=True)
+        self.questions_dir.mkdir(parents=True, exist_ok=True)
+        self.notes_dir.mkdir(parents=True, exist_ok=True)
+        self.private_dir.mkdir(parents=True, exist_ok=True)
+        self.archives_dir.mkdir(parents=True, exist_ok=True)
 
 
 def get_env_secret(env_var: str) -> str | None:

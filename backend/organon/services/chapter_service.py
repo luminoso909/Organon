@@ -121,7 +121,7 @@ def _derive_summary(block_type: str, content: str, fallback: str = "") -> str:
             ),
             "",
         )
-        return first_comment or "代码示例与数值验证笔记，可一键复制或发送至右侧终端。"
+        return first_comment or "可运行代码示例块，可一键复制或发送至右侧终端。"
     plain = re.sub(r"[#*`>$_\\]+", " ", content)
     plain = re.sub(r"\s+", " ", plain).strip()
     return plain[:110] + ("…" if len(plain) > 110 else "")
@@ -180,10 +180,17 @@ def _build_prior_context_entry(
 SUPPORTED_BLOCK_TYPES: tuple[str, ...] = ("markdown", "code", "interactive")
 
 BLOCK_TYPE_PLAN_GUIDES: dict[str, str] = {
-    "markdown": '- "markdown"：基础精讲、核心概念、严密推导（LaTeX）与具体案例分析',
-    "code": '- "code"：独立的 Python/代码演示或验证笔记块（纯代码，不混写大段散文）',
+    "markdown": (
+        '- "markdown"：核心概念精讲、机制/脉络剖析与案例对照'
+        "（理工/量化课含严谨推导与非退化实例；人文/社科/语言课重文本细读与理论辨析）"
+    ),
+    "code": (
+        '- "code"：独立可运行代码实现或算法验证块（纯代码，不混写大段散文；'
+        "仅在适合编程/算法/计算类内容时规划，人文/文学/历史等非编程课严禁硬凑无意义脚本）"
+    ),
     "interactive": (
-        '- "interactive"：轻量自包含 HTML5 交互可视化块（每章至多 1 个，若不适合可省略）'
+        '- "interactive"：轻量自包含 HTML5 交互可视化块（每章至多 1 个，贴合学科形态，'
+        "如理工的几何/参数实验或人文的叙事弧线/脉络对比/概念图谱，不适合可省略）"
     ),
 }
 
@@ -197,6 +204,34 @@ def normalize_allowed_block_types(raw: list[str] | None) -> list[str]:
         if key in SUPPORTED_BLOCK_TYPES and key not in seen:
             seen.append(key)
     return seen or list(SUPPORTED_BLOCK_TYPES)
+
+
+_STEM_CODE_HINTS = (
+    "算法", "编程", "代码", "程序", "数据结构", "计算机", "深度学习", "机器学习", "神经网络",
+    "量化", "金融工程", "数值", "矩阵", "线性代数", "微积分", "概率", "统计", "优化", "物理",
+    "python", "c++", "rust", "java", "javascript", "sql", "ml", "ai", "llm", "rl",
+)
+_HUMANITIES_HINTS = (
+    "文学", "评论", "叙事", "小说", "诗歌", "戏剧", "历史", "哲学", "美学", "伦理", "社会学",
+    "政治", "法学", "心理", "宗教", "神话", "语言", "古汉语", "写作", "传播", "艺术", "电影",
+)
+
+
+def infer_recommended_block_types(
+    course_title: str = "",
+    course_brief: str = "",
+    chapter_title: str = "",
+    chapter_summary: str = "",
+) -> list[str]:
+    """Heuristic fallback for legacy chapters created before outline block pre-selection."""
+    hay = f"{course_title} {course_brief} {chapter_title} {chapter_summary}".lower()
+    has_stem = any(k in hay for k in _STEM_CODE_HINTS)
+    has_hum = any(k in hay for k in _HUMANITIES_HINTS)
+    if has_hum and not has_stem:
+        return ["markdown", "interactive"]
+    if has_stem:
+        return ["markdown", "code", "interactive"]
+    return ["markdown"]
 
 
 class ChapterBusyError(RuntimeError):
@@ -248,7 +283,7 @@ class ChapterService:
             if ch is None:
                 return None
             course_row = conn.execute(
-                "SELECT difficulty FROM courses WHERE id = ?", (ch["course_id"],)
+                "SELECT title, brief, difficulty FROM courses WHERE id = ?", (ch["course_id"],)
             ).fetchone()
             blocks = conn.execute(
                 "SELECT * FROM chapter_blocks WHERE chapter_id = ? ORDER BY ord ASC",
@@ -275,6 +310,19 @@ class ChapterService:
             raw_preset, course_difficulty=course_diff, blocks=formatted_blocks
         )
 
+        raw_rec = (
+            raw_preset.get("recommended_block_types") if isinstance(raw_preset, dict) else None
+        )
+        if isinstance(raw_rec, list) and raw_rec:
+            recommended_block_types = normalize_allowed_block_types(raw_rec)
+        else:
+            recommended_block_types = infer_recommended_block_types(
+                course_title=str(course_row["title"]) if course_row is not None else "",
+                course_brief=str(course_row["brief"]) if course_row is not None else "",
+                chapter_title=str(ch["title"] or ""),
+                chapter_summary=str(ch["summary_md"] or ""),
+            )
+
         return {
             "id": ch["id"],
             "course_id": ch["course_id"],
@@ -283,6 +331,7 @@ class ChapterService:
             "summary_md": ch["summary_md"],
             "status": ch["status"],
             "quiz_preset": quiz_preset,
+            "recommended_block_types": recommended_block_types,
             "updated_at": ch["updated_at"],
             "blocks": formatted_blocks,
         }
@@ -758,13 +807,16 @@ class ChapterService:
         yield ("status", {"stage": "retrieving", "message": "正在检索本章相关知识库片段..."})
 
         cat_ids = course["mounted_category_ids"]
+        if cat_ids and settings.rag.auto_refresh_before_generation:
+            self.kb.sync_for_generation()
         query = f"{detail['title']} {detail['summary_md']}".strip()
         hits = (
             await self.kb.search(
                 query=query,
                 embedding_cfg=settings.models.embedding,
                 category_ids=cat_ids,
-                top_k=8,
+                top_k=settings.rag.chapter_top_k,
+                enable_doc_diversity=settings.rag.enable_doc_diversity,
             )
             if cat_ids
             else []
@@ -784,16 +836,20 @@ class ChapterService:
         allowed_guides = "\n".join(BLOCK_TYPE_PLAN_GUIDES[t] for t in allowed_types)
         allowed_list_str = "、".join(f'"{t}"' for t in allowed_types)
         plan_system = (
-            "你是 Organon 教材结构编排器。请先为本章规划 4 到 6 个有序内容块，"
+            "你是 Organon 全学科教材结构编排器。请先为本章规划 4 到 6 个有序内容块，"
             "形成清晰的章内目录，并同时为本章的「生成练习题」弹窗预填推荐配置。\n"
+            "学科自适应原则：理工/数学/CS/量化类课程侧重严谨推导（LaTeX）、非退化数值/矩阵实例与代码；"
+            "人文/文学/历史/哲学/社科/语言类课程侧重文本细读、原著案例对照、理论脉络与反例质询，"
+            "严禁强行编造数值模拟、量化打分公式、矩阵或无意义的 Python 脚本。\n"
             f"严格遵守「同块同类型」隔离原则，本章用户仅启用了以下块类型（{allowed_list_str}），"
             "每个块的 block_type 严禁超出此范围：\n"
             f"{allowed_guides}\n"
             "练习题推荐配置 quiz_preset 规范（严禁填写题目方向，方向留给用户）：\n"
             '- difficulty：从 "easy"|"medium"|"hard"|"expert" 中选最贴合本章深度的 1 档\n'
             "- count：默认 10（整数 6~15）\n"
-            '- question_types：从 ["choice","problem","short_answer","essay",'
-            '"interactive","creative"] 中选出 2~4 个最契合本章内容与表达形式的题型\n'
+            '- question_types：从 ["choice","calculation","short_answer","essay",'
+            '"interactive","code","proof","feynman","synthesis"] '
+            "中选出 2~4 个最契合本章内容与表达形式的题型\n"
             "- rationale：一句简短中文推荐理由\n"
             "严格只返回 JSON 对象：\n"
             f'{{"blocks": [{{"block_type": "{fallback_btype}", '
@@ -801,7 +857,7 @@ class ChapterService:
             '"summary": "简要介绍本块核心内容与目标（40-80字）", "goal": "详细编写要点", '
             '"language": "python"}], '
             '"quiz_preset": {"difficulty": "medium", "count": 10, '
-            '"question_types": ["choice", "problem", "short_answer"], "rationale": "..."}}'
+            '"question_types": ["choice", "calculation", "short_answer"], "rationale": "..."}}'
         )
         plan_user = (
             f"课程：《{course['title']}》（难度：{course.get('difficulty', 'intermediate')}）\n"
@@ -1175,7 +1231,8 @@ class ChapterService:
                 "硬性格式约束：\n"
                 "- 禁止包裹 ``` 代码围栏；\n"
                 "- 禁止在代码前后输出任何 Markdown 标题、解释段落或优化建议；\n"
-                "- 复用前序块已给出的具体矩阵/数值实例进行验证。"
+                "- 紧密承接前序块的核心概念与实例（如理工/量化课复用具体数值或算法案例，"
+                "数据/文本分析课围绕实际数据结构编写，禁止编造无意义的硬凑打分脚本）。"
             )
         elif btype == "interactive":
             sys_prompt = (
@@ -1185,14 +1242,18 @@ class ChapterService:
                 "- 禁止包裹 ```html 围栏；\n"
                 "- 严禁在 `</html>` 之外输出任何 Markdown、使用说明、标题、分隔线或优化建议；\n"
                 "- 仅使用原生 Canvas/SVG/CSS/Vanilla JS，禁止依赖任何外部 CDN；\n"
+                "- 交互形态必须贴合课程学科（理工课可用几何/函数/参数实验，人文/社科/文学课可用"
+                "叙事弧线、脉络时间轴、概念图谱或文本结构对比，严禁给人文课硬造数学仪表盘）；\n"
                 "- 界面干净明亮、白底深字、响应式自适应宽度、控制面板紧凑清晰。"
             )
         else:
             sys_prompt = (
-                "你是硬核学科教材作者。请严格按高水准 Markdown 排版编写本块正文：\n"
-                "- 若涉及数学公式，行内公式用 $...$，独立公式块用 $$...$$ 单独成段并成对闭合；\n"
-                "- 非数学/人文社科类内容无需强行插入公式，金额符号请用「美元/元」或转义 `\\$`；\n"
-                "- 强调「直觉/典型例子 → 机制与脉络 → 严密论证或文本分析」；\n"
+                "你是高水准全学科教材作者。请严格按清晰 Markdown 排版编写本块正文：\n"
+                "- 学科自适应：理工/数学/CS/量化课保留严谨推导（行内 `$...$`、独立 `$$...$$`）"
+                "与非退化数值实例；人文/文学/历史/哲学/社科/语言课重文本细读、原著案例对照、"
+                "理论脉络辨析与反例质询，严禁强行编造数值模拟、量化打分公式或矩阵；\n"
+                "- 非公式场景下的金额符号请用「美元/元」或转义 `\\$`；\n"
+                "- 强调「直觉/典型案例 → 核心机制与脉络 → 严密论证或深度文本分析」；\n"
                 "- 严格承接前序块的记号、术语与结论，避免重复前序块已讲过的基础定义；\n"
                 "- 禁止用 ```markdown 包裹整个输出，也不要在本块输出大段脚本或 HTML 交互代码。"
             )

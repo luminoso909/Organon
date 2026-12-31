@@ -43,6 +43,7 @@ interface ChapterGenerateModalProps {
   chapterNumber: number;
   chapterTitle: string;
   isRegenerate: boolean;
+  recommendedBlockTypes?: BlockType[];
   onClose: () => void;
   onConfirm: (payload: { allowedBlockTypes: BlockType[]; instruction: string }) => void;
 }
@@ -52,22 +53,28 @@ export function ChapterGenerateModal({
   chapterNumber,
   chapterTitle,
   isRegenerate,
+  recommendedBlockTypes,
   onClose,
   onConfirm,
 }: ChapterGenerateModalProps) {
   const [selectedTypes, setSelectedTypes] = useState<BlockType[]>(() =>
-    CHAPTER_BLOCK_TYPE_OPTIONS.filter((o) => o.defaultEnabled).map((o) => o.type)
+    recommendedBlockTypes && recommendedBlockTypes.length > 0
+      ? recommendedBlockTypes
+      : CHAPTER_BLOCK_TYPE_OPTIONS.filter((o) => o.defaultEnabled).map((o) => o.type)
   );
   const [instruction, setInstruction] = useState("");
 
   useEffect(() => {
     if (!open) return;
+    if (recommendedBlockTypes && recommendedBlockTypes.length > 0) {
+      setSelectedTypes(recommendedBlockTypes);
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, recommendedBlockTypes?.join(",")]);
 
   if (!open) return null;
 
@@ -129,7 +136,17 @@ export function ChapterGenerateModal({
         <div className="p-5 space-y-5 max-h-[70vh] overflow-y-auto">
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
-              <label className="text-sm font-medium">选择本章使用的内容块</label>
+              <label className="text-sm font-medium">
+                选择本章使用的内容块
+                {recommendedBlockTypes && recommendedBlockTypes.length > 0 && (
+                  <span
+                    className="ml-2 text-[11px] font-normal"
+                    style={{ color: "var(--org-muted)" }}
+                  >
+                    已按规划预选，可自由增减
+                  </span>
+                )}
+              </label>
               <span className="text-xs" style={{ color: "var(--org-muted)" }}>
                 已选 {selectedTypes.length} / {CHAPTER_BLOCK_TYPE_OPTIONS.length}
               </span>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Archive,
   ArrowLeft,
   ArrowRight,
   BookOpen,
@@ -15,14 +16,20 @@ import {
   Trash2,
 } from "lucide-react";
 import { apiFetch } from "@/api/client";
+import { ExportMenuButton } from "@/components/common/ExportMenuButton";
 import { MarkdownRenderer } from "@/components/document/MarkdownRenderer";
 import { TagEditor } from "@/components/outline/TagEditor";
 import { dispatchTerminalCLITask, isTerminalCLIMode } from "@/lib/activeModel";
+import {
+  formatCourseMarkdown,
+  triggerMarkdownDownload,
+  triggerPdfPrint,
+} from "@/lib/exportUtils";
 import { confirmAction } from "@/stores/confirmStore";
 import { useCourseStore } from "@/stores/courseStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
-import type { ChapterSummary, Course, CourseDifficulty } from "@/types/api";
+import type { ChapterDetail, ChapterSummary, Course, CourseDifficulty } from "@/types/api";
 
 const DIFFICULTY_OPTIONS: {
   value: CourseDifficulty;
@@ -77,6 +84,8 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
   const [localError, setLocalError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [exportingCourse, setExportingCourse] = useState(false);
+  const [archivingCourse, setArchivingCourse] = useState(false);
 
   const planning = cliPlanning || outlineJob?.status === "running";
   const planStatus = outlineJob?.status === "running" ? outlineJob.statusMsg : null;
@@ -134,6 +143,57 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
   const mountedCategoryObjects = kbCategories.filter((cat) =>
     mountedCategoryIds.includes(cat.id)
   );
+
+  const handleExportCourse = async (format: "markdown" | "pdf") => {
+    if (!course) return;
+    setExportingCourse(true);
+    try {
+      const details: ChapterDetail[] = [];
+      for (const ch of course.chapters) {
+        try {
+          const det = await apiFetch<ChapterDetail>(`/api/chapters/${encodeURIComponent(ch.id)}`);
+          details.push(det);
+        } catch {
+          // Skip chapters that fail to load
+        }
+      }
+      const md = formatCourseMarkdown(course, details);
+      if (format === "pdf") {
+        triggerPdfPrint(course.title, md);
+      } else {
+        triggerMarkdownDownload(`${course.title}.md`, md);
+      }
+    } finally {
+      setExportingCourse(false);
+    }
+  };
+
+  const handleArchiveCourse = async () => {
+    if (!course) return;
+    const ok = await confirmAction({
+      title: `归档「${course.title}」`,
+      description:
+        "将把本课程的全部讲义、交互文件、批注与关联题库压缩为 .zip 保存至本地 archives 目录，并从日常活跃侧栏隐藏。后续随时可在「学习 → 已归档」中一键解压还原。",
+      confirmLabel: "确认归档并压缩",
+    });
+    if (!ok) return;
+    setArchivingCourse(true);
+    setPlanError(null);
+    try {
+      await apiFetch(`/api/courses/${encodeURIComponent(course.id)}/archive`, {
+        method: "POST",
+      });
+      await Promise.all([
+        useCourseStore.getState().loadCourses(),
+        useCourseStore.getState().loadQuestions(),
+      ]);
+      openTab({ id: "courses", kind: "courses", title: "课程" });
+    } catch (err) {
+      setPlanError(String(err));
+    } finally {
+      setArchivingCourse(false);
+    }
+  };
 
   const handleOpenFolder = async () => {
     setPlanError(null);
@@ -386,6 +446,25 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                 <Pencil className="w-4 h-4" />
               </button>
             )}
+            <ExportMenuButton
+              loading={exportingCourse}
+              onExportMarkdown={() => handleExportCourse("markdown")}
+              onExportPdf={() => handleExportCourse("pdf")}
+            />
+            <button
+              type="button"
+              onClick={handleArchiveCourse}
+              disabled={archivingCourse}
+              title="归档并压缩至 archives 目录"
+              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
+              style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+            >
+              {archivingCourse ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Archive className="w-4 h-4" />
+              )}
+            </button>
             <button
               type="button"
               onClick={handleOpenFolder}

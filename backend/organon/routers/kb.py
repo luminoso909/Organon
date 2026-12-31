@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ipaddress
 import mimetypes
+import re
 import sqlite3
 from typing import Annotated
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
+import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from organon.kb.parser import html_to_markdown
 from organon.kb.retriever import KBService
 from organon.routers.settings import load_settings
 
@@ -34,7 +38,31 @@ class DocumentCategoryPatchRequest(BaseModel):
 class KBSearchRequest(BaseModel):
     query: str
     category_ids: list[str] | None = None
-    top_k: int = Field(default=8, ge=1, le=30)
+    top_k: int | None = Field(default=None, ge=1, le=30)
+
+
+class ImportWebpageRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2000)
+    category_id: str | None = None
+    title: str = ""
+
+
+def _validate_public_http_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("请输入合法的 http:// 或 https:// 网页地址")
+    host = parsed.hostname.lower()
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"} or host.endswith(".local"):
+        raise ValueError("出于安全限制，不允许抓取本机或局域网地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise ValueError("出于安全限制，不允许抓取私有或回环 IP 地址")
+    except ValueError as exc:
+        if "安全限制" in str(exc):
+            raise
+    return url
 
 
 @router.get("/categories")
@@ -98,6 +126,57 @@ async def upload_document(
             embedding_cfg=settings.models.embedding,
             title=title.strip() if title and title.strip() else None,
             parser_type=parser_type,
+            category_id=resolved_cat,
+            mineru_enabled=settings.rag.mineru_enabled,
+            mineru_command=settings.rag.mineru_command,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/import-url")
+async def import_webpage(
+    payload: ImportWebpageRequest, request: Request
+) -> dict[str, object]:
+    """Fetch a public webpage, extract clean Markdown, archive locally & index into RAG."""
+    kb: KBService = request.app.state.kb
+    settings = load_settings(request.app.state.db)
+    try:
+        url = _validate_public_http_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=20.0,
+            headers={"User-Agent": "Organon/1.1 (+local-learning-workbench)"},
+        ) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            raw_html = resp.text
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"抓取网页失败：{exc}") from exc
+
+    extracted_title, body_md = html_to_markdown(raw_html)
+    if not body_md.strip():
+        raise HTTPException(status_code=400, detail="未能从该网页提取到有效正文内容")
+
+    final_title = payload.title.strip() or extracted_title or urlparse(url).hostname or "归档网页"
+    archived_md = f"# {final_title}\n\n> 来源网页：{url}\n\n{body_md}\n"
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", final_title)[:40].strip("_") or "webpage"
+    resolved_cat = (
+        payload.category_id.strip()
+        if payload.category_id and payload.category_id.strip()
+        else None
+    )
+    try:
+        return await kb.ingest_bytes(
+            filename=f"{safe_stem}.md",
+            content=archived_md.encode("utf-8"),
+            embedding_cfg=settings.models.embedding,
+            title=final_title,
+            parser_type="pymupdf",
             category_id=resolved_cat,
         )
     except ValueError as exc:
@@ -188,6 +267,7 @@ async def search_kb(payload: KBSearchRequest, request: Request) -> dict[str, obj
         query=payload.query,
         embedding_cfg=settings.models.embedding,
         category_ids=payload.category_ids,
-        top_k=payload.top_k,
+        top_k=payload.top_k if payload.top_k is not None else settings.rag.top_k,
+        enable_doc_diversity=settings.rag.enable_doc_diversity,
     )
     return {"query": payload.query, "hits": hits}
