@@ -59,7 +59,7 @@ class DirectAPIProvider(BaseLLMProvider):
         if config.kind != "ollama" and not api_key:
             raise RuntimeError(
                 f"未配置 {config.name} 的 API Key，"
-                "请在「设置 → 模型注册」中直接填入 API Key 或切换为本机 CLI 引擎。"
+                "请在「设置 → 模型」中直接填入 API Key 或切换为本机 CLI 引擎。"
             )
         self._client = AsyncOpenAI(
             api_key=api_key or "not-needed",
@@ -169,7 +169,7 @@ class NativeCLIAgentProvider(BaseLLMProvider):
         if not resolved:
             raise RuntimeError(
                 f"未在本机 PATH 中检测到 CLI「{self.cli_command}」，"
-                "请先安装该 CLI 或在「设置 → 模型注册」中自动扫描/切换其他模型。"
+                "请先安装该 CLI 或在「设置 → 模型」中自动扫描/切换其他模型。"
             )
         style = self.invocation_style
         if style == "agy":
@@ -410,25 +410,80 @@ def resolve_llm_provider(settings: AppSettings, role: TaskRole) -> BaseLLMProvid
     return DirectAPIProvider(_find_provider(settings, provider_id), model=model)
 
 
-def extract_json_payload(text: str) -> Any:
-    """Extract JSON object or array from an LLM response (handling markdown fences)."""
-    cleaned = text.strip()
-    # Markdown fences inside a JSON string belong to the generated content.
-    if cleaned.startswith("```"):
-        cleaned = cleaned.removeprefix("```").removeprefix("json").strip()
+def _try_parse_json(candidate: str) -> Any:
     try:
-        return json.loads(cleaned)
+        return json.loads(candidate)
     except json.JSONDecodeError:
-        start_obj = cleaned.find("{")
-        start_arr = cleaned.find("[")
-        starts = [idx for idx in (start_obj, start_arr) if idx != -1]
-        if not starts:
-            raise
-        start = min(starts)
-        end = cleaned.rfind("}" if cleaned[start] == "{" else "]")
-        if end == -1:
-            raise
-        return json.loads(cleaned[start : end + 1])
+        # Remove trailing commas before } or ] (common LLM JSON quirk)
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        return json.loads(repaired)
+
+
+def extract_json_payload(text: str) -> Any:
+    """Extract JSON object or array from an LLM response (handling markdown fences & noise)."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise json.JSONDecodeError("Empty response", cleaned, 0)
+
+    # 1. Try direct parse first
+    try:
+        return _try_parse_json(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Try fenced ```json ... ``` blocks
+    for match in re.finditer(r"```(?:json)?\s*\n([\s\S]*?)```", cleaned, flags=re.IGNORECASE):
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+        try:
+            return _try_parse_json(inner)
+        except json.JSONDecodeError:
+            continue
+
+    # 3. Strip leading fence if unclosed
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE).strip()
+
+    # 4. Scan balanced outermost { ... } or [ ... ]
+    start_obj = cleaned.find("{")
+    start_arr = cleaned.find("[")
+    starts = [idx for idx in (start_obj, start_arr) if idx != -1]
+    if not starts:
+        raise json.JSONDecodeError("No JSON object or array found", cleaned, 0)
+
+    start = min(starts)
+    open_ch = cleaned[start]
+    close_ch = "}" if open_ch == "{" else "]"
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                try:
+                    return _try_parse_json(cleaned[start : idx + 1])
+                except json.JSONDecodeError:
+                    break
+
+    end = cleaned.rfind(close_ch)
+    if end == -1:
+        raise json.JSONDecodeError("Unclosed JSON payload", cleaned, start)
+    return _try_parse_json(cleaned[start : end + 1])
 
 
 async def lightweight_web_search(query: str, max_results: int = 4) -> list[dict[str, str]]:

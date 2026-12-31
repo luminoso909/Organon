@@ -10,9 +10,11 @@ from organon.config import get_default_deepseek_model
 
 
 class GeneralSettings(BaseModel):
+    data_root: str = ""
     courses_dir: str = ""
     kb_dir: str = ""
     questions_dir: str = ""
+    library_dir: str = ""
 
 
 class ProfileSettings(BaseModel):
@@ -55,6 +57,7 @@ class AppearanceSettings(BaseModel):
     )
     code_theme_light: str = "github-light"
     code_theme_dark: str = "github-dark"
+    empty_tagline: str = "今天想学点什么？"
     desktop_pet_enabled: bool = False  # Reserved extension slot
 
 
@@ -208,7 +211,8 @@ class AboutResponse(BaseModel):
     name: str = "Organon"
     version: str
     description: str
-    data_dir: str
+    license: str = "MIT License"
     python_version: str
     vec_available: bool
+    dependencies: dict[str, str] = Field(default_factory=dict)
     update_channel: str = "local-git"

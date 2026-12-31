@@ -89,7 +89,7 @@ class CLITerminalService:
         if not resolved:
             raise RuntimeError(
                 f"本机 PATH 中未检测到 CLI「{cli}」，"
-                "请在「设置 → 模型注册」重新扫描或切换其他模型。"
+                "请在「设置 → 模型」重新扫描或切换其他模型。"
             )
 
         course = self.course_service.require_course_folder(course_id)
@@ -143,6 +143,7 @@ class CLITerminalService:
         shell_command = build_interactive_cli_command(
             cli if shutil.which(cli) else resolved, course_dir, brief_prompt
         )
+        interactive_tui = cli.strip() in {"agy", "claude", "codex", "gemini", "qwen"}
         return {
             "cli": cli,
             "task_kind": task_kind,
@@ -150,6 +151,8 @@ class CLITerminalService:
             "working_dir": str(course_dir),
             "shell_command": shell_command,
             "summary": summary,
+            "auto_submit_enter": interactive_tui,
+            "auto_submit_delay_ms": 1800 if interactive_tui else 0,
         }
 
     async def _gather_rag(
@@ -235,11 +238,37 @@ class CLITerminalService:
 
         course_diff = course.get("difficulty", "intermediate")
         ch_num = int(detail["chapter_number"])
+        from organon.services.chapter_service import normalize_allowed_block_types
+
+        raw_allowed = opts.get("allowed_block_types")
+        allowed_types = normalize_allowed_block_types(
+            raw_allowed if isinstance(raw_allowed, list) else None
+        )
+        type_rules: list[str] = []
+        if "markdown" in allowed_types:
+            type_rules.append(
+                "   - `markdown`：严谨精讲、核心概念/推导（行内 `$...$`，独立 `$$...$$`）、"
+                "具体案例或非退化数值例子与反例；"
+            )
+        if "code" in allowed_types:
+            type_rules.append(
+                "   - `code`：纯 Python/代码验证笔记（不要在 `content` 里包 Markdown 围栏）；"
+            )
+        if "interactive" in allowed_types:
+            type_rules.append(
+                "   - `interactive`（每章至多 1 个）：纯自包含 HTML5 文档"
+                "（`<!doctype html>` 到 `</html>`，"
+                "零外部 CDN，禁止夹杂 Markdown 说明），并同步写入\n"
+                f"     `{html_dir}/ch{ch_num:02d}_<block_id>.html`。"
+            )
+        allowed_summary = "、".join(f"`{t}`" for t in allowed_types)
+        rules_text = "\n".join(type_rules)
         md = f"""# Organon 终端 CLI 任务：生成完整章节（分块 + 交互 + 推荐习题配置）
 
 - 课程：《{course["title"]}》（ID: `{course["id"]}`，难度：`{course_diff}`）
 - 章节：第 {ch_num} 章《{detail["title"]}》（ID: `{chapter_id}`）
 - 章节概述：{detail["summary_md"]}
+- 本章允许的内容块类型（严格遵守，严禁生成未勾选类型）：{allowed_summary}
 - 额外要求：{instruction or "无"}
 - 目标章节文件：`{ch_json}`
 - 交互 HTML 目录（严格隔离在本章目录下）：`{html_dir}`
@@ -248,13 +277,8 @@ class CLITerminalService:
 {rag[:4500]}
 
 ## 严格编写与格式隔离要求
-1. 规划 4~6 个有序同质化内容块（`blocks`）：
-   - `markdown`：严谨精讲、定理推导（行内 `$...$`，独立 `$$...$$`）、
-     3 维以上非退化数值例子与反例；
-   - `code`：纯 Python/NumPy 验证笔记代码（不要在 `content` 里包 Markdown 围栏）；
-   - `interactive`（每章至多 1 个）：纯自包含 HTML5 文档（`<!doctype html>` 到 `</html>`，
-     零外部 CDN，禁止夹杂 Markdown 说明），并同步写入
-     `{html_dir}/ch{ch_num:02d}_<block_id>.html`。
+1. 规划 4~6 个有序同质化内容块（`blocks`），每个块的 `block_type` 只能从 {allowed_summary} 中选择：
+{rules_text}
 2. 每个块必须包含完整字段：
    - `id`（12位十六进制）、`chapter_id`: `"{chapter_id}"`、`ord`（0,1,2...）、
      `block_type`（`markdown|code|interactive`）、
@@ -356,6 +380,8 @@ class CLITerminalService:
         detail = self.chapter_service.get_chapter_detail(chapter_id)
         if detail is None:
             raise ValueError("Chapter not found")
+        if not detail.get("blocks"):
+            raise ValueError("必须先生成本章文档才能生成练习题")
 
         direction = str(opts.get("direction", "")).strip()
         tier = str(opts.get("difficulty", "medium")).strip().lower()

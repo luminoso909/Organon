@@ -123,6 +123,14 @@ async def generate_chapter_questions(
     chapter_id: str, payload: GenerateQuestionsRequest, request: Request
 ) -> StreamingResponse:
     svc: QuestionService = request.app.state.question_service
+    detail = svc.chapter_service.get_chapter_detail(chapter_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    if not detail.get("blocks"):
+        raise HTTPException(
+            status_code=400,
+            detail="必须先生成本章文档才能生成练习题",
+        )
     settings = load_settings(request.app.state.db)
 
     async def event_stream() -> AsyncIterator[str]:

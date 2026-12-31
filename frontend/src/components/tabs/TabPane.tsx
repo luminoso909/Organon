@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
@@ -6,6 +6,8 @@ import {
   Database,
   FileCode2,
   FileText,
+  GraduationCap,
+  Library,
   Lightbulb,
   ListChecks,
   PanelRightOpen,
@@ -13,9 +15,11 @@ import {
   Settings,
   Sparkles,
   X,
+  XCircle,
 } from "lucide-react";
 import { SettingsView } from "@/components/settings/SettingsView";
 import { HtmlViewerTab } from "@/components/tabs/HtmlViewerTab";
+import { useSettingsStore } from "@/stores/settingsStore";
 import {
   useWorkspaceStore,
   type DropZone,
@@ -37,8 +41,16 @@ const DROP_ZONE_LABELS: Record<DropZone, string> = {
 function TabIcon({ kind }: { kind: TabKind }) {
   const cls = "w-4 h-4 shrink-0";
   switch (kind) {
+    case "courses":
+      return <GraduationCap className={cls} />;
+    case "library":
+      return <Library className={cls} />;
+    case "library-doc":
+      return <BookOpen className={cls} />;
     case "kb":
       return <Database className={cls} />;
+    case "kb-doc":
+      return <BookOpen className={cls} />;
     case "course-outline":
       return <BookOpen className={cls} />;
     case "chapter":
@@ -79,15 +91,105 @@ export function TabPane({
   const terminalBusy = useWorkspaceStore((s) => s.terminalBusy);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
   const closeTab = useWorkspaceStore((s) => s.closeTab);
+  const closeAllTabs = useWorkspaceStore((s) => s.closeAllTabs);
   const focusPane = useWorkspaceStore((s) => s.focusPane);
   const splitPane = useWorkspaceStore((s) => s.splitPane);
   const closePane = useWorkspaceStore((s) => s.closePane);
   const moveTab = useWorkspaceStore((s) => s.moveTab);
   const setDraggingTab = useWorkspaceStore((s) => s.setDraggingTab);
   const toggleRight = useWorkspaceStore((s) => s.toggleRight);
+  const settings = useSettingsStore((s) => s.settings);
+  const effectiveMode = useSettingsStore((s) => s.effectiveMode);
+  const profileName = (settings.profile?.display_name ?? "").trim();
+  const emptyTagline = (settings.appearance.empty_tagline ?? "今天想学点什么？").trim();
 
   const [barInsertIndex, setBarInsertIndex] = useState<number | null>(null);
   const [bodyDropZone, setBodyDropZone] = useState<DropZone | null>(null);
+  const tabStripRef = useRef<HTMLDivElement | null>(null);
+  const [stripHovered, setStripHovered] = useState(false);
+  const [draggingThumb, setDraggingThumb] = useState(false);
+  const [scrollThumb, setScrollThumb] = useState<{
+    overflow: boolean;
+    widthPct: number;
+    leftPct: number;
+  }>({ overflow: false, widthPct: 100, leftPct: 0 });
+
+  const syncScrollThumb = useCallback(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    const sw = el.scrollWidth;
+    const cw = el.clientWidth;
+    if (sw <= cw + 1) {
+      setScrollThumb((prev) => (prev.overflow ? { overflow: false, widthPct: 100, leftPct: 0 } : prev));
+      return;
+    }
+    const widthPct = Math.max(12, (cw / sw) * 100);
+    const maxScroll = Math.max(1, sw - cw);
+    const leftPct = (el.scrollLeft / maxScroll) * (100 - widthPct);
+    setScrollThumb({ overflow: true, widthPct, leftPct });
+  }, []);
+
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    syncScrollThumb();
+    const ro = new ResizeObserver(() => syncScrollThumb());
+    ro.observe(el);
+
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      el.scrollLeft += delta;
+      syncScrollThumb();
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    el.addEventListener("scroll", syncScrollThumb, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("scroll", syncScrollThumb);
+    };
+  }, [syncScrollThumb, node.tabs.length]);
+
+  const handleThumbMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const el = tabStripRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    const startX = e.clientX;
+    const startScrollLeft = el.scrollLeft;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const trackWidth = el.clientWidth;
+    const thumbWidthPx = Math.max(24, (scrollThumb.widthPct / 100) * trackWidth);
+    const usableTrack = Math.max(1, trackWidth - thumbWidthPx);
+    setDraggingThumb(true);
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      el.scrollLeft = Math.max(0, Math.min(maxScroll, startScrollLeft + (dx / usableTrack) * maxScroll));
+      syncScrollThumb();
+    };
+    const onUp = () => {
+      setDraggingThumb(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const handleTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = tabStripRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    el.scrollLeft = ratio * (el.scrollWidth - el.clientWidth);
+    syncScrollThumb();
+  };
 
   const tabs = node.tabs;
   const activeTab = tabs.find((t) => t.id === node.activeTabId) ?? tabs[0] ?? null;
@@ -266,7 +368,18 @@ export function TabPane({
             barInsertIndex !== null ? "var(--org-accent-soft)" : "var(--org-bg)",
         }}
       >
-        <div className="flex items-center gap-0.5 overflow-x-auto min-w-0 flex-1 h-full py-1">
+        <div
+          className="relative min-w-0 flex-1 h-full"
+          onMouseEnter={() => {
+            setStripHovered(true);
+            syncScrollThumb();
+          }}
+          onMouseLeave={() => setStripHovered(false)}
+        >
+          <div
+            ref={tabStripRef}
+            className="org-tab-strip flex items-center gap-0.5 min-w-0 w-full h-full py-1"
+          >
           {tabs.map((tab, idx) => {
             const active = tab.id === activeTab?.id;
             const isBeingDragged =
@@ -331,10 +444,40 @@ export function TabPane({
               </div>
             );
           })}
+          </div>
+          {scrollThumb.overflow && (
+            <div
+              onMouseDown={handleTrackMouseDown}
+              className="absolute left-0 right-0 bottom-0 h-[8px] flex items-end cursor-pointer transition-opacity duration-150 z-20"
+              style={{ opacity: stripHovered || draggingThumb ? 1 : 0 }}
+            >
+              <div
+                onMouseDown={handleThumbMouseDown}
+                className="h-[4px] rounded-full cursor-grab active:cursor-grabbing transition-colors"
+                style={{
+                  width: `${scrollThumb.widthPct}%`,
+                  marginLeft: `${scrollThumb.leftPct}%`,
+                  background: draggingThumb
+                    ? "var(--org-accent)"
+                    : "var(--org-border-strong)",
+                }}
+              />
+            </div>
+          )}
         </div>
 
-        {/* Pane Split, Close, and Top-Right Expand Right Dock Button */}
+        {/* Pane Split, Close All Tabs, Close Pane, and Top-Right Expand Right Dock Button */}
         <div className="flex items-center gap-0.5 shrink-0">
+          {tabs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => closeAllTabs(node.id)}
+              title="关闭全部标签页 (⌘⇧W)"
+              className="org-icon-btn w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+            >
+              <XCircle className="w-4 h-4" />
+            </button>
+          )}
           {activeTab && (
             <>
               <button
@@ -412,10 +555,27 @@ export function TabPane({
           )
         ) : (
           <div
-            className="h-full flex items-center justify-center text-xs"
-            style={{ color: "var(--org-muted)" }}
+            className="h-full w-full flex flex-col items-center justify-center px-8 text-center select-none"
+            style={{
+              background: effectiveMode === "light" ? "#FFFFFF" : "var(--org-surface)",
+            }}
           >
-            没有打开的标签页
+            <div className="max-w-xl space-y-2.5">
+              <div
+                className="text-2xl font-medium tracking-tight leading-snug"
+                style={{ color: "var(--org-fg)" }}
+              >
+                {profileName ? `${profileName}，您好！` : "您好！"}
+              </div>
+              {emptyTagline && (
+                <div
+                  className="text-base leading-relaxed"
+                  style={{ color: "var(--org-muted)" }}
+                >
+                  {emptyTagline}
+                </div>
+              )}
+            </div>
           </div>
         )}
 

@@ -290,6 +290,14 @@ async def test_multi_round_questions_review_and_dynamic_round_compaction(
             """,
             (course["id"],),
         )
+        conn.execute(
+            """
+            INSERT INTO chapter_blocks(
+                id, chapter_id, ord, block_type, content, meta_json, updated_at
+            )
+            VALUES ('blk01', 'ch01', 0, 'markdown', '四基本子空间核心定理正文', '{}', '2026-12-30')
+            """
+        )
 
     # Generate 3 rounds: Round 1 (3 qs incl interactive), Round 2 (2 qs), Round 3 (2 qs)
     for cnt, qtypes in [
@@ -391,6 +399,10 @@ async def test_concurrent_rounds_and_review_edits(tmp_path: Path) -> None:
         conn.execute(
             "INSERT INTO chapters(id,course_id,chapter_number,title,updated_at) "
             "VALUES('ch',?,1,'代数','2026-12-30')", (cid,)
+        )
+        conn.execute(
+            "INSERT INTO chapter_blocks(id,chapter_id,ord,block_type,content,meta_json,updated_at) "
+            "VALUES('blk_ch','ch',0,'markdown','代数章节正文','{}','2026-12-30')"
         )
 
     def generate():
@@ -541,6 +553,11 @@ async def test_replace_specific_round_atomically(tmp_path: Path) -> None:
             "updated_at) VALUES ('ch_rep', ?, 1, 'SVD', 'Singular value decomposition', 'ready', "
             "'2026-01-01')",
             (c["id"],),
+        )
+        conn.execute(
+            "INSERT INTO chapter_blocks(id, chapter_id, ord, block_type, content, meta_json, "
+            "updated_at) VALUES ("
+            "'blk_rep', 'ch_rep', 0, 'markdown', 'SVD 正文', '{}', '2026-01-01')"
         )
 
     llm = FakeQuizAndChapterLLM()

@@ -12,6 +12,8 @@ export interface PreparedCLITask {
   working_dir: string;
   shell_command: string;
   summary: string;
+  auto_submit_enter?: boolean;
+  auto_submit_delay_ms?: number;
 }
 
 export function isTerminalCLIMode(settings: AppSettings): boolean {
@@ -59,6 +61,8 @@ export function getActiveModelSummary(settings: AppSettings): {
   };
 }
 
+let dispatchInFlight = false;
+
 export async function dispatchTerminalCLITask(payload: {
   task_kind: CLITaskKind;
   course_id: string;
@@ -67,6 +71,10 @@ export async function dispatchTerminalCLITask(payload: {
   params?: Record<string, unknown>;
 }): Promise<PreparedCLITask> {
   const ws = useWorkspaceStore.getState();
+  if (dispatchInFlight) {
+    void showTerminalBusyAlert(ws.terminalProcess || "CLI");
+    throw new Error("当前终端已有任务正在启动，已阻断本次发送，请稍后再试。");
+  }
   if (!ws.terminalConnected || !ws.terminalWriter) {
     ws.revealRightDockPanel("terminal");
     void alertAction({
@@ -83,60 +91,77 @@ export async function dispatchTerminalCLITask(payload: {
     );
   }
 
-  // Authoritative backend busy check before creating any task file or writing to PTY
-  const liveStatus = await apiFetch<{ connected: boolean; busy: boolean; process: string }>(
-    "/api/terminal/status"
-  );
-  ws.setTerminalStatus(liveStatus);
-  if (!liveStatus.connected) {
-    void alertAction({
-      title: "终端尚未连接，已阻断发送",
-      description: "右侧终端尚未连接完成，本次命令未发送。请等待终端就绪后重试。",
-    });
-    throw new Error("右侧终端尚未连接，请等待连接后重试。");
-  }
-  if (liveStatus.busy) {
-    void showTerminalBusyAlert(liveStatus.process);
-    const label = liveStatus.process ? `（${liveStatus.process}）` : "";
-    throw new Error(
-      `当前终端正在运行进程${label}，已阻断本次发送，不会向终端写入命令。`
-    );
-  }
-
-  let res: PreparedCLITask;
+  dispatchInFlight = true;
   try {
-    res = await apiFetch<PreparedCLITask>("/api/cli/prepare-task", {
-      method: "POST",
-      body: JSON.stringify({
-        task_kind: payload.task_kind,
-        course_id: payload.course_id,
-        chapter_id: payload.chapter_id ?? null,
-        block_id: payload.block_id ?? null,
-        params: payload.params ?? {},
-      }),
-    });
-  } catch (err) {
-    const msg = String(err);
-    if (msg.includes("409") || msg.includes("正在运行进程")) {
-      void showTerminalBusyAlert(useWorkspaceStore.getState().terminalProcess);
+    // Authoritative backend busy check before creating any task file or writing to PTY
+    const liveStatus = await apiFetch<{ connected: boolean; busy: boolean; process: string }>(
+      "/api/terminal/status"
+    );
+    ws.setTerminalStatus(liveStatus);
+    if (!liveStatus.connected) {
+      void alertAction({
+        title: "终端尚未连接，已阻断发送",
+        description: "右侧终端尚未连接完成，本次命令未发送。请等待终端就绪后重试。",
+      });
+      throw new Error("右侧终端尚未连接，请等待连接后重试。");
     }
-    throw err;
-  }
+    if (liveStatus.busy) {
+      void showTerminalBusyAlert(liveStatus.process);
+      const label = liveStatus.process ? `（${liveStatus.process}）` : "";
+      throw new Error(
+        `当前终端正在运行进程${label}，已阻断本次发送，不会向终端写入命令。`
+      );
+    }
 
-  const current = useWorkspaceStore.getState();
-  if (
-    current.terminalWriter !== ws.terminalWriter ||
-    !current.terminalConnected ||
-    current.terminalBusy
-  ) {
-    if (current.terminalBusy) {
-      void showTerminalBusyAlert(current.terminalProcess);
+    let res: PreparedCLITask;
+    try {
+      res = await apiFetch<PreparedCLITask>("/api/cli/prepare-task", {
+        method: "POST",
+        body: JSON.stringify({
+          task_kind: payload.task_kind,
+          course_id: payload.course_id,
+          chapter_id: payload.chapter_id ?? null,
+          block_id: payload.block_id ?? null,
+          params: payload.params ?? {},
+        }),
+      });
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("409") || msg.includes("正在运行进程")) {
+        void showTerminalBusyAlert(useWorkspaceStore.getState().terminalProcess);
+      }
+      throw err;
     }
-    throw new Error("终端状态已变化，任务未发送，请重试。");
+
+    const current = useWorkspaceStore.getState();
+    if (
+      current.terminalWriter !== ws.terminalWriter ||
+      !current.terminalConnected ||
+      current.terminalBusy
+    ) {
+      if (current.terminalBusy) {
+        void showTerminalBusyAlert(current.terminalProcess);
+      }
+      throw new Error("终端状态已变化，任务未发送，请重试。");
+    }
+    if (!ws.terminalWriter(res.shell_command + "\r")) {
+      throw new Error("终端连接已断开，命令未发送，请重试。");
+    }
+    // Optimistically mark terminal busy immediately so rapid second clicks are blocked, never queued
+    ws.setTerminalStatus({ connected: true, busy: true, process: res.cli });
+    ws.revealRightDockPanel("terminal");
+    if (res.auto_submit_enter) {
+      const delay = Math.max(800, res.auto_submit_delay_ms ?? 1800);
+      const writerRef = ws.terminalWriter;
+      window.setTimeout(() => {
+        const latest = useWorkspaceStore.getState();
+        if (latest.terminalConnected && latest.terminalWriter === writerRef && latest.terminalBusy) {
+          writerRef("\r");
+        }
+      }, delay);
+    }
+    return res;
+  } finally {
+    dispatchInFlight = false;
   }
-  if (!ws.terminalWriter(res.shell_command + "\n")) {
-    throw new Error("终端连接已断开，命令未发送，请重试。");
-  }
-  ws.revealRightDockPanel("terminal");
-  return res;
 }

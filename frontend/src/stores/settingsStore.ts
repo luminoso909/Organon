@@ -14,9 +14,11 @@ import type {
 } from "@/types/api";
 
 const DEFAULT_GENERAL: GeneralSettings = {
-  courses_dir: "/Users/lucius/projects/data/courses",
-  kb_dir: "/Users/lucius/projects/data/kb",
-  questions_dir: "/Users/lucius/projects/data/questions",
+  data_root: "~/projects/data",
+  courses_dir: "~/projects/data/courses",
+  kb_dir: "~/projects/data/kb",
+  questions_dir: "~/projects/data/questions",
+  library_dir: "~/projects/data/library",
 };
 
 const DEFAULT_PROFILE: ProfileSettings = {

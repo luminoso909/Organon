@@ -105,16 +105,26 @@ export function ChatPanel({ activeCourseId }: ChatPanelProps) {
           use_kb: useKb,
         },
         (evt) => {
-          const data = evt.data as Record<string, unknown>;
+          const data = (
+            evt.data && typeof evt.data === "object" ? evt.data : {}
+          ) as Record<string, unknown>;
           if (evt.event === "delta") {
-            bufferedDelta += String(data.delta ?? "");
-            if (!flushTimer) {
-              flushTimer = setTimeout(flushDelta, 60);
+            const deltaText =
+              typeof data.delta === "string"
+                ? data.delta
+                : typeof evt.data === "string"
+                ? evt.data
+                : "";
+            if (deltaText) {
+              bufferedDelta += deltaText;
+              if (!flushTimer) {
+                flushTimer = setTimeout(flushDelta, 60);
+              }
             }
           } else if (evt.event === "error") {
             if (flushTimer) clearTimeout(flushTimer);
             flushDelta();
-            const errMsg = String(data.message ?? "请求出错");
+            const errMsg = String(data.message ?? (typeof evt.data === "string" ? evt.data : "请求出错"));
             setMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId ? { ...m, content: `⚠️ ${errMsg}` } : m

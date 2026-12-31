@@ -92,6 +92,8 @@ export function SettingsView() {
   const openLocalFolder = useCourseStore((s) => s.openLocalFolder);
 
   const [generalDraft, setGeneralDraft] = useState<GeneralSettings>(settings.general);
+  const [subPathsExpanded, setSubPathsExpanded] = useState(false);
+  const [updateCheckMsg, setUpdateCheckMsg] = useState<string | null>(null);
   const [generalMsg, setGeneralMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [profileDraft, setProfileDraft] = useState<ProfileSettings>(
     settings.profile ?? { display_name: "", email: "", avatar_filename: "" }
@@ -162,11 +164,24 @@ export function SettingsView() {
         if (res.default_cwd) setTerminalDefaultCwd(res.default_cwd);
       })
       .catch(() => {});
-  }, [section, general.courses_dir, general.kb_dir, general.questions_dir]);
+  }, [
+    section,
+    general.data_root,
+    general.courses_dir,
+    general.kb_dir,
+    general.questions_dir,
+    general.library_dir,
+  ]);
 
   useEffect(() => {
     setGeneralDraft(general);
-  }, [general.courses_dir, general.kb_dir, general.questions_dir]);
+  }, [
+    general.data_root,
+    general.courses_dir,
+    general.kb_dir,
+    general.questions_dir,
+    general.library_dir,
+  ]);
 
   useEffect(() => {
     setProfileDraft(profile);
@@ -238,7 +253,7 @@ export function SettingsView() {
   };
 
   const handleOpenRoot = async (
-    kind: "courses_root" | "kb_root" | "questions_root"
+    kind: "data_root" | "courses_root" | "kb_root" | "questions_root" | "library_root"
   ) => {
     setGeneralMsg(null);
     try {
@@ -246,6 +261,18 @@ export function SettingsView() {
     } catch (err) {
       setGeneralMsg({ ok: false, text: String(err) });
     }
+  };
+
+  const handleDataRootChange = (nextRoot: string) => {
+    const cleanRoot = nextRoot.replace(/[\\/]+$/, "");
+    setGeneralDraft((prev) => ({
+      ...prev,
+      data_root: nextRoot,
+      courses_dir: cleanRoot ? `${cleanRoot}/courses` : "",
+      kb_dir: cleanRoot ? `${cleanRoot}/kb` : "",
+      questions_dir: cleanRoot ? `${cleanRoot}/questions` : "",
+      library_dir: cleanRoot ? `${cleanRoot}/library` : "",
+    }));
   };
 
   useEffect(() => {
@@ -667,7 +694,7 @@ export function SettingsView() {
             [
               ["general", "常规", SlidersHorizontal],
               ["appearance", "外观", Palette],
-              ["models", "模型注册", Cpu],
+              ["models", "模型", Cpu],
               ["terminal", "终端", TerminalIcon],
               ["about", "关于", Info],
             ] as const
@@ -787,7 +814,7 @@ export function SettingsView() {
                         setProfileDraft((prev) => ({ ...prev, display_name: e.target.value }))
                       }
                       placeholder="输入你的称呼或姓名"
-                      className="w-full px-3.5 py-2 rounded-lg border text-sm outline-none focus:border-[var(--org-accent)]"
+                      className="w-full px-3.5 py-2 rounded-lg border text-sm font-mono outline-none focus:border-[var(--org-accent)]"
                       style={{ background: "var(--org-surface-subtle)" }}
                     />
                   </label>
@@ -846,36 +873,82 @@ export function SettingsView() {
                 className="rounded-xl border divide-y overflow-hidden"
                 style={{ background: "var(--org-surface)" }}
               >
-                {(
-                  [
-                    ["courses_dir", "默认课程路径", "courses_root"],
-                    ["kb_dir", "默认知识库路径", "kb_root"],
-                    ["questions_dir", "默认练习题路径", "questions_root"],
-                  ] as const
-                ).map(([field, label, rootKind]) => (
-                  <div key={field} className="p-4 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-sm font-medium">{label}</div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenRoot(rootKind)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer shrink-0 hover:border-[var(--org-accent)]"
-                        style={{ background: "var(--org-surface-subtle)" }}
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        打开目录
-                      </button>
+                {/* Unified Default Root Path */}
+                <div className="p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-medium">默认总存储路径</div>
+                      <div className="text-xs mt-0.5" style={{ color: "var(--org-muted)" }}>
+                        修改总路径后，下方各模块子目录将自动定位并创建（若已存在则直接读取）
+                      </div>
                     </div>
-                    <input
-                      value={generalDraft[field]}
-                      onChange={(e) =>
-                        setGeneralDraft((prev) => ({ ...prev, [field]: e.target.value }))
-                      }
-                      className="w-full px-3.5 py-2 rounded-lg border font-mono text-xs outline-none focus:border-[var(--org-accent)]"
+                    <button
+                      type="button"
+                      onClick={() => handleOpenRoot("data_root")}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer shrink-0 hover:border-[var(--org-accent)]"
                       style={{ background: "var(--org-surface-subtle)" }}
-                    />
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      打开目录
+                    </button>
                   </div>
-                ))}
+                  <input
+                    value={generalDraft.data_root ?? ""}
+                    onChange={(e) => handleDataRootChange(e.target.value)}
+                    placeholder="例如 ~/projects/data"
+                    className="w-full px-3.5 py-2 rounded-lg border font-mono text-xs outline-none focus:border-[var(--org-accent)]"
+                    style={{ background: "var(--org-surface-subtle)" }}
+                  />
+                </div>
+
+                {/* Collapsible Per-Module Sub-Paths */}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setSubPathsExpanded((v) => !v)}
+                    className="w-full px-4 py-3 flex items-center justify-between text-xs font-medium cursor-pointer hover:bg-[var(--org-hover)] transition-colors"
+                    style={{ color: "var(--org-muted)" }}
+                  >
+                    <span>展开自定义各模块路径（课程 · 知识库 · 练习题 · 资料库）</span>
+                    <span className="font-mono">{subPathsExpanded ? "收起 ▲" : "展开 ▼"}</span>
+                  </button>
+
+                  {subPathsExpanded && (
+                    <div className="divide-y border-t">
+                      {(
+                        [
+                          ["courses_dir", "课程路径", "courses_root"],
+                          ["kb_dir", "知识库路径", "kb_root"],
+                          ["questions_dir", "练习题路径", "questions_root"],
+                          ["library_dir", "资料库路径", "library_root"],
+                        ] as const
+                      ).map(([field, label, rootKind]) => (
+                        <div key={field} className="p-4 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="text-xs font-medium">{label}</div>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenRoot(rootKind)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer shrink-0 hover:border-[var(--org-accent)]"
+                              style={{ background: "var(--org-surface-subtle)" }}
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                              打开目录
+                            </button>
+                          </div>
+                          <input
+                            value={generalDraft[field] ?? ""}
+                            onChange={(e) =>
+                              setGeneralDraft((prev) => ({ ...prev, [field]: e.target.value }))
+                            }
+                            className="w-full px-3.5 py-2 rounded-lg border font-mono text-xs outline-none focus:border-[var(--org-accent)]"
+                            style={{ background: "var(--org-surface-subtle)" }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex justify-end">
@@ -1204,6 +1277,28 @@ export function SettingsView() {
               </div>
             </section>
 
+            {/* Empty Canvas Greeting Tagline */}
+            <section className="space-y-2.5">
+              <h2 className="text-sm font-semibold">空白页自定义寄语</h2>
+              <div
+                className="rounded-xl border p-4 space-y-2"
+                style={{ background: "var(--org-surface)" }}
+              >
+                <div className="text-xs" style={{ color: "var(--org-muted)" }}>
+                  关闭全部标签页后，空白页第一行会向你的个人名称打招呼，第二行展示这句自定义寄语
+                </div>
+                <input
+                  type="text"
+                  value={appearance.empty_tagline ?? "今天想学点什么？"}
+                  onChange={(e) => updateAppearance({ empty_tagline: e.target.value })}
+                  placeholder="例如：今天想构建什么？ / 今天想学点什么？"
+                  maxLength={120}
+                  className="w-full px-3.5 py-2 rounded-lg border text-sm outline-none focus:border-[var(--org-accent)]"
+                  style={{ background: "var(--org-surface-subtle)" }}
+                />
+              </div>
+            </section>
+
             {/* Desktop Pet Reserved Slot */}
             <section
               className="rounded-xl border border-dashed px-4 py-3.5 flex items-center justify-between opacity-75"
@@ -1226,16 +1321,10 @@ export function SettingsView() {
         {/* MODELS & CLI REGISTRY */}
         {section === "models" && (
           <div className="space-y-6">
-            {/* Unified Active Model Selector Card */}
-            <section
-              className="rounded-2xl border p-5 space-y-4"
-              style={{ background: "var(--org-surface)" }}
-            >
+            {/* Unified Active Model Selector */}
+            <section className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold flex items-center gap-2">
-                  <Sparkles className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                  当前使用模型
-                </h2>
+                <h2 className="text-sm font-semibold">当前使用模型</h2>
                 <span
                   className="text-xs font-mono px-2.5 py-1 rounded-full shrink-0"
                   style={{
@@ -1255,6 +1344,11 @@ export function SettingsView() {
                       } · ${models.bindings.active_model}`}
                 </span>
               </div>
+
+              <div
+                className="rounded-xl border p-4 space-y-4"
+                style={{ background: "var(--org-surface)" }}
+              >
 
               {/* Unified Select */}
               <div className="space-y-1.5">
@@ -1525,6 +1619,7 @@ export function SettingsView() {
                   </div>
                 )}
               </div>
+              </div>
             </section>
 
             {/* Direct API Providers */}
@@ -1757,16 +1852,17 @@ export function SettingsView() {
             </div>
 
             {/* Embedding */}
-            <section
-              className="rounded-xl border p-4 space-y-3"
-              style={{ background: "var(--org-surface)" }}
-            >
+            <section className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">Embedding 向量检索</h3>
-                <span className="text-[11px]" style={{ color: "var(--org-muted)" }}>
+                <h2 className="text-sm font-semibold">Embedding 向量检索</h2>
+                <span className="text-xs" style={{ color: "var(--org-muted)" }}>
                   sqlite-vec: {vecAvailable ? "已启用" : "降级 FTS5"}
                 </span>
               </div>
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{ background: "var(--org-surface)" }}
+              >
               <p className="text-xs" style={{ color: "var(--org-muted)" }}>
                 更换模型时请保持向量维度一致。维度不同会保留原索引，查询仅使用关键词检索，新文档无法写入向量库。
               </p>
@@ -1807,15 +1903,13 @@ export function SettingsView() {
                   />
                 </label>
               </div>
+              </div>
             </section>
 
             {/* Auto-Discover & Verify Local AI CLI Models */}
-            <section className="space-y-3">
+            <section className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold flex items-center gap-2">
-                  <Sparkles className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                  本机 AI CLI
-                </h2>
+                <h2 className="text-sm font-semibold">本机 AI CLI</h2>
 
                 <div className="flex items-center gap-2 shrink-0">
                   <button
@@ -2028,16 +2122,10 @@ export function SettingsView() {
         {/* TERMINAL CONTROL (Dedicated Settings Tab) */}
         {section === "terminal" && (
           <div className="space-y-6">
-            {/* Terminal Runtime & Default Storage CWD Card */}
-            <section
-              className="rounded-2xl border p-5 space-y-3"
-              style={{ background: "var(--org-surface)" }}
-            >
+            {/* Terminal Runtime & Default Storage CWD */}
+            <section className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold flex items-center gap-2">
-                  <TerminalIcon className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                  终端环境与默认目录
-                </h2>
+                <h2 className="text-sm font-semibold">终端环境与默认目录</h2>
 
                 <div className="flex items-center gap-2 shrink-0">
                   <span
@@ -2076,7 +2164,7 @@ export function SettingsView() {
                     type="button"
                     onClick={() => revealRightDockPanel("terminal")}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
-                    style={{ background: "var(--org-surface-subtle)" }}
+                    style={{ background: "var(--org-surface)" }}
                   >
                     <TerminalIcon className="w-3.5 h-3.5" />
                     打开右侧终端
@@ -2085,34 +2173,37 @@ export function SettingsView() {
               </div>
 
               <div
-                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-xs font-mono"
-                style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
+                className="rounded-xl border p-4"
+                style={{ background: "var(--org-surface)" }}
               >
-                <span className="truncate">
-                  {terminalDefaultCwd ||
-                    general.courses_dir.replace(/\/courses\/?$/, "") ||
-                    "~/projects/data"}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleOpenRoot("courses_root")}
-                  title="打开目录"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-sans cursor-pointer hover:border-[var(--org-accent)]"
-                  style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border text-xs font-mono"
+                  style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
                 >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  打开目录
-                </button>
+                  <span className="truncate">
+                    {terminalDefaultCwd ||
+                      general.data_root ||
+                      general.courses_dir.replace(/\/courses\/?$/, "") ||
+                      "~/projects/data"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenRoot("data_root")}
+                    title="打开目录"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-sans cursor-pointer hover:border-[var(--org-accent)]"
+                    style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    打开目录
+                  </button>
+                </div>
               </div>
             </section>
 
             {/* Custom Terminal Shortcuts + AI Install & Debug Assist */}
-            <section className="space-y-3">
+            <section className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-sm font-semibold flex items-center gap-2">
-                  <Wrench className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                  终端快捷命令
-                </h2>
+                <h2 className="text-sm font-semibold">终端快捷命令</h2>
 
                 <button
                   type="button"
@@ -2557,34 +2648,102 @@ export function SettingsView() {
         {/* ABOUT */}
         {section === "about" && (
           <div
-            className="rounded-xl border p-6 space-y-4"
+            className="rounded-xl border p-6 space-y-5"
             style={{ background: "var(--org-surface)" }}
           >
-            <div className="flex items-baseline justify-between">
-              <h2 className="text-lg font-semibold tracking-tight">Organon</h2>
-              <span
-                className="text-xs font-mono px-2.5 py-1 rounded-full"
-                style={{ background: "var(--org-accent-soft)", color: "var(--org-accent)" }}
+            {/* Brand Header: Icon + Name + Version + Reserved Update Button */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <img
+                  src="/organon-icon.svg"
+                  alt="Organon"
+                  className="w-11 h-11 rounded-xl shrink-0"
+                />
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-lg font-bold tracking-tight">Organon</h2>
+                    <span
+                      className="text-xs font-mono px-2.5 py-0.5 rounded-full font-medium"
+                      style={{ background: "var(--org-accent-soft)", color: "var(--org-accent)" }}
+                    >
+                      v{about?.version ?? "0.1"}
+                    </span>
+                  </div>
+                  <div className="text-xs mt-0.5" style={{ color: "var(--org-muted)" }}>
+                    开源协议：{about?.license ?? "MIT License"}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setUpdateCheckMsg(
+                    `当前版本 v${about?.version ?? "0.1"} 已是最新（在线自动更新通道预留，后续版本开放）。`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] transition-colors"
+                style={{ background: "var(--org-surface-subtle)", color: "var(--org-fg)" }}
               >
-                v{about?.version ?? "0.1.0"}
-              </span>
+                <RefreshCw className="w-3.5 h-3.5" />
+                检查更新
+              </button>
             </div>
+
+            {updateCheckMsg && (
+              <div
+                className="text-xs px-3.5 py-2 rounded-lg border"
+                style={{
+                  background: "var(--org-accent-soft)",
+                  borderColor: "var(--org-accent-ring)",
+                  color: "var(--org-accent)",
+                }}
+              >
+                {updateCheckMsg}
+              </div>
+            )}
+
+            {/* Concise Introduction */}
             <p className="text-sm leading-relaxed" style={{ color: "var(--org-muted)" }}>
               {about?.description ??
-                "Organon 是面向硬核自学（数学推导、论文精读、课程复习）的本地优先、按需式交互学习工作台。"}
+                "面向硬核自学的本地优先、按需式交互学习工作台，融合全局知识库混合检索、双引擎 AI 协作、块级流式讲义与真实终端联动。"}
             </p>
-            <div
-              className="rounded-lg border p-3.5 text-xs space-y-1.5 font-mono"
-              style={{ background: "var(--org-surface-subtle)" }}
-            >
-              <div>Python: {about?.python_version ?? "-"}</div>
-              <div>Data Dir: {about?.data_dir ?? "-"}</div>
-              <div>sqlite-vec: {about?.vec_available ? "enabled" : "fallback (FTS5)"}</div>
-              <div>Update Channel: {about?.update_channel ?? "local-git"}</div>
+
+            {/* Consolidated Dependency Versions */}
+            <div className="space-y-2">
+              <div className="text-xs font-semibold" style={{ color: "var(--org-muted)" }}>
+                核心依赖库版本
+              </div>
+              <div
+                className="rounded-xl border p-3.5 grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 text-xs font-mono"
+                style={{ background: "var(--org-surface-subtle)" }}
+              >
+                {Object.entries({
+                  ...(about?.dependencies ?? { Python: about?.python_version ?? "-" }),
+                  React: "19.0",
+                  Vite: "6.4",
+                  "Tailwind CSS": "4.0",
+                  "xterm.js": "5.5",
+                  KaTeX: "0.16",
+                  Shiki: "3.2",
+                }).map(([name, ver]) => (
+                  <div key={name} className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="truncate" style={{ color: "var(--org-muted)" }}>
+                      {name}
+                    </span>
+                    <span className="shrink-0 font-medium">{ver}</span>
+                  </div>
+                ))}
+              </div>
             </div>
-            <p className="text-xs" style={{ color: "var(--org-muted)" }}>
-              版本更新说明：当前为本地源码开发版，可通过 <code className="font-mono">git pull && uv sync</code> 升级。
-            </p>
+
+            {/* License Statement */}
+            <div
+              className="text-xs pt-3 border-t flex items-center justify-between gap-2"
+              style={{ color: "var(--org-muted)" }}
+            >
+              <span>本软件基于 {about?.license ?? "MIT License"} 开源协议发布。</span>
+            </div>
           </div>
         )}
       </div>

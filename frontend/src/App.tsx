@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
-import { BookOpen, FolderOpen, ListChecks, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BookOpen, FolderOpen, Library, ListChecks, RefreshCw } from "lucide-react";
+import { apiFetch } from "@/api/client";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { ConfirmDialogHost } from "@/components/common/ConfirmDialog";
+import { ErrorBoundary } from "@/components/common/ErrorBoundary";
+import { CoursesView } from "@/components/courses/CoursesView";
 import { ChapterView } from "@/components/document/ChapterView";
+import { DocumentViewerTab } from "@/components/kb/DocumentViewerTab";
 import { KnowledgeBaseView } from "@/components/kb/KnowledgeBaseView";
+import { LibraryView } from "@/components/library/LibraryView";
 import { WorkbenchLayout } from "@/components/layout/WorkbenchLayout";
 import { CourseOutlineView } from "@/components/outline/CourseOutlineView";
 import { CreateCourseModal } from "@/components/outline/CreateCourseModal";
@@ -20,7 +25,7 @@ import { useOrganonEvents } from "@/lib/useOrganonEvents";
 import { useCourseStore } from "@/stores/courseStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore, type WorkbenchTab } from "@/stores/workspaceStore";
-import type { CourseDifficulty } from "@/types/api";
+import type { CourseDifficulty, LibraryState } from "@/types/api";
 
 const DIFFICULTY_TEXT: Record<CourseDifficulty, string> = {
   beginner: "入门",
@@ -47,6 +52,7 @@ export function App() {
   const createCourse = useCourseStore((s) => s.createCourse);
   const setSelectedQuestionId = useCourseStore((s) => s.setSelectedQuestionId);
   const openTab = useWorkspaceStore((s) => s.openTab);
+  const activePrimaryTabId = useWorkspaceStore((s) => s.activePrimaryTabId);
   const leftCollapsed = useWorkspaceStore((s) => s.leftCollapsed);
   const leftWidth = useWorkspaceStore((s) => s.leftWidth);
   const toggleLeft = useWorkspaceStore((s) => s.toggleLeft);
@@ -56,8 +62,22 @@ export function App() {
     null
   );
   const [refreshingSection, setRefreshingSection] = useState<
-    "courses" | "kb" | "questions" | null
+    "courses" | "kb" | "library" | "questions" | null
   >(null);
+  const [libraryState, setLibraryState] = useState<LibraryState>({
+    library_dir: "",
+    folders: [],
+    items: [],
+  });
+
+  const loadLibrary = useCallback(async () => {
+    try {
+      const data = await apiFetch<LibraryState>("/api/library");
+      setLibraryState(data);
+    } catch {
+      // Ignore transient load errors on overview
+    }
+  }, []);
 
   const allCourseTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -74,6 +94,12 @@ export function App() {
     return courses.filter((c) => (c.tags ?? []).includes(selectedTagFilter));
   }, [courses, selectedTagFilter]);
 
+  const latestQuestions = useMemo(() => {
+    return [...questions]
+      .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""))
+      .slice(0, 5);
+  }, [questions]);
+
   useOrganonEvents();
 
   useEffect(() => {
@@ -82,7 +108,118 @@ export function App() {
     loadKBDocs().catch(() => {});
     loadKBCategories().catch(() => {});
     loadQuestions().catch(() => {});
-  }, [loadSettings, loadCourses, loadKBDocs, loadKBCategories, loadQuestions]);
+    loadLibrary().catch(() => {});
+  }, [loadSettings, loadCourses, loadKBDocs, loadKBCategories, loadQuestions, loadLibrary]);
+
+  useEffect(() => {
+    if (activePrimaryTabId === "welcome") {
+      loadLibrary().catch(() => {});
+    }
+  }, [activePrimaryTabId, loadLibrary]);
+
+  // Global desktop/web keyboard shortcuts
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (el.isContentEditable) return true;
+      if (el.closest(".xterm")) return true;
+      return false;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+
+      // Allow Escape even when inputs are focused (handled by modals), only intercept shortcuts with mod/alt
+      if (mod && !e.altKey) {
+        // Cmd/Ctrl + Shift + W: Close all tabs in focused pane
+        if (e.shiftKey && key === "w") {
+          e.preventDefault();
+          const ws = useWorkspaceStore.getState();
+          ws.closeAllTabs(ws.focusedPaneId);
+          return;
+        }
+        // Cmd/Ctrl + W: Close active tab in focused pane
+        if (!e.shiftKey && key === "w") {
+          e.preventDefault();
+          const ws = useWorkspaceStore.getState();
+          if (ws.activePrimaryTabId && ws.focusedPaneId) {
+            ws.closeTab(ws.activePrimaryTabId, ws.focusedPaneId);
+          }
+          return;
+        }
+        // Cmd/Ctrl + B: Toggle left sidebar
+        if (!e.shiftKey && key === "b" && !isEditableTarget(e.target)) {
+          e.preventDefault();
+          useWorkspaceStore.getState().toggleLeft();
+          return;
+        }
+        // Cmd/Ctrl + J or Cmd/Ctrl + \: Toggle right dock
+        if (!e.shiftKey && (key === "j" || e.key === "\\") && !isEditableTarget(e.target)) {
+          e.preventDefault();
+          useWorkspaceStore.getState().toggleRight();
+          return;
+        }
+        // Cmd/Ctrl + ,: Open Settings
+        if (!e.shiftKey && e.key === ",") {
+          e.preventDefault();
+          useWorkspaceStore.getState().openTab({ id: "settings", kind: "settings", title: "设置" });
+          return;
+        }
+        // Cmd/Ctrl + 1 / 2 / 3 / 4: Quick switch top-level views (Overview is only opened via Organon logo)
+        if (!e.shiftKey && !isEditableTarget(e.target)) {
+          if (e.key === "1") {
+            e.preventDefault();
+            useWorkspaceStore.getState().openTab({ id: "courses", kind: "courses", title: "课程" });
+            return;
+          }
+          if (e.key === "2") {
+            e.preventDefault();
+            useWorkspaceStore.getState().openTab({ id: "kb", kind: "kb", title: "知识库" });
+            return;
+          }
+          if (e.key === "3") {
+            e.preventDefault();
+            useWorkspaceStore
+              .getState()
+              .openTab({ id: "library", kind: "library", title: "资料库" });
+            return;
+          }
+          if (e.key === "4") {
+            e.preventDefault();
+            useWorkspaceStore
+              .getState()
+              .openTab({ id: "problems", kind: "problems", title: "练习题库" });
+            return;
+          }
+        }
+        // Cmd/Ctrl + Shift + [ / ]: Previous / next tab
+        if (e.shiftKey && (e.key === "[" || e.key === "{" || e.key === "]" || e.key === "}")) {
+          e.preventDefault();
+          const dir = e.key === "[" || e.key === "{" ? -1 : 1;
+          useWorkspaceStore.getState().cycleTab(dir);
+          return;
+        }
+      }
+
+      // Alt + [ / ]: Previous / next tab (works reliably in browsers too)
+      if (e.altKey && !mod && !isEditableTarget(e.target)) {
+        if (e.key === "[") {
+          e.preventDefault();
+          useWorkspaceStore.getState().cycleTab(-1);
+        } else if (e.key === "]") {
+          e.preventDefault();
+          useWorkspaceStore.getState().cycleTab(1);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const activeCourse = courses.find((c) => c.id === activeCourseId) ?? null;
   const uncategorizedCount = kbDocs.filter((d) => !d.category_id).length;
@@ -116,7 +253,7 @@ export function App() {
     });
   };
 
-  const handleOverviewRefresh = async (target: "courses" | "kb" | "questions") => {
+  const handleOverviewRefresh = async (target: "courses" | "kb" | "library" | "questions") => {
     setRefreshingSection(target);
     setOverviewNotice(null);
     try {
@@ -132,6 +269,13 @@ export function App() {
           ok: true,
           text: `知识库已同步本地目录（更新路径 ${res.updated_count}，清理失效 ${res.removed_count}）`,
         });
+      } else if (target === "library") {
+        const data = await apiFetch<LibraryState>("/api/library/refresh", { method: "POST" });
+        setLibraryState(data);
+        setOverviewNotice({
+          ok: true,
+          text: `资料库已重新扫描（共 ${data.folders.length} 个链接目录，${data.items.length} 个文档）`,
+        });
       } else {
         const res = await refreshQuestionsFromDisk();
         setOverviewNotice({
@@ -143,6 +287,18 @@ export function App() {
       setOverviewNotice({ ok: false, text: String(err) });
     } finally {
       setRefreshingSection(null);
+    }
+  };
+
+  const handleOverviewOpenLibraryItemFolder = async (e: React.MouseEvent, itemId: string) => {
+    e.stopPropagation();
+    setOverviewNotice(null);
+    try {
+      await apiFetch(`/api/library/items/${encodeURIComponent(itemId)}/open-folder`, {
+        method: "POST",
+      });
+    } catch (err) {
+      setOverviewNotice({ ok: false, text: String(err) });
     }
   };
 
@@ -161,6 +317,24 @@ export function App() {
   };
 
   const renderTabContent = (tab: WorkbenchTab) => {
+    if (tab.kind === "courses") {
+      return (
+        <CoursesView
+          courses={courses}
+          onSelectCourse={handleSelectCourse}
+          onCreateCourseClick={() => setCreateModalOpen(true)}
+        />
+      );
+    }
+
+    if (tab.kind === "library") {
+      return <LibraryView />;
+    }
+
+    if (tab.kind === "library-doc" && tab.libraryItemId) {
+      return <DocumentViewerTab docId={tab.libraryItemId} source="library" />;
+    }
+
     if (tab.kind === "kb") {
       return (
         <KnowledgeBaseView
@@ -170,6 +344,10 @@ export function App() {
           }}
         />
       );
+    }
+
+    if (tab.kind === "kb-doc" && tab.docId) {
+      return <DocumentViewerTab docId={tab.docId} />;
     }
 
     if (tab.kind === "course-outline" && tab.courseId) {
@@ -376,7 +554,7 @@ export function App() {
             <div className="flex items-center justify-between border-b pb-2.5">
               <h2 className="text-base font-semibold flex items-center gap-2">
                 <FolderOpen className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                全局知识库
+                知识库
                 <span className="text-xs font-mono font-normal" style={{ color: "var(--org-muted)" }}>
                   ({kbCategories.length} 类 · {kbDocs.length} 份
                   {uncategorizedCount > 0 ? ` · ${uncategorizedCount} 未分类` : ""})
@@ -431,16 +609,119 @@ export function App() {
             )}
           </section>
 
-          {/* 3. All Practice Problems */}
+          {/* 3. Library (between Knowledge Base and Practice Problems) */}
           <section className="space-y-3">
             <div className="flex items-center justify-between border-b pb-2.5">
-              <h2 className="text-base font-semibold flex items-center gap-2">
-                <ListChecks className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
-                全部练习题
-                <span className="text-xs font-mono font-normal" style={{ color: "var(--org-muted)" }}>
-                  ({questions.length})
+              <button
+                type="button"
+                onClick={() => openTab({ id: "library", kind: "library", title: "资料库" })}
+                className="text-base font-semibold flex items-center gap-2 cursor-pointer hover:opacity-80 transition-opacity"
+              >
+                <Library className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
+                资料库
+                <span
+                  className="text-xs font-mono font-normal"
+                  style={{ color: "var(--org-muted)" }}
+                >
+                  (前 {Math.min(5, libraryState.items.length)} / 共 {libraryState.items.length})
                 </span>
-              </h2>
+              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => openTab({ id: "library", kind: "library", title: "资料库" })}
+                  className="px-2.5 h-8 rounded-lg border text-xs cursor-pointer transition-colors hover:border-[var(--org-accent)]"
+                  style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOverviewRefresh("library")}
+                  disabled={refreshingSection === "library"}
+                  title="刷新资料库"
+                  className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
+                  style={{ background: "var(--org-surface)" }}
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      refreshingSection === "library" ? "animate-spin" : ""
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+            {libraryState.items.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => openTab({ id: "library", kind: "library", title: "资料库" })}
+                className="w-full px-4 py-3 rounded-xl border text-left text-sm cursor-pointer hover:bg-[var(--org-hover)] transition-colors"
+                style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+              >
+                无（点击进入「资料库」链接本地文档或 Zotero 资源目录）
+              </button>
+            ) : (
+              <div
+                className="divide-y rounded-xl border overflow-hidden"
+                style={{ background: "var(--org-surface)" }}
+              >
+                {libraryState.items.slice(0, 5).map((item) => (
+                  <div
+                    key={item.id}
+                    onClick={() =>
+                      openTab({
+                        id: `library-doc:${item.id}`,
+                        kind: "library-doc",
+                        title: item.display_name,
+                        libraryItemId: item.id,
+                      })
+                    }
+                    className="flex items-center justify-between gap-3 px-4 py-3 text-sm cursor-pointer hover:bg-[var(--org-hover)] transition-colors"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="truncate font-medium">{item.display_name}</span>
+                      <span
+                        className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded shrink-0"
+                        style={{
+                          background: "var(--org-surface-subtle)",
+                          color: "var(--org-muted)",
+                        }}
+                      >
+                        {item.file_ext.replace(/^\./, "")}
+                      </span>
+                      {!item.exists && (
+                        <span className="text-[11px] text-red-500 shrink-0">文件失效</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => handleOverviewOpenLibraryItemFolder(e, item.id)}
+                      title="打开文件所在目录"
+                      className="p-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)] shrink-0"
+                      style={{ background: "var(--org-surface-subtle)" }}
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* 4. Latest 5 Practice Problems */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between border-b pb-2.5">
+              <button
+                type="button"
+                onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
+                className="text-base font-semibold flex items-center gap-2 cursor-pointer hover:opacity-80 transition-opacity"
+              >
+                <ListChecks className="w-4 h-4" style={{ color: "var(--org-accent)" }} />
+                练习题库
+                <span className="text-xs font-mono font-normal" style={{ color: "var(--org-muted)" }}>
+                  (最新 {Math.min(5, questions.length)} / 共 {questions.length})
+                </span>
+              </button>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -467,7 +748,7 @@ export function App() {
                 </button>
               </div>
             </div>
-            {questions.length === 0 ? (
+            {latestQuestions.length === 0 ? (
               <button
                 onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
                 className="w-full px-4 py-3 rounded-xl border text-left text-sm cursor-pointer hover:bg-[var(--org-hover)] transition-colors"
@@ -480,7 +761,7 @@ export function App() {
                 className="divide-y rounded-xl border overflow-hidden"
                 style={{ background: "var(--org-surface)" }}
               >
-                {questions.slice(0, 8).map((q) => (
+                {latestQuestions.map((q) => (
                   <div
                     key={q.id}
                     onClick={() => {
@@ -536,9 +817,21 @@ export function App() {
             onCreateCourseClick={() => setCreateModalOpen(true)}
           />
         }
-        renderTabContent={renderTabContent}
-        chatPanel={<ChatPanel activeCourseId={activeCourseId} />}
-        terminalPanel={<TerminalPanel activeCourseId={activeCourseId} />}
+        renderTabContent={(tab) => (
+          <ErrorBoundary fallbackTitle="标签页内容渲染异常" resetKey={tab.id}>
+            {renderTabContent(tab)}
+          </ErrorBoundary>
+        )}
+        chatPanel={
+          <ErrorBoundary fallbackTitle="AI 伴读面板异常，已安全隔离">
+            <ChatPanel activeCourseId={activeCourseId} />
+          </ErrorBoundary>
+        }
+        terminalPanel={
+          <ErrorBoundary fallbackTitle="终端面板异常，已安全隔离">
+            <TerminalPanel activeCourseId={activeCourseId} />
+          </ErrorBoundary>
+        }
         questionIdeaPanel={<ActiveQuestionIdeaPanel compact />}
         questionAnswerPanel={<ActiveQuestionAnswerPanel compact />}
         questionInteractivePanel={<ActiveQuestionInteractivePanel compact />}

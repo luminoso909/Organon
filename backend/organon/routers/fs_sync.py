@@ -35,9 +35,11 @@ class OpenFolderRequest(BaseModel):
         "chapter_html",
         "kb",
         "question",
+        "data_root",
         "courses_root",
         "kb_root",
         "questions_root",
+        "library_root",
     ]
     resource_id: str | None = None
     course_id: str | None = None
@@ -55,6 +57,62 @@ def _open_in_os_file_manager(path: Path) -> None:
         subprocess.Popen(["xdg-open", str(path)])
 
 
+def _pick_folder_dialog_sync(prompt: str = "选择要链接到本地资料库的文件夹") -> str | None:
+    """Open the native OS folder chooser and return the selected path, or None if cancelled."""
+    system = platform.system()
+    if system == "Darwin":
+        safe_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'POSIX path of (choose folder with prompt "{safe_prompt}")'
+        res = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if res.returncode != 0:
+            return None
+        chosen = res.stdout.strip()
+        return chosen.rstrip("/") or chosen if chosen else None
+    if system == "Windows":
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "if ($f.ShowDialog() -eq 'OK') { $f.SelectedPath }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        chosen = res.stdout.strip()
+        return chosen or None
+    # Linux fallback (zenity / kdialog)
+    for cmd in (
+        ["zenity", "--file-selection", "--directory", f"--title={prompt}"],
+        ["kdialog", "--getexistingdirectory"],
+    ):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+            return None
+        except FileNotFoundError:
+            continue
+    raise RuntimeError("当前系统未检测到可用的文件夹选择弹窗工具，请手动输入路径")
+
+
+@router.post("/fs/pick-folder")
+async def pick_local_folder() -> dict[str, object]:
+    try:
+        chosen = await asyncio.to_thread(_pick_folder_dialog_sync)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    if not chosen:
+        return {"cancelled": True, "path": ""}
+    return {"cancelled": False, "path": chosen}
+
+
 @router.post("/fs/open")
 async def open_local_folder(payload: OpenFolderRequest, request: Request) -> dict[str, object]:
     cfg = request.app.state.config
@@ -69,12 +127,16 @@ async def open_local_folder(payload: OpenFolderRequest, request: Request) -> dic
     rtype = payload.resource_type
     rid = (payload.resource_id or "").strip()
 
-    if rtype == "courses_root":
+    if rtype == "data_root":
+        target = cfg.data_dir
+    elif rtype == "courses_root":
         target = cfg.courses_dir
     elif rtype == "kb_root":
         target = cfg.kb_dir
     elif rtype == "questions_root":
         target = cfg.questions_dir
+    elif rtype == "library_root":
+        target = cfg.library_dir
     elif rtype == "course":
         if not rid:
             raise HTTPException(status_code=400, detail="缺少课程 ID")

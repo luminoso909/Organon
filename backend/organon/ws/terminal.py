@@ -202,16 +202,46 @@ def _lookup_process_name(pgid: int) -> str:
         return ""
 
 
+def _find_active_child_process(shell_pid: int) -> str:
+    """Fallback check: detect any non-shell child process spawned by the PTY shell."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,comm="],
+            stderr=subprocess.DEVNULL,
+            timeout=0.5,
+        )
+        for line in out.decode("utf-8", errors="replace").splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+            except ValueError:
+                continue
+            if ppid != shell_pid or pid == shell_pid:
+                continue
+            name = Path(parts[2].strip()).name
+            if name and name not in {"zsh", "-zsh", "bash", "-bash", "sh", "-sh", "ps"}:
+                return name
+        return ""
+    except Exception:
+        return ""
+
+
 def inspect_pty_foreground(master_fd: int, shell_pid: int) -> tuple[bool, str]:
-    """Return (busy, foreground_process_name) by comparing PTY foreground PGID to shell PID."""
+    """Return (busy, foreground_process_name) via controlling PTY PGID + child-process fallback."""
     try:
         fg_pgid = os.tcgetpgrp(master_fd)
     except OSError:
-        return (False, "")
-    if fg_pgid <= 0 or fg_pgid == shell_pid:
-        return (False, "")
-    proc_name = _lookup_process_name(fg_pgid) or "active-process"
-    return (True, proc_name)
+        fg_pgid = -1
+    if fg_pgid > 0 and fg_pgid != shell_pid:
+        proc_name = _lookup_process_name(fg_pgid) or _find_active_child_process(shell_pid)
+        return (True, proc_name or "active-process")
+    child_name = _find_active_child_process(shell_pid)
+    if child_name:
+        return (True, child_name)
+    return (False, "")
 
 
 def get_terminal_runtime_status(app: Any) -> dict[str, Any]:
@@ -368,6 +398,13 @@ async def ws_terminal(
     if course_id:
         env["ORGANON_COURSE_ID"] = course_id
 
+    def _attach_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
     loop = asyncio.get_running_loop()
     master_fd, slave_fd = pty.openpty()
     try:
@@ -375,7 +412,7 @@ async def ws_terminal(
         os.set_blocking(master_fd, False)
         proc = subprocess.Popen(
             [shell, "-i"], stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-            cwd=str(cwd), env=env, start_new_session=True,
+            cwd=str(cwd), env=env, preexec_fn=_attach_ctty,
         )
     except BaseException:
         os.close(master_fd)

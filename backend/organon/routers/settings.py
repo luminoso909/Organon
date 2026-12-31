@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 import os
 import platform
@@ -405,12 +406,33 @@ def load_settings(
         else AppSettings.model_validate(json.loads(row["value_json"]))
     )
     if default_general is not None:
+        if not settings.general.data_root.strip():
+            settings.general.data_root = default_general.data_root
+        root_base = Path(settings.general.data_root or default_general.data_root).expanduser()
         if not settings.general.courses_dir.strip():
-            settings.general.courses_dir = default_general.courses_dir
+            settings.general.courses_dir = (
+                str(root_base / "courses")
+                if settings.general.data_root.strip()
+                else default_general.courses_dir
+            )
         if not settings.general.kb_dir.strip():
-            settings.general.kb_dir = default_general.kb_dir
+            settings.general.kb_dir = (
+                str(root_base / "kb")
+                if settings.general.data_root.strip()
+                else default_general.kb_dir
+            )
         if not settings.general.questions_dir.strip():
-            settings.general.questions_dir = default_general.questions_dir
+            settings.general.questions_dir = (
+                str(root_base / "questions")
+                if settings.general.data_root.strip()
+                else default_general.questions_dir
+            )
+        if not settings.general.library_dir.strip():
+            settings.general.library_dir = (
+                str(root_base / "library")
+                if settings.general.data_root.strip()
+                else default_general.library_dir
+            )
     secrets = load_provider_secrets(db) if with_secrets else {}
     for provider in settings.models.providers:
         provider.api_key = secrets.get(provider.id, "")
@@ -419,9 +441,11 @@ def load_settings(
 
 def default_general_from_config(cfg: object) -> GeneralSettings:
     return GeneralSettings(
+        data_root=str(getattr(cfg, "data_dir", "")),
         courses_dir=str(getattr(cfg, "courses_dir", "")),
         kb_dir=str(getattr(cfg, "kb_dir", "")),
         questions_dir=str(getattr(cfg, "questions_dir", "")),
+        library_dir=str(getattr(cfg, "library_dir", "")),
     )
 
 
@@ -432,9 +456,17 @@ def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
         return
     cfg = state.config
     # Validate every directory before changing any live service.
-    for value in (general.courses_dir, general.kb_dir, general.questions_dir):
+    for value in (
+        general.data_root,
+        general.courses_dir,
+        general.kb_dir,
+        general.questions_dir,
+        general.library_dir,
+    ):
         if value.strip():
             Path(value).expanduser().resolve().mkdir(parents=True, exist_ok=True)
+    if general.data_root.strip():
+        cfg.data_dir = Path(general.data_root).expanduser().resolve()
     if general.courses_dir.strip():
         c_dir = Path(general.courses_dir).expanduser().resolve()
         cfg.courses_dir = c_dir
@@ -448,6 +480,11 @@ def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
         cfg.questions_dir = q_dir
         if hasattr(state, "question_service"):
             state.question_service.questions_dir = q_dir
+    if general.library_dir.strip():
+        l_dir = Path(general.library_dir).expanduser().resolve()
+        cfg.library_dir = l_dir
+        if hasattr(state, "library_service"):
+            state.library_service.library_dir = l_dir
 
 
 def save_settings(db: Database, settings: AppSettings) -> AppSettings:
@@ -643,15 +680,28 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
             avatar_filename=current.profile.avatar_filename,
         )
     if payload.general is not None:
+        resolved_root = Path(
+            payload.general.data_root.strip() or current.general.data_root or default_gen.data_root
+        ).expanduser().resolve()
         updated.general = GeneralSettings(
+            data_root=str(resolved_root),
             courses_dir=str(
-                Path(payload.general.courses_dir or default_gen.courses_dir).expanduser().resolve()
+                Path(payload.general.courses_dir.strip() or (resolved_root / "courses"))
+                .expanduser()
+                .resolve()
             ),
             kb_dir=str(
-                Path(payload.general.kb_dir or default_gen.kb_dir).expanduser().resolve()
+                Path(payload.general.kb_dir.strip() or (resolved_root / "kb"))
+                .expanduser()
+                .resolve()
             ),
             questions_dir=str(
-                Path(payload.general.questions_dir or default_gen.questions_dir)
+                Path(payload.general.questions_dir.strip() or (resolved_root / "questions"))
+                .expanduser()
+                .resolve()
+            ),
+            library_dir=str(
+                Path(payload.general.library_dir.strip() or (resolved_root / "library"))
                 .expanduser()
                 .resolve()
             ),
@@ -843,18 +893,38 @@ async def test_provider(provider_id: str, request: Request) -> dict[str, object]
         }
 
 
+def _collect_dependency_versions() -> dict[str, str]:
+    pkgs = (
+        ("FastAPI", "fastapi"),
+        ("Uvicorn", "uvicorn"),
+        ("Pydantic", "pydantic"),
+        ("PyMuPDF", "PyMuPDF"),
+        ("sqlite-vec", "sqlite-vec"),
+        ("OpenAI SDK", "openai"),
+        ("HTTPX", "httpx"),
+        ("mobi", "mobi"),
+        ("watchfiles", "watchfiles"),
+    )
+    versions: dict[str, str] = {"Python": platform.python_version()}
+    for label, dist in pkgs:
+        try:
+            versions[label] = importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return versions
+
+
 @router.get("/about", response_model=AboutResponse)
 async def get_about(request: Request) -> AboutResponse:
-    cfg = request.app.state.config
     db: Database = request.app.state.db
     return AboutResponse(
-        version=__version__,
+        version="0.1",
         description=(
-            "Organon 是面向硬核自学（数学推导、论文精读、课程复习）的本地优先、"
-            "按需式交互学习工作台，融合全局知识库混合检索、双引擎（Direct API + "
-            "原生 CLI Agent）协作、块级流式教材生成与真实终端联动。"
+            "面向硬核自学的本地优先、按需式交互学习工作台，"
+            "融合全局知识库混合检索、双引擎 AI 协作、块级流式讲义与真实终端联动。"
         ),
-        data_dir=str(cfg.data_dir),
+        license="MIT License",
         python_version=platform.python_version(),
         vec_available=db.vec_available,
+        dependencies=_collect_dependency_versions(),
     )

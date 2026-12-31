@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   CheckCircle2,
@@ -325,37 +326,48 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
       <div className="org-content-container space-y-6 pb-12">
         {/* Course Header */}
         <div className="flex flex-wrap items-start justify-between gap-4 border-b pb-4">
-          <div className="min-w-0 space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-semibold tracking-tight">{course.title}</h1>
-              <span
-                className="text-xs px-2.5 py-0.5 rounded-full font-medium"
-                style={{
-                  background:
-                    course.outline_status === "confirmed"
-                      ? "var(--org-accent-soft)"
-                      : "var(--org-surface-subtle)",
-                  color:
-                    course.outline_status === "confirmed"
-                      ? "var(--org-accent)"
-                      : "var(--org-muted)",
-                }}
-              >
-                {course.outline_status === "confirmed" ? "已规划完毕" : "大纲规划中"}
-              </span>
-              <span
-                className="text-xs px-2.5 py-0.5 rounded-full font-medium"
-                style={{
-                  background: "var(--org-surface-subtle)",
-                  color: "var(--org-fg)",
-                }}
-              >
-                难度：{difficultyMeta.label}
-              </span>
+          <div className="flex items-start gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => openTab({ id: "courses", kind: "courses", title: "课程" })}
+              title="返回课程列表"
+              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] shrink-0 mt-0.5"
+              style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl font-semibold tracking-tight">{course.title}</h1>
+                <span
+                  className="text-xs px-2.5 py-0.5 rounded-full font-medium"
+                  style={{
+                    background:
+                      course.outline_status === "confirmed"
+                        ? "var(--org-accent-soft)"
+                        : "var(--org-surface-subtle)",
+                    color:
+                      course.outline_status === "confirmed"
+                        ? "var(--org-accent)"
+                        : "var(--org-muted)",
+                  }}
+                >
+                  {course.outline_status === "confirmed" ? "已规划完毕" : "大纲规划中"}
+                </span>
+                <span
+                  className="text-xs px-2.5 py-0.5 rounded-full font-medium"
+                  style={{
+                    background: "var(--org-surface-subtle)",
+                    color: "var(--org-fg)",
+                  }}
+                >
+                  难度：{difficultyMeta.label}
+                </span>
+              </div>
+              <p className="text-xs font-mono" style={{ color: "var(--org-muted)" }}>
+                {course.local_path || course.slug}
+              </p>
             </div>
-            <p className="text-xs font-mono" style={{ color: "var(--org-muted)" }}>
-              {course.local_path || course.slug}
-            </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -363,41 +375,44 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
               <button
                 type="button"
                 onClick={() => setEditingConfirmed((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
-                style={{ background: "var(--org-surface)" }}
+                title={editingConfirmed ? "返回课程总览" : "调整规划"}
+                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
+                style={{
+                  background: editingConfirmed ? "var(--org-accent-soft)" : "var(--org-surface)",
+                  borderColor: editingConfirmed ? "var(--org-accent)" : undefined,
+                  color: editingConfirmed ? "var(--org-accent)" : "var(--org-fg)",
+                }}
               >
-                <Pencil className="w-3.5 h-3.5" />
-                {editingConfirmed ? "返回课程总览" : "调整规划"}
+                <Pencil className="w-4 h-4" />
               </button>
             )}
             <button
               type="button"
               onClick={handleOpenFolder}
               title="打开该课程本地文件夹"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
+              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
               style={{ background: "var(--org-surface)" }}
             >
-              <FolderOpen className="w-3.5 h-3.5" />
-              本地文件夹
+              <FolderOpen className="w-4 h-4" />
             </button>
             <button
               type="button"
               onClick={handleRefresh}
               disabled={refreshing}
               title="扫描本地路径刷新课程"
-              className="p-2 rounded-lg border cursor-pointer hover:border-[var(--org-accent)]"
+              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
               style={{ background: "var(--org-surface)" }}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
             <button
               type="button"
               onClick={handleDeleteCourse}
               title="删除此课程"
-              className="p-2 rounded-lg border cursor-pointer opacity-60 hover:opacity-100 hover:border-red-300 hover:text-red-600"
+              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all opacity-70 hover:opacity-100 hover:border-red-300 hover:text-red-600"
               style={{ background: "var(--org-surface)" }}
             >
-              <Trash2 className="w-3.5 h-3.5" />
+              <Trash2 className="w-4 h-4" />
             </button>
           </div>
         </div>

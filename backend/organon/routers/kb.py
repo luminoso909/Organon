@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import mimetypes
 import sqlite3
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from organon.kb.retriever import KBService
@@ -117,6 +120,41 @@ async def get_document(doc_id: str, request: Request) -> dict[str, object]:
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return doc
+
+
+@router.get("/documents/{doc_id}/content")
+async def get_document_content(doc_id: str, request: Request) -> dict[str, object]:
+    kb: KBService = request.app.state.kb
+    content = kb.get_document_content(doc_id)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return content
+
+
+@router.get("/documents/{doc_id}/file")
+async def get_document_file(doc_id: str, request: Request) -> FileResponse:
+    kb: KBService = request.app.state.kb
+    res = kb.get_document_file_path(doc_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    doc, file_path = res
+    if file_path is None or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Original document file not found")
+    ext = file_path.suffix.lower()
+    if ext == ".pdf":
+        media_type = "application/pdf"
+    elif ext in {".md", ".markdown", ".txt"}:
+        media_type = "text/plain; charset=utf-8"
+    elif ext == ".epub":
+        media_type = "application/epub+zip"
+    else:
+        media_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+    safe_name = quote(f"{doc['title']}{ext}")
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        headers={"Content-Disposition": f"inline; filename*=UTF-8''{safe_name}"},
+    )
 
 
 @router.patch("/documents/{doc_id}/category")

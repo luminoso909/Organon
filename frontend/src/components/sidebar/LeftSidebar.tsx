@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -8,7 +9,10 @@ import {
   FileText,
   FolderOpen,
   GraduationCap,
+  GripVertical,
+  Library,
   ListChecks,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -31,6 +35,66 @@ interface LeftSidebarProps {
   onToggleCollapse: () => void;
   onSelectCourse: (courseId: string) => void;
   onCreateCourseClick: () => void;
+}
+
+type SidebarNavId = "library" | "courses" | "kb" | "problems";
+
+interface SidebarNavConfig {
+  order: SidebarNavId[];
+  hidden: SidebarNavId[];
+}
+
+const SIDEBAR_NAV_STORAGE_KEY = "organon.sidebar.navConfig.v1";
+const DEFAULT_NAV_ORDER: SidebarNavId[] = ["courses", "kb", "library", "problems"];
+
+function normalizeLegacyNavId(id: string): SidebarNavId | null {
+  if (id === "welcome") return "courses";
+  if (id === "library" || id === "courses" || id === "kb" || id === "problems") {
+    return id;
+  }
+  return null;
+}
+
+function loadSidebarNavConfig(): SidebarNavConfig {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_NAV_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SidebarNavConfig>;
+      const seen = new Set<SidebarNavId>();
+      const order: SidebarNavId[] = [];
+      if (Array.isArray(parsed.order)) {
+        for (const rawId of parsed.order) {
+          const id = typeof rawId === "string" ? normalizeLegacyNavId(rawId) : null;
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            order.push(id);
+          }
+        }
+      }
+      for (const id of DEFAULT_NAV_ORDER) {
+        if (!seen.has(id)) order.push(id);
+      }
+      const hiddenSet = new Set<SidebarNavId>();
+      if (Array.isArray(parsed.hidden)) {
+        for (const rawId of parsed.hidden) {
+          const id = typeof rawId === "string" ? normalizeLegacyNavId(rawId) : null;
+          if (id) hiddenSet.add(id);
+        }
+      }
+      return { order, hidden: Array.from(hiddenSet) };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { order: [...DEFAULT_NAV_ORDER], hidden: [] };
+}
+
+function saveSidebarNavConfig(cfg: SidebarNavConfig): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_NAV_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // Ignore storage write errors
+  }
 }
 
 function StatusDot({ status }: { status: ChapterStatus }) {
@@ -75,6 +139,171 @@ export function LeftSidebar({
   const [modelBubblePos, setModelBubblePos] = useState<{ top: number; left: number } | null>(null);
   const railModelBtnRef = useRef<HTMLButtonElement | null>(null);
   const modelBubbleRef = useRef<HTMLDivElement | null>(null);
+
+  const [navConfig, setNavConfig] = useState<SidebarNavConfig>(() => loadSidebarNavConfig());
+  const [morePopover, setMorePopover] = useState<{
+    mode: "menu" | "edit";
+    top: number;
+    left: number;
+  } | null>(null);
+  const [draggingNavId, setDraggingNavId] = useState<SidebarNavId | null>(null);
+  const navEditRowRefs = useRef<Partial<Record<SidebarNavId, HTMLDivElement | null>>>({});
+  const suppressNavToggleClickRef = useRef(false);
+  const morePopoverRef = useRef<HTMLDivElement | null>(null);
+  const moreBtnExpandedRef = useRef<HTMLButtonElement | null>(null);
+  const moreBtnCollapsedRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    saveSidebarNavConfig(navConfig);
+  }, [navConfig]);
+
+  useEffect(() => {
+    if (!morePopover) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        (morePopoverRef.current && target && morePopoverRef.current.contains(target)) ||
+        (moreBtnExpandedRef.current && target && moreBtnExpandedRef.current.contains(target)) ||
+        (moreBtnCollapsedRef.current && target && moreBtnCollapsedRef.current.contains(target))
+      ) {
+        return;
+      }
+      setMorePopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMorePopover(null);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [morePopover]);
+
+  const navMetaMap: Record<
+    SidebarNavId,
+    { label: string; icon: typeof Library; onClick: () => void }
+  > = useMemo(
+    () => ({
+      library: {
+        label: "资料库",
+        icon: Library,
+        onClick: () => openTab({ id: "library", kind: "library", title: "资料库" }),
+      },
+      courses: {
+        label: "课程",
+        icon: GraduationCap,
+        onClick: () => openTab({ id: "courses", kind: "courses", title: "课程" }),
+      },
+      kb: {
+        label: "知识库",
+        icon: Database,
+        onClick: () => openTab({ id: "kb", kind: "kb", title: "知识库" }),
+      },
+      problems: {
+        label: "练习题库",
+        icon: ListChecks,
+        onClick: () => openTab({ id: "problems", kind: "problems", title: "练习题库" }),
+      },
+    }),
+    [openTab]
+  );
+
+  const visibleNavIds = useMemo(
+    () => navConfig.order.filter((id) => !navConfig.hidden.includes(id)),
+    [navConfig]
+  );
+  const hiddenNavIds = useMemo(
+    () => navConfig.order.filter((id) => navConfig.hidden.includes(id)),
+    [navConfig]
+  );
+
+  const toggleNavVisibility = (id: SidebarNavId) => {
+    setNavConfig((prev) => {
+      const isHidden = prev.hidden.includes(id);
+      return {
+        ...prev,
+        hidden: isHidden ? prev.hidden.filter((x) => x !== id) : [...prev.hidden, id],
+      };
+    });
+  };
+
+  const startNavPointerDrag = (
+    e: React.PointerEvent,
+    id: SidebarNavId,
+    immediate = false
+  ) => {
+    if (e.button !== 0) return;
+    if (immediate) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    const startY = e.clientY;
+    let active = immediate;
+    if (active) {
+      setDraggingNavId(id);
+    }
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const clientY = ev.clientY;
+      if (!active) {
+        if (Math.abs(clientY - startY) < 4) return;
+        active = true;
+        suppressNavToggleClickRef.current = true;
+        setDraggingNavId(id);
+      }
+      setNavConfig((prev) => {
+        const curIdx = prev.order.indexOf(id);
+        if (curIdx === -1) return prev;
+        let targetIdx = 0;
+        for (const otherId of prev.order) {
+          if (otherId === id) continue;
+          const el = navEditRowRefs.current[otherId];
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          const midY = rect.top + rect.height / 2;
+          if (clientY > midY) {
+            targetIdx += 1;
+          }
+        }
+        if (targetIdx === curIdx) return prev;
+        const nextOrder = prev.order.filter((x) => x !== id);
+        nextOrder.splice(targetIdx, 0, id);
+        return { ...prev, order: nextOrder };
+      });
+    };
+
+    const onPointerUp = () => {
+      if (active) {
+        setDraggingNavId(null);
+        window.setTimeout(() => {
+          suppressNavToggleClickRef.current = false;
+        }, 0);
+      }
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  };
+
+  const handleToggleMorePopover = (triggerEl: HTMLButtonElement | null) => {
+    if (morePopover) {
+      setMorePopover(null);
+      return;
+    }
+    const rect = triggerEl?.getBoundingClientRect();
+    if (!rect) return;
+    setMorePopover({
+      mode: "menu",
+      top: Math.min(rect.bottom + 6, window.innerHeight - 280),
+      left: collapsed ? rect.right + 10 : Math.max(10, rect.left),
+    });
+  };
 
   useEffect(() => {
     if (!collapsed) setModelBubblePos(null);
@@ -183,48 +412,46 @@ export function LeftSidebar({
           </button>
         </div>
 
-        {/* Upper Vertical Navigation Icons: 课程 · 知识库 · 练习题库 (pixel-locked to expanded nav) */}
-        <div className="flex-1 w-full py-2.5 flex flex-col items-center gap-1">
-          <button
-            type="button"
-            onClick={openOverview}
-            data-active={activePrimaryTabId === "welcome" ? "true" : "false"}
-            title="课程"
-            className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
-          >
-            <GraduationCap className="w-4 h-4" />
-          </button>
+        {/* Upper Vertical Navigation Icons (pixel-locked to expanded nav) */}
+        <div className="flex-1 w-full py-1.5 flex flex-col items-center gap-0.5">
+          {visibleNavIds.map((id) => {
+            const meta = navMetaMap[id];
+            const Icon = meta.icon;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={meta.onClick}
+                data-active={activePrimaryTabId === id ? "true" : "false"}
+                title={meta.label}
+                className="org-nav-btn w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+              >
+                <Icon className="w-4 h-4" />
+              </button>
+            );
+          })}
 
           <button
+            ref={moreBtnCollapsedRef}
             type="button"
-            onClick={() => openTab({ id: "kb", kind: "kb", title: "知识库" })}
-            data-active={activePrimaryTabId === "kb" ? "true" : "false"}
-            title="知识库"
-            className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
+            onClick={() => handleToggleMorePopover(moreBtnCollapsedRef.current)}
+            data-active={morePopover ? "true" : "false"}
+            title="更多 / 编辑侧栏"
+            className="org-nav-btn org-nav-muted w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
           >
-            <Database className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
-            data-active={activePrimaryTabId === "problems" ? "true" : "false"}
-            title="练习题库"
-            className="org-nav-btn w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
-          >
-            <ListChecks className="w-4 h-4" />
+            <MoreHorizontal className="w-4 h-4" />
           </button>
         </div>
 
         {/* Bottom: Active CLI / Model Icon (above Settings) + Settings Icon (pixel-locked to expanded footer) */}
-        <div className="w-full py-2.5 border-t flex flex-col items-center gap-1 shrink-0">
+        <div className="w-full py-1.5 border-t flex flex-col items-center gap-0.5 shrink-0">
           <button
             ref={railModelBtnRef}
             type="button"
             onClick={handleToggleCollapsedModelBubble}
             data-active={modelBubblePos ? "true" : "false"}
             title={activeModelInfo.label}
-            className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
+            className="org-nav-btn org-nav-muted w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
           >
             {activeModelInfo.engine === "cli" ? (
               <TerminalIcon className="w-4 h-4" />
@@ -238,7 +465,7 @@ export function LeftSidebar({
             onClick={() => openTab({ id: "settings", kind: "settings", title: "设置" })}
             data-active={activePrimaryTabId === "settings" ? "true" : "false"}
             title="设置"
-            className="org-nav-btn org-nav-muted w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer"
+            className="org-nav-btn org-nav-muted w-9 h-8 rounded-lg flex items-center justify-center cursor-pointer"
           >
             <Settings className="w-4 h-4" />
           </button>
@@ -262,25 +489,28 @@ export function LeftSidebar({
             type="button"
             onClick={openOverview}
             title="回到总览页面"
-            className="flex items-center gap-2 px-1.5 py-1 cursor-pointer select-none min-w-0 bg-transparent border-0"
+            className="flex items-center gap-2 px-1.5 py-0.5 cursor-pointer select-none min-w-0 bg-transparent border-0 focus:outline-none"
             style={{ color: "var(--org-fg)" }}
           >
             <svg
-              viewBox="0 0 24 24"
+              viewBox="210 230 604 560"
               fill="none"
               aria-hidden="true"
-              className="w-[18px] h-[18px] shrink-0"
+              className="w-[17px] h-[17px] shrink-0"
             >
               <path
-                d="M3.6 19.2H9.1V17L5.3 13.7V8.6L9 4.8H15L18.7 8.6V13.7L14.9 17V19.2H20.4"
-                stroke="currentColor"
-                strokeWidth="2.45"
-                strokeLinecap="square"
-                strokeLinejoin="miter"
-                strokeMiterlimit="3"
+                fill="currentColor"
+                d="M256 740.323 A9 9 0 0 1 247 731.323 L247 686.323 A9 9 0 0 1 256 677.323 L328.327 677.323 A246 246 0 1 1 695.673 677.323 L768 677.323 A9 9 0 0 1 777 686.323 L777 731.323 A9 9 0 0 1 768 740.323 L609.5 740.323 A9 9 0 0 1 600.5 731.323 L600.5 679.616 A12 12 0 0 1 606.284 669.351 A182 182 0 1 0 417.716 669.351 A12 12 0 0 1 423.5 679.616 L423.5 731.323 A9 9 0 0 1 414.5 740.323 Z"
               />
+              <rect x="473.5" y="663.323" width="77" height="77" rx="11" fill="#275FEC" />
             </svg>
-            <span className="font-semibold text-[14.5px] tracking-[-0.02em] truncate">
+            <span
+              className="font-black text-[18px] tracking-[0.045em] leading-[1.35] whitespace-nowrap"
+              style={{
+                fontFamily:
+                  '"Arial Rounded MT Bold", "SF Pro Rounded", ui-rounded, "Hiragino Maru Gothic ProN", "Nunito", system-ui, sans-serif',
+              }}
+            >
               Organon
             </span>
           </button>
@@ -295,41 +525,39 @@ export function LeftSidebar({
           </button>
         </div>
 
-        {/* Top Navigation (Strict Order: 课程 -> 知识库 -> 练习题库; pixel-locked to collapsed rail) */}
-        <div className="p-2.5 flex flex-col gap-1 border-b shrink-0">
-          <button
-            type="button"
-            onClick={openOverview}
-            data-active={activePrimaryTabId === "welcome" ? "true" : "false"}
-            className="org-nav-btn w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
-          >
-            <GraduationCap className="w-4 h-4 shrink-0" />
-            <span>课程</span>
-          </button>
+        {/* Top Navigation (Customizable order & visibility + More menu; pixel-locked to collapsed rail) */}
+        <div className="px-2 py-1.5 flex flex-col gap-0.5 border-b shrink-0">
+          {visibleNavIds.map((id) => {
+            const meta = navMetaMap[id];
+            const Icon = meta.icon;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={meta.onClick}
+                data-active={activePrimaryTabId === id ? "true" : "false"}
+                className="org-nav-btn w-full h-8 flex items-center gap-2.5 px-2.5 rounded-lg text-sm font-medium cursor-pointer focus:outline-none"
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{meta.label}</span>
+              </button>
+            );
+          })}
 
           <button
+            ref={moreBtnExpandedRef}
             type="button"
-            onClick={() => openTab({ id: "kb", kind: "kb", title: "知识库" })}
-            data-active={activePrimaryTabId === "kb" ? "true" : "false"}
-            className="org-nav-btn w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
+            onClick={() => handleToggleMorePopover(moreBtnExpandedRef.current)}
+            data-active={morePopover ? "true" : "false"}
+            className="org-nav-btn org-nav-muted w-full h-8 flex items-center gap-2.5 px-2.5 rounded-lg text-sm font-medium cursor-pointer focus:outline-none"
           >
-            <Database className="w-4 h-4 shrink-0" />
-            <span>知识库</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
-            data-active={activePrimaryTabId === "problems" ? "true" : "false"}
-            className="org-nav-btn w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
-          >
-            <ListChecks className="w-4 h-4 shrink-0" />
-            <span>练习题库</span>
+            <MoreHorizontal className="w-4 h-4 shrink-0" />
+            <span>更多</span>
           </button>
         </div>
 
-        {/* Course Workspace Header + Prominent "+ 新建课程" Button */}
-        <div className="px-3 pt-3.5 pb-2 space-y-2.5 shrink-0">
+        {/* Course Workspace Header + Compact "+ 新建课程" Button */}
+        <div className="px-2.5 pt-2 pb-1.5 space-y-1.5 shrink-0">
           <div className="flex items-center justify-between px-1">
             <span
               className="text-xs font-semibold uppercase tracking-wider"
@@ -352,7 +580,7 @@ export function LeftSidebar({
             type="button"
             onClick={onCreateCourseClick}
             data-active={createModalOpen ? "true" : "false"}
-            className="org-create-course-btn w-full flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-create-course-btn w-full flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium cursor-pointer"
           >
             <Plus className="w-4 h-4 shrink-0" />
             <span>新建课程</span>
@@ -366,7 +594,7 @@ export function LeftSidebar({
         </div>
 
         {/* Expandable Course -> Chapters Tree */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-2.5 py-1 space-y-1">
+        <div className="flex-1 min-h-0 overflow-y-auto px-2 py-0.5 space-y-0.5">
           {courses.length === 0 ? (
             <div className="px-3 py-4 text-xs text-center" style={{ color: "var(--org-muted)" }}>
               暂无课程，点击上方「新建课程」开始
@@ -382,7 +610,7 @@ export function LeftSidebar({
                   {/* Course Main Row: [>] [Course Title] [Folder] */}
                   <div
                     data-active={isCourseTabActive ? "true" : "false"}
-                    className="org-nav-btn group flex items-center gap-1 px-1.5 py-1.5 rounded-xl"
+                    className="org-nav-btn group flex items-center gap-1 px-1.5 py-1 rounded-lg"
                   >
                     <button
                       type="button"
@@ -491,17 +719,6 @@ export function LeftSidebar({
                                   <span className="truncate">
                                     {ch.chapter_number}. {ch.title}
                                   </span>
-                                  {hasChildren && (
-                                    <span
-                                      className="ml-auto text-[10px] font-mono px-1 rounded shrink-0"
-                                      style={{
-                                        background: "var(--org-surface-subtle)",
-                                        color: "var(--org-muted)",
-                                      }}
-                                    >
-                                      {interactiveItems.length}
-                                    </span>
-                                  )}
                                 </button>
                               </div>
 
@@ -587,7 +804,7 @@ export function LeftSidebar({
         </div>
 
         {/* Bottom Footer: Active Model Quick Switch + Settings Trigger (pixel-locked to collapsed rail) */}
-        <div className="p-2.5 border-t shrink-0 flex flex-col gap-1">
+        <div className="px-2 py-1.5 border-t shrink-0 flex flex-col gap-0.5">
           <button
             type="button"
             onClick={() => {
@@ -595,7 +812,7 @@ export function LeftSidebar({
               openTab({ id: "settings", kind: "settings", title: "设置" });
             }}
             title="切换模型"
-            className="org-nav-btn org-nav-muted w-full h-10 flex items-center justify-between gap-2 px-3 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn org-nav-muted w-full h-8 flex items-center justify-between gap-2 px-2.5 rounded-lg text-sm font-medium cursor-pointer"
           >
             <span className="flex items-center gap-2.5 min-w-0">
               {activeModelInfo.engine === "cli" ? (
@@ -620,13 +837,131 @@ export function LeftSidebar({
             type="button"
             onClick={() => openTab({ id: "settings", kind: "settings", title: "设置" })}
             data-active={activePrimaryTabId === "settings" ? "true" : "false"}
-            className="org-nav-btn org-nav-muted w-full h-10 flex items-center gap-2.5 px-3 rounded-xl text-sm font-medium cursor-pointer"
+            className="org-nav-btn org-nav-muted w-full h-8 flex items-center gap-2.5 px-2.5 rounded-lg text-sm font-medium cursor-pointer"
           >
             <Settings className="w-4 h-4 shrink-0" />
             <span>设置</span>
           </button>
         </div>
       </div>
+
+      {/* More / Customize Sidebar Floating Popover */}
+      {morePopover && (
+        <div
+          ref={morePopoverRef}
+          style={{
+            position: "fixed",
+            top: morePopover.top,
+            left: morePopover.left,
+            background: "var(--org-surface)",
+          }}
+          className="z-50 w-56 rounded-2xl border shadow-xl overflow-hidden text-sm"
+        >
+          {morePopover.mode === "menu" ? (
+            <div className="py-1.5">
+              {hiddenNavIds.map((id) => {
+                const meta = navMetaMap[id];
+                const Icon = meta.icon;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      meta.onClick();
+                      setMorePopover(null);
+                    }}
+                    className="w-full px-3.5 py-2 flex items-center gap-2.5 text-left hover:bg-[var(--org-hover)] cursor-pointer transition-colors"
+                  >
+                    <Icon className="w-4 h-4 shrink-0 opacity-80" />
+                    <span>{meta.label}</span>
+                  </button>
+                );
+              })}
+              {hiddenNavIds.length > 0 && (
+                <div className="my-1 border-t" style={{ borderColor: "var(--org-border)" }} />
+              )}
+              <button
+                type="button"
+                onClick={() => setMorePopover((prev) => (prev ? { ...prev, mode: "edit" } : null))}
+                className="w-full px-3.5 py-2 text-left hover:bg-[var(--org-hover)] cursor-pointer transition-colors"
+              >
+                编辑侧栏...
+              </button>
+            </div>
+          ) : (
+            <div className="p-3 space-y-2">
+              <div className="flex items-center justify-between px-1 pb-1">
+                <span className="text-xs font-medium" style={{ color: "var(--org-muted)" }}>
+                  自定义侧边栏
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMorePopover(null)}
+                  className="px-2.5 py-0.5 rounded-lg text-xs font-semibold cursor-pointer"
+                  style={{
+                    background: "var(--org-accent-soft)",
+                    color: "var(--org-accent)",
+                  }}
+                >
+                  完成
+                </button>
+              </div>
+              <div className="space-y-0.5">
+                {navConfig.order.map((id) => {
+                  const meta = navMetaMap[id];
+                  const Icon = meta.icon;
+                  const visible = !navConfig.hidden.includes(id);
+                  const isDragging = draggingNavId === id;
+                  return (
+                    <div
+                      key={id}
+                      ref={(el) => {
+                        navEditRowRefs.current[id] = el;
+                      }}
+                      onPointerDown={(e) => startNavPointerDrag(e, id, false)}
+                      className="flex items-center justify-between gap-2 px-1.5 py-1.5 rounded-xl hover:bg-[var(--org-hover)] transition-colors select-none touch-none"
+                      style={{
+                        background: isDragging ? "var(--org-accent-soft)" : undefined,
+                        boxShadow: isDragging ? "0 2px 10px rgba(0, 0, 0, 0.12)" : undefined,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (suppressNavToggleClickRef.current) return;
+                          toggleNavVisibility(id);
+                        }}
+                        className="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer"
+                      >
+                        <span
+                          className="w-4 h-4 rounded-full flex items-center justify-center border shrink-0 transition-colors"
+                          style={{
+                            background: visible ? "var(--org-accent)" : "transparent",
+                            borderColor: visible ? "var(--org-accent)" : "var(--org-border-strong)",
+                            color: "var(--org-accent-fg)",
+                          }}
+                        >
+                          {visible && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                        </span>
+                        <Icon className="w-4 h-4 shrink-0 opacity-80" />
+                        <span className="truncate text-sm">{meta.label}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => startNavPointerDrag(e, id, true)}
+                        title="按住拖动排序"
+                        className="cursor-grab active:cursor-grabbing p-1 rounded-md opacity-55 hover:opacity-100 shrink-0 touch-none"
+                      >
+                        <GripVertical className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Collapsed Rail Floating Bubble for Active CLI / Model (does NOT expand sidebar) */}
       {collapsed && modelBubblePos && (

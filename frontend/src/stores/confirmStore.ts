@@ -67,7 +67,7 @@ export function showTerminalBusyAlert(processName?: string): Promise<boolean> {
     title: "终端正在运行进程，已阻断发送",
     description:
       `右侧终端当前正在运行 ${procLabel}，本次操作已被直接阻断，不会向终端写入任何需求或命令。\n\n` +
-      "请等待当前进程结束，或在右侧终端按 Ctrl+C 终止后再试；如需多任务并行，可在「设置 → 模型注册」切换为后台静默模式或 API。",
+      "请等待当前进程结束，或在右侧终端按 Ctrl+C 终止后再试；如需多任务并行，可在「设置 → 模型」切换为后台静默模式或 API。",
     confirmLabel: "我知道了",
   });
 }

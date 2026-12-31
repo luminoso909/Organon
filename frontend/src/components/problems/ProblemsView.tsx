@@ -125,7 +125,6 @@ export function ProblemsView({
   const exportQuestionsMarkdown = useCourseStore((s) => s.exportQuestionsMarkdown);
   const deleteQuestion = useCourseStore((s) => s.deleteQuestion);
   const deleteQuestionsBatch = useCourseStore((s) => s.deleteQuestionsBatch);
-  const deleteChapterRound = useCourseStore((s) => s.deleteChapterRound);
 
   const openTab = useWorkspaceStore((s) => s.openTab);
   const ideaPlacement = useWorkspaceStore((s) => s.questionIdeaPlacement);
@@ -445,24 +444,6 @@ export function ProblemsView({
       const deleted = await deleteQuestionsBatch(ids);
       setSelectedIds(new Set());
       setNotice(`已批量删除 ${deleted} 道题目，相关章节轮次已自动重排。`);
-    } catch (err) {
-      setError(String(err));
-    }
-  };
-
-  const handleDeleteRound = async (chId: string, roundNum: number) => {
-    const ok = await confirmAction({
-      title: `删除第 ${roundNum} 轮整轮题目`,
-      description: `确认永久删除本章第 ${roundNum} 轮的全部练习题？删除后后续轮次序号会自动前移顺延，此操作不可撤销。`,
-      confirmLabel: "确认删除整轮",
-      danger: true,
-    });
-    if (!ok) return;
-    setError(null);
-    setNotice(null);
-    try {
-      await deleteChapterRound(chId, roundNum);
-      setNotice(`已删除第 ${roundNum} 轮全部题目，后续轮次序号已自动前移重排。`);
     } catch (err) {
       setError(String(err));
     }
@@ -1014,85 +995,73 @@ export function ProblemsView({
     <div className="h-full flex flex-col min-h-0 overflow-hidden">
       {/* Top Toolbar & Filters */}
       <div
-        className="px-5 py-3 border-b space-y-2.5 shrink-0"
+        className={
+          isChapterScoped
+            ? "px-6 pt-5 pb-4 border-b shrink-0"
+            : globalViewMode === "by-chapter"
+            ? "px-6 pt-8 pb-2 shrink-0"
+            : "px-6 pt-8 pb-4 border-b shrink-0"
+        }
         style={{ background: "var(--org-bg)" }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className={isChapterScoped ? "space-y-3" : "org-content-container space-y-4"}>
+        <div
+          className={
+            isChapterScoped
+              ? "flex flex-wrap items-center justify-between gap-3"
+              : "flex flex-wrap items-center justify-between gap-3 border-b pb-4"
+          }
+        >
+          <div className="flex items-center gap-3 min-w-0">
             {isChapterScoped && (
               <button
                 type="button"
                 onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
                 title="返回题库主目录"
-                className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)] shrink-0"
+                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] shrink-0"
                 style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
             )}
-            <ListChecks className="w-4 h-4 shrink-0" style={{ color: "var(--org-accent)" }} />
-            <h1 className="text-base font-semibold tracking-tight truncate">
-              {isChapterScoped
-                ? `${scopedChapterNum ? `Ch.${scopedChapterNum} ` : ""}${scopedChapterTitle}`
-                : "练习题库"}
-            </h1>
-            {isChapterScoped && (
-              <span
-                className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0"
-                style={{ background: "var(--org-accent-soft)", color: "var(--org-accent)" }}
-              >
-                本章题库
-              </span>
-            )}
-            <span
-              className="text-xs font-mono px-2 py-0.5 rounded-full shrink-0"
-              style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
-            >
-              {isChapterScoped || globalViewMode === "all"
-                ? `${filteredQuestions.length} / ${scopedQuestions.length} 题`
-                : `${questions.length} 题`}
-            </span>
-
             {!isChapterScoped && (
-              <div
-                className="inline-flex items-center p-0.5 rounded-lg border text-xs ml-1 shrink-0"
-                style={{ background: "var(--org-surface-subtle)" }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setGlobalViewMode("by-chapter")}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors"
-                  style={{
-                    background:
-                      globalViewMode === "by-chapter" ? "var(--org-surface)" : "transparent",
-                    color:
-                      globalViewMode === "by-chapter" ? "var(--org-accent)" : "var(--org-muted)",
-                    boxShadow:
-                      globalViewMode === "by-chapter"
-                        ? "0 1px 2px rgba(15,23,42,0.06)"
-                        : undefined,
-                  }}
-                >
-                  <BookOpen className="w-3.5 h-3.5" />
-                  按课程章节
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGlobalViewMode("all")}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium cursor-pointer transition-colors"
-                  style={{
-                    background: globalViewMode === "all" ? "var(--org-surface)" : "transparent",
-                    color: globalViewMode === "all" ? "var(--org-accent)" : "var(--org-muted)",
-                    boxShadow:
-                      globalViewMode === "all" ? "0 1px 2px rgba(15,23,42,0.06)" : undefined,
-                  }}
-                >
-                  <LayoutList className="w-3.5 h-3.5" />
-                  全部题目
-                </button>
-              </div>
+              <ListChecks
+                className="w-5 h-5 shrink-0"
+                style={{ color: "var(--org-accent)" }}
+              />
             )}
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <h1
+                className={
+                  isChapterScoped
+                    ? "text-xl font-semibold tracking-tight truncate"
+                    : "text-lg font-semibold truncate"
+                }
+              >
+                {isChapterScoped
+                  ? `${scopedChapterNum ? `Ch.${scopedChapterNum} ` : ""}${scopedChapterTitle}`
+                  : "练习题库"}
+              </h1>
+              {isChapterScoped && (
+                <span
+                  className="text-xs font-medium px-2.5 py-0.5 rounded-full shrink-0"
+                  style={{ background: "var(--org-accent-soft)", color: "var(--org-accent)" }}
+                >
+                  本章题库
+                </span>
+              )}
+              <span
+                className="text-xs font-mono px-2.5 py-0.5 rounded-full font-medium shrink-0"
+                style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
+              >
+                {isChapterScoped
+                  ? `${filteredQuestions.length} / ${scopedQuestions.length}`
+                  : questions.length}
+              </span>
+            </div>
+          </div>
 
+          <div className="flex items-center gap-2 relative">
             {isChapterScoped && scopedChapterId && (
               <button
                 type="button"
@@ -1109,27 +1078,12 @@ export function ProblemsView({
                   })
                 }
                 title="查看本章正文"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] cursor-pointer hover:border-[var(--org-accent)] shrink-0"
-                style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] shrink-0"
+                style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
               >
-                <FileText className="w-3 h-3" />
-                正文
+                <FileText className="w-4 h-4" />
               </button>
             )}
-          </div>
-
-          <div className="flex items-center gap-2 relative">
-            {!isChapterScoped && activeChapterIdForRound && roundFilter !== "__all__" && (
-              <button
-                type="button"
-                onClick={() => handleDeleteRound(activeChapterIdForRound, Number(roundFilter))}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer border-red-300 text-red-600 hover:bg-red-50/60"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                删除第 {roundFilter} 轮整轮
-              </button>
-            )}
-
             {/* Obsidian Markdown Export Dropdown (viewport-clamped fixed popover) */}
             <div className="relative">
               <button
@@ -1141,14 +1095,18 @@ export function ProblemsView({
                 className={
                   isChapterScoped
                     ? "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
-                    : "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
+                    : "px-3.5 py-1.5 rounded-lg text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-50"
                 }
-                style={{ background: "var(--org-surface)" }}
+                style={
+                  isChapterScoped
+                    ? { background: "var(--org-surface)" }
+                    : { background: "var(--org-accent)", color: "var(--org-accent-fg)" }
+                }
               >
                 {exporting ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Download className={isChapterScoped ? "w-4 h-4" : "w-3.5 h-3.5"} />
+                  <Download className="w-4 h-4" />
                 )}
                 {!isChapterScoped && <span>导出 Markdown</span>}
               </button>
@@ -1247,36 +1205,30 @@ export function ProblemsView({
             <button
               type="button"
               onClick={() => handleOpen("questions_root")}
-              title="打开目录"
+              title="打开题库目录"
               className={
                 isChapterScoped
                   ? "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
-                  : "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
+                  : "w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
               }
               style={{ background: "var(--org-surface)" }}
             >
-              <FolderOpen className={isChapterScoped ? "w-4 h-4" : "w-3.5 h-3.5"} />
-              {!isChapterScoped && <span>题库目录</span>}
+              <FolderOpen className="w-4 h-4" />
             </button>
 
             <button
               type="button"
               onClick={handleRefresh}
               disabled={refreshing}
-              title="刷新"
+              title="刷新同步本地目录"
               className={
                 isChapterScoped
                   ? "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
-                  : "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-60"
+                  : "w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)] disabled:opacity-60"
               }
               style={{ background: "var(--org-surface)" }}
             >
-              <RefreshCw
-                className={`${isChapterScoped ? "w-4 h-4" : "w-3.5 h-3.5"} ${
-                  refreshing ? "animate-spin" : ""
-                }`}
-              />
-              {!isChapterScoped && <span>刷新</span>}
+              <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
 
             {isChapterScoped && targetRoundForRegen !== null && (
@@ -1289,18 +1241,6 @@ export function ProblemsView({
                 style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
               >
                 <RotateCcw className="w-4 h-4" />
-              </button>
-            )}
-
-            {isChapterScoped && activeChapterIdForRound && roundFilter !== "__all__" && (
-              <button
-                type="button"
-                onClick={() => handleDeleteRound(activeChapterIdForRound, Number(roundFilter))}
-                title={`删除第 ${roundFilter} 轮`}
-                className="w-9 h-9 rounded-xl border border-red-300 text-red-600 flex items-center justify-center cursor-pointer transition-colors hover:bg-red-50/70"
-                style={{ background: "var(--org-surface)" }}
-              >
-                <Trash2 className="w-4 h-4" />
               </button>
             )}
 
@@ -1367,39 +1307,97 @@ export function ProblemsView({
 
         {/* Multi-dimensional Filter Strip (or Search + Expand/Collapse in Course-Chapter view) */}
         {!isChapterScoped && globalViewMode === "by-chapter" ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="relative">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[200px]">
               <Search
-                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                 style={{ color: "var(--org-muted)" }}
               />
               <input
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
                 placeholder="筛选课程 / 章节 / 题目..."
-                className="pl-8 pr-3 py-1.5 w-60 rounded-lg border text-xs outline-none focus:border-[var(--org-accent)]"
+                className="w-full pl-9 pr-3 py-1.5 rounded-lg border text-sm outline-none focus:border-[var(--org-accent)]"
                 style={{ background: "var(--org-surface)" }}
               />
             </div>
 
-            {courseChapterCatalog.length > 0 && (
+            <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={toggleAllCatalogCourses}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)]"
-                style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+                onClick={() => setGlobalViewMode("by-chapter")}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                style={{
+                  background: "var(--org-accent-soft)",
+                  borderColor: "var(--org-accent)",
+                  color: "var(--org-accent)",
+                }}
               >
-                {allCatalogCollapsed ? (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                )}
-                <span>{allCatalogCollapsed ? "全部展开" : "全部折叠"}</span>
+                <BookOpen className="w-3.5 h-3.5" />
+                按课程章节
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setGlobalViewMode("all")}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                style={{
+                  background: "var(--org-surface)",
+                  borderColor: "var(--org-border)",
+                  color: "var(--org-muted)",
+                }}
+              >
+                <LayoutList className="w-3.5 h-3.5" />
+                全部题目
+              </button>
+              {courseChapterCatalog.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleAllCatalogCourses}
+                  className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors hover:border-[var(--org-accent)]"
+                  style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+                >
+                  {allCatalogCollapsed ? (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                  <span>{allCatalogCollapsed ? "全部展开" : "全部折叠"}</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-2 text-xs">
+          {!isChapterScoped && (
+            <div className="flex items-center gap-1 mr-1">
+              <button
+                type="button"
+                onClick={() => setGlobalViewMode("by-chapter")}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                style={{
+                  background: "var(--org-surface)",
+                  borderColor: "var(--org-border)",
+                  color: "var(--org-muted)",
+                }}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                按课程章节
+              </button>
+              <button
+                type="button"
+                onClick={() => setGlobalViewMode("all")}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                style={{
+                  background: "var(--org-accent-soft)",
+                  borderColor: "var(--org-accent)",
+                  color: "var(--org-accent)",
+                }}
+              >
+                <LayoutList className="w-3.5 h-3.5" />
+                全部题目
+              </button>
+            </div>
+          )}
           <div className="relative">
             <Search
               className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -1542,6 +1540,7 @@ export function ProblemsView({
             {error}
           </div>
         )}
+        </div>
       </div>
 
       {/* Global Course -> Chapter Expandable Tree Catalog */}
@@ -2395,22 +2394,6 @@ export function ProblemsView({
                             </button>
                           );
                         })}
-                        {selectedQuestion.chapter_id && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleDeleteRound(
-                                selectedQuestion.chapter_id!,
-                                selectedQuestion.round_number
-                              )
-                            }
-                            title={`删除本章第 ${selectedQuestion.round_number} 轮全部题目`}
-                            className="ml-1 px-2.5 py-1 rounded-lg border text-xs cursor-pointer hover:border-red-300 hover:text-red-600"
-                            style={{ color: "var(--org-muted)" }}
-                          >
-                            删第 {selectedQuestion.round_number} 轮
-                          </button>
-                        )}
                       </div>
                     </div>
                   </div>

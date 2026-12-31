@@ -85,9 +85,13 @@ def sanitize_html_content(raw: str, title: str = "Interactive Demo") -> str:
 def sanitize_markdown_content(raw: str) -> str:
     """Strip accidental outer ```markdown wrapper and repair unmatched display $$ fences."""
     text = raw.strip()
-    if re.match(r"^```(?:markdown|md)\s*\n", text, flags=re.IGNORECASE) and text.endswith("```"):
+    if re.match(r"^```(?:markdown|md)\s*\n", text, flags=re.IGNORECASE):
         lines = text.splitlines()
-        text = "\n".join(lines[1:-1]).strip()
+        if lines and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+        else:
+            # Strip opening ```markdown fence if model forgot to close it
+            text = "\n".join(lines[1:]).strip()
     # Check balanced standalone $$ blocks (ignore inline inside code fences)
     outside_code = re.sub(r"```[\s\S]*?```", "", text)
     if outside_code.count("$$") % 2 == 1:
@@ -171,6 +175,28 @@ def _build_prior_context_entry(
         f"简介：{summary}\n"
         f"内容摘录：\n{snippet}"
     )
+
+
+SUPPORTED_BLOCK_TYPES: tuple[str, ...] = ("markdown", "code", "interactive")
+
+BLOCK_TYPE_PLAN_GUIDES: dict[str, str] = {
+    "markdown": '- "markdown"：基础精讲、核心概念、严密推导（LaTeX）与具体案例分析',
+    "code": '- "code"：独立的 Python/代码演示或验证笔记块（纯代码，不混写大段散文）',
+    "interactive": (
+        '- "interactive"：轻量自包含 HTML5 交互可视化块（每章至多 1 个，若不适合可省略）'
+    ),
+}
+
+
+def normalize_allowed_block_types(raw: list[str] | None) -> list[str]:
+    if not raw:
+        return list(SUPPORTED_BLOCK_TYPES)
+    seen: list[str] = []
+    for item in raw:
+        key = str(item).strip().lower()
+        if key in SUPPORTED_BLOCK_TYPES and key not in seen:
+            seen.append(key)
+    return seen or list(SUPPORTED_BLOCK_TYPES)
 
 
 class ChapterBusyError(RuntimeError):
@@ -411,6 +437,41 @@ class ChapterService:
         self.course_service.sync_course_disk(course["id"])
         return _format_block_row(updated_row, detail["title"], course["id"])
 
+    def clear_chapter_content(self, chapter_id: str) -> dict[str, Any] | None:
+        """Delete all generated blocks, chapter folder & HTMLs, and reset chapter to planned."""
+        detail = self.get_chapter_detail(chapter_id)
+        if detail is None:
+            return None
+        self._check_block_edit(chapter_id)
+        course = self.course_service.require_course_folder(detail["course_id"])
+
+        for blk in detail["blocks"]:
+            if blk["block_type"] == "interactive" and blk["meta"].get("html_filename"):
+                self.course_fs.delete_html(
+                    course["slug"],
+                    str(blk["meta"]["html_filename"]),
+                    chapter_id=chapter_id,
+                    chapter_number=detail["chapter_number"],
+                )
+
+        now = datetime.now(UTC).isoformat()
+        with self.db.session() as conn:
+            conn.execute("DELETE FROM chapter_blocks WHERE chapter_id = ?", (chapter_id,))
+            conn.execute(
+                "UPDATE chapters SET status = 'planned', updated_at = ? WHERE id = ?",
+                (now, chapter_id),
+            )
+            conn.execute(
+                "UPDATE courses SET updated_at = ? WHERE id = ?",
+                (now, course["id"]),
+            )
+
+        self.course_fs.delete_chapter_artifacts(
+            course["slug"], int(detail["chapter_number"]), chapter_id
+        )
+        self.course_service.sync_course_disk(course["id"])
+        return self.get_chapter_detail(chapter_id)
+
     def delete_block(self, block_id: str) -> dict[str, Any] | None:
         with self.db.session() as conn:
             row = conn.execute(
@@ -628,6 +689,7 @@ class ChapterService:
         settings: AppSettings,
         instruction: str = "",
         llm_override: BaseLLMProvider | None = None,
+        allowed_block_types: list[str] | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         detail = self.get_chapter_detail(chapter_id)
         if detail is None:
@@ -650,7 +712,12 @@ class ChapterService:
                 raise ChapterBusyError("本章正在生成，请勿重复提交")
         try:
             async with aclosing(self._generate_blocks(
-                detail, course, settings, instruction, llm_override
+                detail,
+                course,
+                settings,
+                instruction,
+                llm_override,
+                allowed_block_types=allowed_block_types,
             )) as events:
                 async for event in events:
                     # A new request may claim this chapter after the commit, before
@@ -680,7 +747,11 @@ class ChapterService:
         settings: AppSettings,
         instruction: str,
         llm_override: BaseLLMProvider | None,
+        allowed_block_types: list[str] | None = None,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        allowed_types = normalize_allowed_block_types(allowed_block_types)
+        allowed_set = set(allowed_types)
+        fallback_btype = "markdown" if "markdown" in allowed_set else allowed_types[0]
         chapter_id = detail["id"]
         replacing = bool(detail["blocks"])
         staged: list[tuple[Any, ...]] = []
@@ -710,13 +781,14 @@ class ChapterService:
             "status",
             {"stage": "blueprinting", "message": "正在规划本章块级目录（数量、类型与每块简介）..."},
         )
+        allowed_guides = "\n".join(BLOCK_TYPE_PLAN_GUIDES[t] for t in allowed_types)
+        allowed_list_str = "、".join(f'"{t}"' for t in allowed_types)
         plan_system = (
             "你是 Organon 教材结构编排器。请先为本章规划 4 到 6 个有序内容块，"
             "形成清晰的章内目录，并同时为本章的「生成练习题」弹窗预填推荐配置。\n"
-            "严格遵守「同块同类型」隔离原则，每个块只能是以下三种 type 之一：\n"
-            '- "markdown"：基础精讲、核心定理、严密数学推导（LaTeX）与直觉例子\n'
-            '- "code"：独立的 Python 演示/验证笔记块（纯代码，不混写大段散文）\n'
-            '- "interactive"：轻量自包含 HTML5 交互可视化块（每章至多 1 个，若不适合可省略）\n'
+            f"严格遵守「同块同类型」隔离原则，本章用户仅启用了以下块类型（{allowed_list_str}），"
+            "每个块的 block_type 严禁超出此范围：\n"
+            f"{allowed_guides}\n"
             "练习题推荐配置 quiz_preset 规范（严禁填写题目方向，方向留给用户）：\n"
             '- difficulty：从 "easy"|"medium"|"hard"|"expert" 中选最贴合本章深度的 1 档\n'
             "- count：默认 10（整数 6~15）\n"
@@ -724,7 +796,8 @@ class ChapterService:
             '"interactive","creative"] 中选出 2~4 个最契合本章内容与表达形式的题型\n'
             "- rationale：一句简短中文推荐理由\n"
             "严格只返回 JSON 对象：\n"
-            '{"blocks": [{"block_type": "markdown", "short_title": "6-16字精简中文目录名", '
+            f'{{"blocks": [{{"block_type": "{fallback_btype}", '
+            '"short_title": "6-16字精简中文目录名", '
             '"summary": "简要介绍本块核心内容与目标（40-80字）", "goal": "详细编写要点", '
             '"language": "python"}], '
             '"quiz_preset": {"difficulty": "medium", "count": 10, '
@@ -755,10 +828,16 @@ class ChapterService:
             raise ValueError("empty blueprint")
 
         normalized_plan: list[dict[str, Any]] = []
+        interactive_used = False
         for idx, item in enumerate(blueprint[:6]):
-            btype = str(item.get("block_type", "markdown")).lower()
-            if btype not in {"markdown", "code", "interactive"}:
-                btype = "markdown"
+            btype = str(item.get("block_type", fallback_btype)).lower()
+            if btype not in allowed_set:
+                btype = fallback_btype
+            if btype == "interactive":
+                if interactive_used and fallback_btype != "interactive":
+                    btype = fallback_btype
+                else:
+                    interactive_used = True
             raw_title = str(
                 item.get("short_title") or item.get("title") or f"内容块 {idx + 1}"
             ).strip()
@@ -831,13 +910,26 @@ class ChapterService:
             )
 
             chunks_buf: list[str] = []
-            async with aclosing(llm.stream(msgs, temperature=0.35)) as tokens:
-                async for delta in tokens:
-                    chunks_buf.append(delta)
-                    yield ("block_delta", {"id": block_id, "delta": delta})
-
-            raw_content = "".join(chunks_buf)
-            full_content = sanitize_block_content(btype, raw_content, title=short_title)
+            raw_content = ""
+            full_content = ""
+            for attempt in range(2):
+                chunks_buf.clear()
+                async with aclosing(llm.stream(msgs, temperature=0.35)) as tokens:
+                    async for delta in tokens:
+                        chunks_buf.append(delta)
+                        yield ("block_delta", {"id": block_id, "delta": delta})
+                raw_content = "".join(chunks_buf)
+                full_content = sanitize_block_content(btype, raw_content, title=short_title)
+                if raw_content.strip() and full_content.strip():
+                    break
+                if attempt == 0:
+                    yield (
+                        "status",
+                        {
+                            "stage": "retrying",
+                            "message": f"内容块「{short_title}」返回为空，正在自动重试...",
+                        },
+                    )
             if not raw_content.strip() or not full_content.strip():
                 raise ValueError(f"内容块「{short_title}」为空，生成已停止")
             saved_at = datetime.now(UTC).isoformat()
@@ -1097,11 +1189,12 @@ class ChapterService:
             )
         else:
             sys_prompt = (
-                "你是硬核学科教材作者。请严格按高水准 Markdown + LaTeX 排版编写本块正文：\n"
-                "- 行内公式用 $...$，独立公式块用 $$...$$ 单独成段且确保成对闭合；\n"
-                "- 强调「直觉/非退化例子 → 机制逻辑 → 严密数学推导」；\n"
-                "- 严格承接前序块的记号与结论，避免重复前序块已讲过的基础定义；\n"
-                "- 不要在本块输出大段脚本或 HTML 交互代码（它们属于独立块）。"
+                "你是硬核学科教材作者。请严格按高水准 Markdown 排版编写本块正文：\n"
+                "- 若涉及数学公式，行内公式用 $...$，独立公式块用 $$...$$ 单独成段并成对闭合；\n"
+                "- 非数学/人文社科类内容无需强行插入公式，金额符号请用「美元/元」或转义 `\\$`；\n"
+                "- 强调「直觉/典型例子 → 机制与脉络 → 严密论证或文本分析」；\n"
+                "- 严格承接前序块的记号、术语与结论，避免重复前序块已讲过的基础定义；\n"
+                "- 禁止用 ```markdown 包裹整个输出，也不要在本块输出大段脚本或 HTML 交互代码。"
             )
 
         prior_block_text = (

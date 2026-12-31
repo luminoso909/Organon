@@ -19,6 +19,7 @@ dependencies = [
     "sqlite-vec>=0.1.6",
     "watchfiles>=1.0.0",
     "python-multipart>=0.0.20",
+    "mobi>=0.4.1",
 ]
 
 [project.optional-dependencies]

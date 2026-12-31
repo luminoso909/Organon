@@ -93,30 +93,3 @@ uv run pytest backend/tests -v
 npm --prefix frontend run typecheck
 npm --prefix frontend run build
 ```
-
----
-
-## V2 规划与待改进项
-
-以下为 V1 已知边界及计划在 V2 阶段推进的功能与重构项：
-
-### 1. 桌面客户端封装
-- **轻量桌面壳子（macOS `.app`）**：基于 Tauri / pywebview 托管本地 Python 单进程后端，双击即用，无需手动开终端运行 `uv run organon`。
-- **GUI 启动环境兼容**：启动时通过登录 Shell 继承用户 `PATH`（确保 `~/.local/bin`、`/opt/homebrew/bin` 下的 `agy` / `claude` / `codex` / `ollama` 正常发现）。
-- **进程与端口托管**：支持空闲端口自动分配并与 `local_origins` 校验联动；窗口退出时可靠回收后端与 PTY 子进程，避免端口残留。
-
-### 2. 知识库与 RAG 增强
-- **扫描版 PDF 内置 OCR**：利用已预留的 `ParserRegistry` 扩展位接入 MinerU / Marker 或本地 VLM OCR，使纯图片扫描教材无需外部工具预处理即可入库检索。
-- **跨维度 Embedding 一键重建**：支持更换不同向量维度的 Embedding 模型时，在后台安全重建全库 `doc_chunks_vec` 索引（V1 目前采用拦截保护原索引策略）。
-
-### 3. 多终端与检索扩展
-- **多 PTY 终端标签页**：允许在右侧停靠栏同时开启多个独立终端会话，解除 V1 单终端并发占用限制。
-- **联网检索多引擎支持**：补齐设置中已预留的 Tavily 与 Brave 联网搜索适配（V1 当前默认使用免 Key 的 DuckDuckGo）。
-
-### 4. 学习复习闭环
-- **错题间隔重复（Spaced Repetition）**：基于已有 `status`（未做 / 已掌握 / 错题）与 `flagged` 标记提供错题复习队列与到期提醒。
-- **学习进度与掌握度统计**：按课程与章节汇总阅读进度、做题正确率与薄弱知识点分布。
-
-### 5. 代码结构与性能重构
-- **拆分大文件**：将 V1 高频迭代后偏长的模块按子功能拆分为更易维护的小组件/子服务（重点：`frontend/src/components/problems/ProblemsView.tsx`、`frontend/src/components/settings/SettingsView.tsx`、`backend/organon/services/question_service.py`、`backend/organon/services/chapter_service.py`）。
-- **前端构建分块优化**：通过 Vite `manualChunks` 拆分 Shiki / KaTeX / xterm 等重依赖，缩小首屏 JS bundle 体积。

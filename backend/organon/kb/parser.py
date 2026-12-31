@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import html
+import posixpath
 import re
+import shutil
 import threading
+import xml.etree.ElementTree as ET
+import zipfile
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -49,10 +55,139 @@ class BaseDocumentParser(ABC):
 
 
 _PDF_LOCK = threading.Lock()
+_EBOOK_SUFFIXES = {".epub", ".azw3", ".mobi", ".kf8"}
+
+
+class _HTMLToMarkdownConverter(HTMLParser):
+    """Lightweight stdlib HTML-to-Markdown converter tailored for EPUB/MOBI chapters."""
+
+    _SKIP_TAGS = {"script", "style", "head", "title", "noscript", "svg"}
+    _BLOCK_TAGS = {"p", "div", "section", "article", "header", "footer", "tr", "hr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+        self._in_pre = False
+        self._list_stack: list[tuple[str, int]] = []
+        self._heading_level = 0
+        self._in_blockquote = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._heading_level = int(t[1])
+            self._parts.append(f"\n\n{'#' * self._heading_level} ")
+        elif t == "br":
+            self._parts.append("\n")
+        elif t == "hr":
+            self._parts.append("\n\n---\n\n")
+        elif t == "pre":
+            self._in_pre = True
+            self._parts.append("\n\n```\n")
+        elif t == "code" and not self._in_pre:
+            self._parts.append("`")
+        elif t in {"strong", "b"}:
+            self._parts.append("**")
+        elif t in {"em", "i"}:
+            self._parts.append("*")
+        elif t == "blockquote":
+            self._in_blockquote = True
+            self._parts.append("\n\n> ")
+        elif t == "ul":
+            self._list_stack.append(("ul", 0))
+            self._parts.append("\n")
+        elif t == "ol":
+            self._list_stack.append(("ol", 0))
+            self._parts.append("\n")
+        elif t == "li":
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            if self._list_stack and self._list_stack[-1][0] == "ol":
+                kind, cnt = self._list_stack[-1]
+                cnt += 1
+                self._list_stack[-1] = (kind, cnt)
+                self._parts.append(f"\n{indent}{cnt}. ")
+            else:
+                self._parts.append(f"\n{indent}- ")
+        elif t in self._BLOCK_TAGS:
+            self._parts.append("\n\n")
+        elif t in {"td", "th"}:
+            self._parts.append(" | ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self._heading_level = 0
+            self._parts.append("\n\n")
+        elif t == "pre":
+            self._in_pre = False
+            self._parts.append("\n```\n\n")
+        elif t == "code" and not self._in_pre:
+            self._parts.append("`")
+        elif t in {"strong", "b"}:
+            self._parts.append("**")
+        elif t in {"em", "i"}:
+            self._parts.append("*")
+        elif t == "blockquote":
+            self._in_blockquote = False
+            self._parts.append("\n\n")
+        elif t in {"ul", "ol"}:
+            if self._list_stack:
+                self._list_stack.pop()
+            self._parts.append("\n\n")
+        elif t in self._BLOCK_TAGS:
+            self._parts.append("\n\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_pre:
+            self._parts.append(data)
+            return
+        cleaned = re.sub(r"[ \t\r\n]+", " ", data)
+        if self._in_blockquote:
+            cleaned = cleaned.replace("\n", "\n> ")
+        self._parts.append(cleaned)
+
+    def to_markdown(self) -> str:
+        raw = html.unescape("".join(self._parts))
+        lines = [ln.rstrip() for ln in raw.splitlines()]
+        out: list[str] = []
+        blank_run = 0
+        for ln in lines:
+            if not ln.strip():
+                blank_run += 1
+                if blank_run <= 1 and out:
+                    out.append("")
+            else:
+                blank_run = 0
+                out.append(ln.lstrip() if not ln.startswith(("  ", "\t")) else ln)
+        return "\n".join(out).strip()
+
+
+def _html_to_markdown(raw_html: str) -> str:
+    parser = _HTMLToMarkdownConverter()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.to_markdown()
+
+
+def _strip_xml_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
 class PyMuPDFParser(BaseDocumentParser):
-    """Level 1 zero-ops default parser using PyMuPDF (fitz)."""
+    """Level 1 zero-ops default parser using PyMuPDF (fitz) + native EPUB/AZW3/MOBI support."""
 
     name = "pymupdf"
 
@@ -72,10 +207,259 @@ class PyMuPDFParser(BaseDocumentParser):
                 markdown=text,
             )
 
+        if suffix == ".epub":
+            try:
+                return self._parse_epub(file_path, title, doc_title)
+            except Exception:
+                # Fallback to PyMuPDF's built-in EPUB reader if archive structure is unusual
+                with _PDF_LOCK:
+                    return self._parse_pdf(file_path, title, doc_title, parser_label="epub")
+
+        if suffix in {".azw3", ".mobi", ".kf8"}:
+            return self._parse_kindle(file_path, title, doc_title, suffix=suffix.lstrip("."))
+
         with _PDF_LOCK:
             return self._parse_pdf(file_path, title, doc_title)
 
-    def _parse_pdf(self, file_path: Path, title: str | None, doc_title: str) -> ParsedDocument:
+    def _parse_epub(self, file_path: Path, title: str | None, doc_title: str) -> ParsedDocument:
+        with zipfile.ZipFile(file_path, "r") as zf:
+            names_map = {name: name for name in zf.namelist()}
+
+            def read_zip_text(path: str) -> str:
+                norm = posixpath.normpath(path).lstrip("/")
+                if norm in names_map:
+                    return zf.read(norm).decode("utf-8", errors="replace")
+                return ""
+
+            # 1. Locate OPF package via META-INF/container.xml
+            opf_path = ""
+            container_xml = read_zip_text("META-INF/container.xml")
+            if container_xml:
+                croot = ET.fromstring(container_xml)
+                for elem in croot.iter():
+                    if _strip_xml_ns(elem.tag) == "rootfile" and elem.attrib.get("full-path"):
+                        opf_path = elem.attrib["full-path"]
+                        break
+            if not opf_path:
+                opf_candidates = [n for n in zf.namelist() if n.lower().endswith(".opf")]
+                if not opf_candidates:
+                    raise ValueError("EPUB 缺少 OPF 清单文件")
+                opf_path = opf_candidates[0]
+
+            opf_dir = posixpath.dirname(opf_path)
+            opf_xml = read_zip_text(opf_path)
+            opf_root = ET.fromstring(opf_xml)
+
+            # Extract metadata title if caller didn't override
+            if not title:
+                for elem in opf_root.iter():
+                    if _strip_xml_ns(elem.tag) == "title" and (elem.text or "").strip():
+                        doc_title = (elem.text or "").strip()
+                        break
+
+            # Build manifest map (id -> (href, media_type, properties))
+            manifest: dict[str, tuple[str, str, str]] = {}
+            ncx_href = ""
+            nav_href = ""
+            for elem in opf_root.iter():
+                if _strip_xml_ns(elem.tag) == "item":
+                    item_id = elem.attrib.get("id", "")
+                    href = elem.attrib.get("href", "")
+                    mtype = elem.attrib.get("media-type", "")
+                    props = elem.attrib.get("properties", "")
+                    if item_id and href:
+                        full_href = posixpath.normpath(posixpath.join(opf_dir, href))
+                        manifest[item_id] = (full_href, mtype, props)
+                        if "nav" in props.split():
+                            nav_href = full_href
+                        elif mtype == "application/x-dtbncx+xml" or href.lower().endswith(".ncx"):
+                            ncx_href = full_href
+
+            # Ordered spine item hrefs
+            spine_hrefs: list[str] = []
+            for elem in opf_root.iter():
+                if _strip_xml_ns(elem.tag) == "itemref":
+                    idref = elem.attrib.get("idref", "")
+                    if idref in manifest:
+                        href, mtype, _ = manifest[idref]
+                        if not mtype or "html" in mtype or "xml" in mtype:
+                            spine_hrefs.append(href)
+
+            if not spine_hrefs:
+                spine_hrefs = sorted(
+                    n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm"))
+                )
+
+            pages: list[ParsedPage] = []
+            href_to_page: dict[str, int] = {}
+            heuristic_toc: list[TOCItem] = []
+
+            for href in spine_hrefs:
+                raw_html = read_zip_text(href)
+                if not raw_html.strip():
+                    continue
+                md = _html_to_markdown(raw_html)
+                if not md.strip():
+                    continue
+                page_no = len(pages) + 1
+                href_to_page[href] = page_no
+                href_to_page[posixpath.basename(href)] = page_no
+                pages.append(ParsedPage(page_number=page_no, markdown=md))
+                for ln in md.splitlines():
+                    m = re.match(r"^(#{1,3})\s+(.+)$", ln.strip())
+                    if m:
+                        heuristic_toc.append(
+                            TOCItem(level=len(m.group(1)), title=m.group(2).strip(), page=page_no)
+                        )
+                        if len(heuristic_toc) >= 120:
+                            break
+
+            if not pages:
+                raise ValueError("EPUB 中未提取到有效文本内容")
+
+            # Parse NCX TOC if available
+            toc: list[TOCItem] = []
+            if ncx_href:
+                ncx_xml = read_zip_text(ncx_href)
+                if ncx_xml:
+                    try:
+                        ncx_root = ET.fromstring(ncx_xml)
+                        ncx_dir = posixpath.dirname(ncx_href)
+
+                        def walk_nav(node: ET.Element, level: int) -> None:
+                            for child in node:
+                                if _strip_xml_ns(child.tag) == "navPoint":
+                                    label = ""
+                                    src = ""
+                                    for sub in child:
+                                        st = _strip_xml_ns(sub.tag)
+                                        if st == "navLabel":
+                                            label = "".join(sub.itertext()).strip()
+                                        elif st == "content":
+                                            src = sub.attrib.get("src", "").split("#", 1)[0]
+                                    if label:
+                                        resolved = posixpath.normpath(posixpath.join(ncx_dir, src))
+                                        page_num = (
+                                            href_to_page.get(resolved)
+                                            or href_to_page.get(posixpath.basename(src))
+                                            or 1
+                                        )
+                                        toc.append(
+                                            TOCItem(level=min(level, 4), title=label, page=page_num)
+                                        )
+                                    walk_nav(child, level + 1)
+
+                        for elem in ncx_root.iter():
+                            if _strip_xml_ns(elem.tag) == "navMap":
+                                walk_nav(elem, 1)
+                                break
+                    except ET.ParseError:
+                        pass
+
+            # Fallback to EPUB3 nav XHTML if NCX wasn't found
+            if not toc and nav_href:
+                nav_html = read_zip_text(nav_href)
+                nav_dir = posixpath.dirname(nav_href)
+                for m in re.finditer(
+                    r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>',
+                    nav_html,
+                    flags=re.IGNORECASE,
+                ):
+                    src = m.group(1).split("#", 1)[0]
+                    label = re.sub(r"<[^>]+>", "", html.unescape(m.group(2))).strip()
+                    if not label:
+                        continue
+                    resolved = posixpath.normpath(posixpath.join(nav_dir, src))
+                    page_num = (
+                        href_to_page.get(resolved)
+                        or href_to_page.get(posixpath.basename(src))
+                        or 1
+                    )
+                    toc.append(TOCItem(level=1, title=label, page=page_num))
+
+            final_toc = toc[:160] if toc else heuristic_toc[:120]
+            full_md = "\n\n".join(
+                f"<!-- page:{p.page_number} -->\n{p.markdown}" for p in pages if p.markdown.strip()
+            )
+            return ParsedDocument(
+                title=doc_title,
+                parser_type="epub",
+                page_count=len(pages),
+                toc=final_toc,
+                pages=pages,
+                markdown=full_md,
+            )
+
+    def _parse_kindle(
+        self, file_path: Path, title: str | None, doc_title: str, suffix: str = "mobi"
+    ) -> ParsedDocument:
+        import mobi
+
+        tempdir = ""
+        try:
+            tempdir, extracted_path = mobi.extract(str(file_path))
+            extracted = Path(extracted_path)
+            if extracted.suffix.lower() == ".epub":
+                parsed = self._parse_epub(extracted, title, doc_title)
+                parsed.parser_type = suffix
+                return parsed
+
+            if extracted.is_file():
+                raw_html = extracted.read_text(encoding="utf-8", errors="replace")
+            else:
+                html_files = sorted(Path(tempdir).rglob("*.htm*"))
+                if not html_files:
+                    raise ValueError(f"无法从 {suffix.upper()} 文件中提取正文内容")
+                raw_html = "\n".join(
+                    p.read_text(encoding="utf-8", errors="replace") for p in html_files
+                )
+
+            full_md = _html_to_markdown(raw_html)
+            if not full_md.strip():
+                raise ValueError(f"{suffix.upper()} 文件未包含可提取文本（可能受 DRM 加密保护）")
+
+            # Split long single-HTML MOBI into logical chapter pages on H1/H2 headings
+            sections = re.split(r"(?m)^(?=#{1,2}\s+)", full_md)
+            pages: list[ParsedPage] = []
+            toc: list[TOCItem] = []
+            for sec in sections:
+                sec_clean = sec.strip()
+                if not sec_clean:
+                    continue
+                page_no = len(pages) + 1
+                pages.append(ParsedPage(page_number=page_no, markdown=sec_clean))
+                first_line = sec_clean.splitlines()[0].strip()
+                hm = re.match(r"^(#{1,3})\s+(.+)$", first_line)
+                if hm:
+                    toc.append(
+                        TOCItem(level=len(hm.group(1)), title=hm.group(2).strip(), page=page_no)
+                    )
+
+            if not pages:
+                pages = [ParsedPage(page_number=1, markdown=full_md)]
+
+            combined_md = "\n\n".join(
+                f"<!-- page:{p.page_number} -->\n{p.markdown}" for p in pages if p.markdown.strip()
+            )
+            return ParsedDocument(
+                title=doc_title,
+                parser_type=suffix,
+                page_count=len(pages),
+                toc=toc[:160],
+                pages=pages,
+                markdown=combined_md,
+            )
+        finally:
+            if tempdir:
+                shutil.rmtree(tempdir, ignore_errors=True)
+
+    def _parse_pdf(
+        self,
+        file_path: Path,
+        title: str | None,
+        doc_title: str,
+        parser_label: str | None = None,
+    ) -> ParsedDocument:
         pdf = pymupdf.open(str(file_path))
         try:
             meta_title = (pdf.metadata or {}).get("title")
@@ -104,7 +488,7 @@ class PyMuPDFParser(BaseDocumentParser):
             )
             return ParsedDocument(
                 title=doc_title,
-                parser_type=self.name,
+                parser_type=parser_label or self.name,
                 page_count=len(pdf),
                 toc=final_toc,
                 pages=pages,

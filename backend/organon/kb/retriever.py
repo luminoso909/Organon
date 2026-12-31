@@ -287,7 +287,9 @@ class KBService:
             parsed = await asyncio.to_thread(
                 parser.parse, original_path, title or Path(filename).stem
             )
-        except (RuntimeError, ValueError) as exc:
+        except ValueError:
+            raise
+        except RuntimeError as exc:
             raise ValueError("文档解析失败，请检查文件是否损坏或加密") from exc
         if audit_hook is not None:
             parsed = await audit_hook(parsed)
@@ -642,13 +644,64 @@ class KBService:
             for r in rows
         ]
 
+    def get_document_file_path(self, doc_id: str) -> tuple[dict[str, Any], Path | None] | None:
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT d.*, cat.name AS category_name, COUNT(c.id) AS chunk_count
+                FROM source_documents d
+                LEFT JOIN kb_categories cat ON cat.id = d.category_id
+                LEFT JOIN doc_chunks c ON c.doc_id = d.id
+                WHERE d.id = ?
+                GROUP BY d.id
+                """,
+                (doc_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        doc = self._row_to_doc(row)
+        fp = Path(str(row["file_path"])) if row["file_path"] else None
+        if fp is not None and fp.is_file():
+            return doc, fp
+        folder = self.doc_folder(doc_id, str(row["file_path"] or ""))
+        if folder.is_dir():
+            for cand in sorted(folder.glob("original.*")):
+                if cand.is_file():
+                    return doc, cand
+        return doc, None
+
+    def get_document_content(self, doc_id: str) -> dict[str, Any] | None:
+        res = self.get_document_file_path(doc_id)
+        if res is None:
+            return None
+        doc, orig_path = res
+        folder = Path(doc["local_path"])
+        parsed_md_path = folder / "parsed.md"
+        markdown = ""
+        if parsed_md_path.is_file():
+            markdown = parsed_md_path.read_text(encoding="utf-8", errors="replace")
+        elif orig_path is not None and orig_path.suffix.lower() in {".md", ".markdown", ".txt"}:
+            markdown = orig_path.read_text(encoding="utf-8", errors="replace")
+
+        ext = orig_path.suffix.lower() if orig_path is not None else doc.get("file_ext", "")
+        return {
+            **doc,
+            "file_ext": ext,
+            "has_original_file": orig_path is not None and orig_path.is_file(),
+            "original_url": f"/api/kb/documents/{doc_id}/file" if orig_path else None,
+            "markdown": markdown,
+        }
+
     def _row_to_doc(self, row: Any) -> dict[str, Any]:
-        folder = self.doc_folder(str(row["id"]), str(row["file_path"] or ""))
+        file_path_str = str(row["file_path"] or "")
+        folder = self.doc_folder(str(row["id"]), file_path_str)
+        file_ext = Path(file_path_str).suffix.lower() if file_path_str else ""
         return {
             "id": row["id"],
             "title": row["title"],
             "local_path": str(folder),
             "folder_exists": folder.is_dir(),
+            "file_ext": file_ext,
             "parser_type": row["parser_type"],
             "status": row["status"],
             "toc": json.loads(row["toc_json"]),

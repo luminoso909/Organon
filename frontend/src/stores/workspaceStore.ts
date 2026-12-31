@@ -5,7 +5,11 @@ import type { ChatReference } from "@/types/api";
 
 export type TabKind =
   | "welcome"
+  | "courses"
+  | "library"
+  | "library-doc"
   | "kb"
+  | "kb-doc"
   | "course-outline"
   | "chapter"
   | "html-viewer"
@@ -22,6 +26,8 @@ export interface WorkbenchTab {
   courseId?: string;
   chapterId?: string;
   htmlFilename?: string;
+  docId?: string;
+  libraryItemId?: string;
 }
 
 export type SplitDirection = "horizontal" | "vertical";
@@ -95,7 +101,11 @@ const VALID_PLACEMENTS: QuestionPanelPlacement[] = [
 ];
 const VALID_TAB_KINDS: TabKind[] = [
   "welcome",
+  "courses",
+  "library",
+  "library-doc",
   "kb",
+  "kb-doc",
   "course-outline",
   "chapter",
   "html-viewer",
@@ -127,16 +137,26 @@ function validateTab(raw: unknown): WorkbenchTab | null {
   if (typeof obj.courseId === "string") tab.courseId = obj.courseId;
   if (typeof obj.chapterId === "string") tab.chapterId = obj.chapterId;
   if (typeof obj.htmlFilename === "string") tab.htmlFilename = obj.htmlFilename;
+  if (typeof obj.docId === "string") tab.docId = obj.docId;
+  if (typeof obj.libraryItemId === "string") tab.libraryItemId = obj.libraryItemId;
   return tab;
 }
 
-function validateLayoutNode(raw: unknown): LayoutNode | null {
+function validateLayoutNode(raw: unknown, allowEmptyLeaf = true): LayoutNode | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.type === "leaf") {
     if (typeof obj.id !== "string" || !obj.id.trim() || !Array.isArray(obj.tabs)) return null;
     const tabs = obj.tabs.map(validateTab).filter((t): t is WorkbenchTab => t !== null);
-    if (tabs.length === 0) return null;
+    if (tabs.length === 0) {
+      if (!allowEmptyLeaf) return null;
+      return {
+        type: "leaf",
+        id: obj.id,
+        tabs: [],
+        activeTabId: null,
+      };
+    }
     const activeTabId =
       typeof obj.activeTabId === "string" && tabs.some((t) => t.id === obj.activeTabId)
         ? obj.activeTabId
@@ -156,8 +176,8 @@ function validateLayoutNode(raw: unknown): LayoutNode | null {
     ) {
       return null;
     }
-    const first = validateLayoutNode(obj.first);
-    const second = validateLayoutNode(obj.second);
+    const first = validateLayoutNode(obj.first, false);
+    const second = validateLayoutNode(obj.second, false);
     if (!first && !second) return null;
     if (!first) return second;
     if (!second) return first;
@@ -437,6 +457,15 @@ function resolveFocusState(root: LayoutNode, preferredPaneId: string) {
   };
 }
 
+function createEmptyRoot(): LeafPaneNode {
+  return {
+    type: "leaf",
+    id: "pane-root",
+    tabs: [],
+    activeTabId: null,
+  };
+}
+
 function createDefaultRoot(): LeafPaneNode {
   return {
     type: "leaf",
@@ -564,6 +593,8 @@ interface WorkspaceState {
 
   openTab: (tab: WorkbenchTab, targetPaneId?: string) => void;
   closeTab: (tabId: string, paneId: string) => void;
+  closeAllTabs: (paneId?: string) => void;
+  cycleTab: (direction: 1 | -1) => void;
   setActiveTab: (tabId: string, paneId: string) => void;
   focusPane: (paneId: string) => void;
   splitPane: (paneId: string, direction: SplitDirection, tabId?: string) => void;
@@ -908,7 +939,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return { ...leaf, tabs: nextTabs, activeTabId: nextActive };
     });
 
-    const pruned = pruneEmptyLeaves(updated) ?? createDefaultRoot();
+    const pruned = pruneEmptyLeaves(updated) ?? createEmptyRoot();
     const extra: Partial<WorkspaceState> = {};
     if (tabId === "question-idea:active" && questionIdeaPlacement === "tab") {
       extra.questionIdeaPlacement = "inline";
@@ -923,6 +954,69 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       saveQuestionPlacements(questionIdeaPlacement, questionAnswerPlacement, "inline");
     }
     set({ ...resolveFocusState(pruned, focusedPaneId), ...extra });
+  },
+
+  closeAllTabs: (paneId) => {
+    const {
+      layoutRoot,
+      focusedPaneId,
+      questionIdeaPlacement,
+      questionAnswerPlacement,
+      questionInteractivePlacement,
+    } = get();
+
+    let nextRoot: LayoutNode;
+    let nextFocusId: string;
+    if (paneId) {
+      const updated = updateLeaf(layoutRoot, paneId, (leaf) => ({
+        ...leaf,
+        tabs: [],
+        activeTabId: null,
+      }));
+      nextRoot = pruneEmptyLeaves(updated) ?? createEmptyRoot();
+      nextFocusId = focusedPaneId;
+    } else {
+      nextRoot = createEmptyRoot();
+      nextFocusId = nextRoot.id;
+    }
+
+    const extra: Partial<WorkspaceState> = {};
+    const nextIdea =
+      questionIdeaPlacement === "tab" && !findLeafWithTab(nextRoot, "question-idea:active")
+        ? "inline"
+        : questionIdeaPlacement;
+    const nextAnswer =
+      questionAnswerPlacement === "tab" && !findLeafWithTab(nextRoot, "question-answer:active")
+        ? "inline"
+        : questionAnswerPlacement;
+    const nextInteractive =
+      questionInteractivePlacement === "tab" &&
+      !findLeafWithTab(nextRoot, "question-interactive:active")
+        ? "inline"
+        : questionInteractivePlacement;
+
+    if (
+      nextIdea !== questionIdeaPlacement ||
+      nextAnswer !== questionAnswerPlacement ||
+      nextInteractive !== questionInteractivePlacement
+    ) {
+      extra.questionIdeaPlacement = nextIdea;
+      extra.questionAnswerPlacement = nextAnswer;
+      extra.questionInteractivePlacement = nextInteractive;
+      saveQuestionPlacements(nextIdea, nextAnswer, nextInteractive);
+    }
+
+    set({ ...resolveFocusState(nextRoot, nextFocusId), ...extra });
+  },
+
+  cycleTab: (direction) => {
+    const { layoutRoot, focusedPaneId } = get();
+    const leaf = findLeaf(layoutRoot, focusedPaneId) ?? findFirstLeaf(layoutRoot);
+    if (!leaf || leaf.tabs.length <= 1) return;
+    const curIdx = leaf.tabs.findIndex((t) => t.id === leaf.activeTabId);
+    const start = curIdx === -1 ? 0 : curIdx;
+    const nextIdx = (start + direction + leaf.tabs.length) % leaf.tabs.length;
+    get().setActiveTab(leaf.tabs[nextIdx].id, leaf.id);
   },
 
   setActiveTab: (tabId, paneId) => {

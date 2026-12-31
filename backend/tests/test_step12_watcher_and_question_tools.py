@@ -383,16 +383,16 @@ def test_user_profile_and_avatar_1mb_limit(tmp_path: Path) -> None:
             "/api/settings",
             json={
                 "profile": {
-                    "display_name": "Lucius",
-                    "email": "lucius@example.com",
+                    "display_name": "Alex",
+                    "email": "alex@example.com",
                     "avatar_filename": "",
                 }
             },
         )
         assert patch_resp.status_code == 200
         prof = patch_resp.json()["settings"]["profile"]
-        assert prof["display_name"] == "Lucius"
-        assert prof["email"] == "lucius@example.com"
+        assert prof["display_name"] == "Alex"
+        assert prof["email"] == "alex@example.com"
 
         # 2. Reject avatar > 1MB with HTTP 413
         too_big = b"\x89PNG\r\n\x1a\n" + (b"0" * (1024 * 1024 + 10))

@@ -1,7 +1,9 @@
 export interface GeneralSettings {
+  data_root?: string;
   courses_dir: string;
   kb_dir: string;
   questions_dir: string;
+  library_dir?: string;
 }
 
 export interface ProfileSettings {
@@ -33,6 +35,7 @@ export interface AppearanceSettings {
   font_theme: FontTheme;
   code_theme_light: string;
   code_theme_dark: string;
+  empty_tagline?: string;
   desktop_pet_enabled: boolean;
 }
 
@@ -148,10 +151,39 @@ export interface AboutResponse {
   name: string;
   version: string;
   description: string;
-  data_dir: string;
+  license?: string;
   python_version: string;
   vec_available: boolean;
+  dependencies?: Record<string, string>;
   update_channel: string;
+}
+
+export interface LibraryFolder {
+  id: string;
+  name: string;
+  path: string;
+  exists: boolean;
+  item_count: number;
+  created_at: string;
+}
+
+export interface LibraryItem {
+  id: string;
+  folder_id: string;
+  file_path: string;
+  display_name: string;
+  original_name: string;
+  file_ext: string;
+  size_bytes: number;
+  mtime: number;
+  exists: boolean;
+  created_at: string;
+}
+
+export interface LibraryState {
+  library_dir: string;
+  folders: LibraryFolder[];
+  items: LibraryItem[];
 }
 
 // Knowledge Base
@@ -175,6 +207,7 @@ export interface SourceDocument {
   title: string;
   local_path?: string;
   folder_exists?: boolean;
+  file_ext?: string;
   parser_type: string;
   status: string;
   toc: TOCItem[];

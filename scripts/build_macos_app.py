@@ -14,6 +14,7 @@ import pymupdf
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_APP = REPO_ROOT / "dist" / "Organon.app"
+PREBUILT_ICNS = REPO_ROOT / "scripts" / "assets" / "organon-icon.icns"
 
 
 def _render_icon_png_bytes(size: int) -> bytes:
@@ -83,7 +84,11 @@ def _render_icon_png_bytes(size: int) -> bytes:
 
 
 def _build_icns(dest_icns: Path) -> None:
-    """Pack a standard multi-resolution Apple ICNS file directly from vector PNGs."""
+    """Copy the curated Organon ICNS asset if present, otherwise render vector fallback."""
+    dest_icns.parent.mkdir(parents=True, exist_ok=True)
+    if PREBUILT_ICNS.is_file():
+        shutil.copy2(PREBUILT_ICNS, dest_icns)
+        return
     # Standard macOS PNG-based ICNS OSTypes (supported on macOS 10.7 through macOS 15+)
     entries: list[tuple[bytes, int]] = [
         (b"icp4", 16),
@@ -139,8 +144,8 @@ def build_app(target_app: Path) -> Path:
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "Organon",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.0.0",
-        "CFBundleVersion": "1.0.0",
+        "CFBundleShortVersionString": "1.1.0",
+        "CFBundleVersion": "1.1.0",
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "NSAppTransportSecurity": {

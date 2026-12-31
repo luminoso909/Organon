@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -163,6 +164,40 @@ class CourseFS:
             if isinstance(data, dict) and data.get("id") == chapter_id:
                 return path
         return None
+
+    def delete_chapter_artifacts(
+        self, slug: str, chapter_number: int, chapter_id: str
+    ) -> None:
+        """Completely remove a chapter's disk directory, legacy JSON, and chapter HTMLs."""
+        cdir = self.course_dir(slug)
+        chapters_dir = cdir / "chapters"
+        if chapters_dir.is_dir():
+            candidates: set[Path] = {self.chapter_dir(slug, chapter_number, chapter_id)}
+            found_dir = self.find_chapter_dir(slug, chapter_id)
+            if found_dir is not None:
+                candidates.add(found_dir)
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "", chapter_id).lower()
+            for sub in list(chapters_dir.iterdir()):
+                if sub.is_dir():
+                    if safe_id and (
+                        sub.name.lower() == safe_id
+                        or sub.name.lower().endswith(f"_{safe_id}")
+                    ):
+                        candidates.add(sub)
+                elif sub.is_file() and sub.suffix == ".json":
+                    data = read_json(sub)
+                    if isinstance(data, dict) and data.get("id") == chapter_id:
+                        sub.unlink(missing_ok=True)
+            for target_dir in candidates:
+                if target_dir.is_dir() and target_dir.parent == chapters_dir:
+                    shutil.rmtree(target_dir, ignore_errors=True)
+
+        # Clean up any legacy root-level html/ files belonging to this chapter number
+        legacy_html_dir = cdir / "html"
+        if legacy_html_dir.is_dir() and chapter_number > 0:
+            prefix = f"ch{chapter_number:02d}_"
+            for hf in list(legacy_html_dir.glob(f"{prefix}*.html")):
+                hf.unlink(missing_ok=True)
 
     def write_chapter(self, slug: str, chapter_payload: dict[str, Any]) -> Path:
         chapter_id = str(chapter_payload["id"])

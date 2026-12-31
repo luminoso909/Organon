@@ -10,11 +10,19 @@ __pycache__/
 frontend/node_modules/
 frontend/dist/
 backend/organon/static/
+.pnpm-store/
 
-# Organon local runtime data & private notes
+# Organon local runtime data & private notes / audit / planning docs
 data/
 dist/
 ORGANON_NOTES.md
+*AUDIT*.md
+*audit*.md
+*PLAN*.md
+*plan*.md
+*ROADMAP*.md
+*IDEAS*.md
+*NOTES*.md
 *.db
 *.db-shm
 *.db-wal

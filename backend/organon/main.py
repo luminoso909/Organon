@@ -25,6 +25,7 @@ from organon.routers import courses as courses_router
 from organon.routers import fs_sync as fs_sync_router
 from organon.routers import ideas as ideas_router
 from organon.routers import kb as kb_router
+from organon.routers import library as library_router
 from organon.routers import questions as questions_router
 from organon.routers import settings as settings_router
 from organon.services.chapter_service import ChapterBusyError, ChapterService
@@ -32,6 +33,7 @@ from organon.services.chat_service import ChatService
 from organon.services.cli_terminal_service import CLITerminalService
 from organon.services.course_service import CourseService
 from organon.services.idea_service import IdeaService
+from organon.services.library_service import LibraryService
 from organon.services.question_service import QuestionService
 from organon.storage.course_fs import CourseFS, ResourceDirectoryMissingError
 from organon.storage.watcher import WatcherManager
@@ -55,6 +57,7 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
         db, course_fs, kb_service, course_service, chapter_service, question_service
     )
     idea_service = IdeaService(db, course_fs, course_service)
+    library_service = LibraryService(cfg.library_dir)
     chat_service = ChatService(kb_service, course_service)
     event_bus = events_ws.EventBus()
     watcher_manager = WatcherManager(
@@ -99,6 +102,7 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
     app.state.question_service = question_service
     app.state.cli_terminal_service = cli_terminal_service
     app.state.idea_service = idea_service
+    app.state.library_service = library_service
     app.state.chat_service = chat_service
     app.state.event_bus = event_bus
     app.state.watcher_manager = watcher_manager
@@ -130,6 +134,7 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
     app.include_router(settings_router.router)
     app.include_router(fs_sync_router.router)
     app.include_router(kb_router.router)
+    app.include_router(library_router.router)
     app.include_router(courses_router.router)
     app.include_router(chapters_router.router)
     app.include_router(questions_router.router)

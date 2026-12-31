@@ -19,11 +19,12 @@ import {
 } from "lucide-react";
 import { apiFetch, streamSSE } from "@/api/client";
 import { AutoHeightIframe } from "@/components/common/AutoHeightIframe";
+import { ChapterGenerateModal } from "@/components/document/ChapterGenerateModal";
 import { MarkdownRenderer } from "@/components/document/MarkdownRenderer";
 import { GenerateQuestionsModal } from "@/components/problems/GenerateQuestionsModal";
 import { dispatchTerminalCLITask, isTerminalCLIMode } from "@/lib/activeModel";
 import { highlightCodeToHtml } from "@/lib/shikiHighlighter";
-import { confirmAction } from "@/stores/confirmStore";
+import { alertAction, confirmAction } from "@/stores/confirmStore";
 import { useCourseStore } from "@/stores/courseStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -232,6 +233,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
   // Edit mode toggle (hides all editing controls when false)
   const [editMode, setEditMode] = useState(false);
   const [quizModalOpen, setQuizModalOpen] = useState(false);
+  const [generateModalOpen, setGenerateModalOpen] = useState(false);
   const [refreshingDisk, setRefreshingDisk] = useState(false);
 
   useEffect(() => {
@@ -253,7 +255,39 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     }
   };
 
+  const handleClearChapterContent = async () => {
+    if (!detail || !detail.blocks.length || generating || clearingChapter) return;
+    const ok = await confirmAction({
+      title: `删除第 ${detail.chapter_number} 章已生成文档`,
+      description:
+        "确认删除本章已生成的全部正文块与交互文件？删除后本章将恢复为「未生成」状态，但章节大纲规划与左侧栏条目会完整保留。",
+      confirmLabel: "确认删除",
+      danger: true,
+    });
+    if (!ok) return;
+    setClearingChapter(true);
+    setGenError(null);
+    setAuditMsg(null);
+    try {
+      await apiFetch(`/api/chapters/${encodeURIComponent(chapterId)}/content`, {
+        method: "DELETE",
+      });
+      setEditMode(false);
+      setEditingBlockId(null);
+      setInsertSlotAfterOrd(null);
+      setStreamingBlocks(null);
+      setStreamingBlockId(null);
+      await Promise.all([loadChapter(chapterId), refreshCourse(courseId)]);
+      setAuditMsg("已删除本章已生成文档，章节已恢复为未生成状态。");
+    } catch (err) {
+      setGenError(String(err));
+    } finally {
+      setClearingChapter(false);
+    }
+  };
+
   const [cliGenerating, setCliGenerating] = useState(false);
+  const [clearingChapter, setClearingChapter] = useState(false);
   const [localAuditMsg, setLocalAuditMsg] = useState<string | null>(null);
   const [localGenError, setLocalGenError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -343,31 +377,56 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
 
   const blocksToRender = streamingBlocks ?? detail?.blocks ?? [];
 
-  // Track visible block for right-side AGY-style TOC indicator
+  // Track visible block for left-side TOC indicator via accurate ScrollSpy
+  const blockIdsKey = blocksToRender.map((b) => b.id).join(",");
   useEffect(() => {
     const root = scrollContainerRef.current;
-    if (!root || blocksToRender.length === 0) return;
-    setActiveBlockId((cur) => cur ?? blocksToRender[0]?.id ?? null);
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries
-          .filter((e) => e.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-        if (visible.length > 0) {
-          const bid = visible[0].target.getAttribute("data-block-id");
-          if (bid) setActiveBlockId(bid);
-        }
-      },
-      { root, rootMargin: "-12% 0px -65% 0px", threshold: 0.05 }
-    );
-
-    for (const b of blocksToRender) {
-      const el = blockRefs.current[b.id];
-      if (el) observer.observe(el);
+    if (!root || blocksToRender.length === 0) {
+      setActiveBlockId(null);
+      return;
     }
-    return () => observer.disconnect();
-  }, [blocksToRender.map((b) => b.id).join(",")]);
+
+    // Default to highlighting the first block whenever opening/switching chapters
+    setActiveBlockId(blocksToRender[0].id);
+
+    let rafId: number | null = null;
+    const updateActiveFromScroll = () => {
+      rafId = null;
+      const rootRect = root.getBoundingClientRect();
+      const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 24;
+      if (atBottom) {
+        setActiveBlockId(blocksToRender[blocksToRender.length - 1].id);
+        return;
+      }
+      const probeY = rootRect.top + Math.min(180, root.clientHeight * 0.28);
+      let currentId = blocksToRender[0].id;
+      for (const b of blocksToRender) {
+        const el = blockRefs.current[b.id];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= probeY) {
+          currentId = b.id;
+        } else {
+          break;
+        }
+      }
+      setActiveBlockId((prev) => (prev === currentId ? prev : currentId));
+    };
+
+    const onScroll = () => {
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(updateActiveFromScroll);
+      }
+    };
+
+    root.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll, { passive: true });
+    return () => {
+      root.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [chapterId, blockIdsKey]);
 
   // Scroll & flash block (or exact quoted passage when quoteText is provided)
   const scrollToBlock = useCallback((blockId: string) => {
@@ -464,7 +523,19 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     };
   }, []);
 
-  const handleGenerateChapter = async () => {
+  const handleGenerateChapter = () => {
+    if (generating) return;
+    setGenerateModalOpen(true);
+  };
+
+  const handleConfirmGenerateChapter = async ({
+    allowedBlockTypes,
+    instruction,
+  }: {
+    allowedBlockTypes: BlockType[];
+    instruction: string;
+  }) => {
+    setGenerateModalOpen(false);
     setGenError(null);
     setAuditMsg(null);
     if (isTerminalCLIMode(settings)) {
@@ -474,7 +545,10 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
           task_kind: "chapter",
           course_id: courseId,
           chapter_id: chapterId,
-          params: { instruction: "" },
+          params: {
+            instruction,
+            allowed_block_types: allowedBlockTypes,
+          },
         });
         setAuditMsg(
           `${res.summary}（${res.cli}）。可在右侧终端实时查看或接管，文件落盘后本章将自动热刷新。`
@@ -489,7 +563,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
 
     if (!detail) return;
     // Run chapter SSE generation in global courseStore so tab switching never interrupts or loses progress
-    startChapterJob(detail, "");
+    startChapterJob(detail, instruction, allowedBlockTypes);
   };
 
   const handleRegenerateBlock = async (
@@ -969,7 +1043,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
 
   return (
     <div className="h-full relative overflow-hidden">
-      <div ref={scrollContainerRef} className="h-full overflow-y-auto px-6 py-6 pr-11">
+      <div ref={scrollContainerRef} className="h-full overflow-y-auto px-10 py-6">
         <div className="org-content-container space-y-5 pb-24">
           {/* Chapter Header with Minimalist Icon-Only Buttons (full-width title below so narrow panes never squish title) */}
           <header className="border-b pb-4 space-y-2.5">
@@ -999,17 +1073,29 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      if (activeQuizJob?.status === "running" || chapterQuestionCount === 0) {
+                      if (activeQuizJob?.status === "running") {
                         setQuizModalOpen(true);
                         return;
                       }
-                      openTab({
-                        id: `problems:chapter:${detail.id}`,
-                        kind: "problems",
-                        title: `Ch.${detail.chapter_number} 题库`,
-                        courseId: detail.course_id,
-                        chapterId: detail.id,
-                      });
+                      if (chapterQuestionCount > 0) {
+                        openTab({
+                          id: `problems:chapter:${detail.id}`,
+                          kind: "problems",
+                          title: `Ch.${detail.chapter_number} 题库`,
+                          courseId: detail.course_id,
+                          chapterId: detail.id,
+                        });
+                        return;
+                      }
+                      if (!detail.blocks || detail.blocks.length === 0) {
+                        void alertAction({
+                          title: "请先生成本章文档",
+                          description:
+                            "生成练习题必须以本章已生成的正文文档作为参考依据。请先点击「开始生成本章」完成正文后再生成习题。",
+                        });
+                        return;
+                      }
+                      setQuizModalOpen(true);
                     }}
                     title={
                       activeQuizJob?.status === "running"
@@ -1067,6 +1153,27 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                   >
                     {editMode ? <Check className="w-4 h-4" /> : <Pencil className="w-4 h-4" />}
                   </button>
+
+                  {detail.blocks.length > 0 && !generating && (
+                    <button
+                      type="button"
+                      onClick={handleClearChapterContent}
+                      disabled={clearingChapter}
+                      title="删除本章已生成文档（保留章节规划）"
+                      className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-red-400 hover:text-red-600 disabled:opacity-60"
+                      style={{
+                        background: "var(--org-surface)",
+                        borderColor: "var(--org-border)",
+                        color: "var(--org-muted)",
+                      }}
+                    >
+                      {clearingChapter ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1787,6 +1894,16 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
         chapter={detail}
         onClose={() => setQuizModalOpen(false)}
       />
+
+      {/* Chapter Block-Type Selection Modal */}
+      <ChapterGenerateModal
+        open={generateModalOpen}
+        chapterNumber={detail.chapter_number}
+        chapterTitle={detail.title}
+        isRegenerate={blocksToRender.length > 0}
+        onClose={() => setGenerateModalOpen(false)}
+        onConfirm={handleConfirmGenerateChapter}
+      />
     </div>
   );
 }
@@ -1812,11 +1929,37 @@ const ChapterTocRail = React.memo(function ChapterTocRail({
         setTocExpanded(false);
         setHoveredTocId(null);
       }}
-      className="absolute right-3 top-1/2 -translate-y-1/2 z-30 flex items-center"
+      className="absolute left-2.5 top-1/2 -translate-y-1/2 z-30 flex items-center"
     >
+      <div className="flex flex-col items-center gap-2 py-2.5 px-1.5 rounded-full">
+        {blocks.map((b, idx) => {
+          const isActive = activeBlockId === b.id;
+          const isStreaming = streamingBlockId === b.id;
+          const title =
+            b.short_title || String(b.meta?.short_title ?? b.meta?.title ?? `块 ${idx + 1}`);
+          return (
+            <button
+              key={b.id}
+              type="button"
+              onClick={() => onSelectBlock(b.id)}
+              title={`${idx + 1}. [${BLOCK_TYPE_META[b.block_type]?.short}] ${title}`}
+              className={`cursor-pointer transition-all ${isStreaming ? "animate-pulse" : ""}`}
+              style={{
+                width: isActive ? 9 : 6,
+                height: isActive ? 9 : 6,
+                borderRadius:
+                  b.block_type === "code" ? 2 : b.block_type === "interactive" ? 2 : 9999,
+                transform: b.block_type === "interactive" ? "rotate(45deg)" : undefined,
+                backgroundColor: isActive ? "var(--org-accent)" : "var(--org-border-strong)",
+              }}
+            />
+          );
+        })}
+      </div>
+
       {tocExpanded && (
         <div
-          className="mr-2 w-72 max-h-[68vh] overflow-y-auto rounded-2xl border shadow-xl p-2.5 space-y-1"
+          className="ml-2 w-72 max-h-[68vh] overflow-y-auto rounded-2xl border shadow-xl p-2.5 space-y-1"
           style={{ background: "var(--org-surface)" }}
         >
           <div
@@ -1884,32 +2027,6 @@ const ChapterTocRail = React.memo(function ChapterTocRail({
           })}
         </div>
       )}
-
-      <div className="flex flex-col items-center gap-2 py-2.5 px-1.5 rounded-full">
-        {blocks.map((b, idx) => {
-          const isActive = activeBlockId === b.id;
-          const isStreaming = streamingBlockId === b.id;
-          const title =
-            b.short_title || String(b.meta?.short_title ?? b.meta?.title ?? `块 ${idx + 1}`);
-          return (
-            <button
-              key={b.id}
-              type="button"
-              onClick={() => onSelectBlock(b.id)}
-              title={`${idx + 1}. [${BLOCK_TYPE_META[b.block_type]?.short}] ${title}`}
-              className={`cursor-pointer transition-all ${isStreaming ? "animate-pulse" : ""}`}
-              style={{
-                width: isActive ? 8 : 6,
-                height: isActive ? 8 : 6,
-                borderRadius:
-                  b.block_type === "code" ? 2 : b.block_type === "interactive" ? 2 : 9999,
-                transform: b.block_type === "interactive" ? "rotate(45deg)" : undefined,
-                backgroundColor: isActive ? "var(--org-accent)" : "var(--org-border-strong)",
-              }}
-            />
-          );
-        })}
-      </div>
     </div>
   );
 });

@@ -18,6 +18,7 @@ class AppConfig:
     kb_dir: Path
     courses_dir: Path
     questions_dir: Path
+    library_dir: Path
     static_dir: Path
     host: str
     port: int
@@ -37,6 +38,7 @@ class AppConfig:
             kb_dir=resolved_data / "kb",
             courses_dir=resolved_data / "courses",
             questions_dir=resolved_data / "questions",
+            library_dir=resolved_data / "library",
             static_dir=Path(__file__).resolve().parent / "static",
             host=os.environ.get("ORGANON_HOST", "127.0.0.1"),
             port=int(os.environ.get("ORGANON_PORT", "8765")),
@@ -47,6 +49,7 @@ class AppConfig:
         self.kb_dir.mkdir(parents=True, exist_ok=True)
         self.courses_dir.mkdir(parents=True, exist_ok=True)
         self.questions_dir.mkdir(parents=True, exist_ok=True)
+        self.library_dir.mkdir(parents=True, exist_ok=True)
 
 
 def get_env_secret(env_var: str) -> str | None:

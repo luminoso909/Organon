@@ -57,9 +57,11 @@ export type OpenResourceType =
   | "course"
   | "kb"
   | "question"
+  | "data_root"
   | "courses_root"
   | "kb_root"
-  | "questions_root";
+  | "questions_root"
+  | "library_root";
 
 interface CourseState {
   courses: Course[];
@@ -82,7 +84,11 @@ interface CourseState {
     params: { instruction: string; enable_web_search: boolean; existing_content?: "preserve" | "reset" }
   ) => void;
   dismissOutlineJob: (courseId: string) => void;
-  startChapterJob: (chapter: ChapterDetail, instruction?: string) => void;
+  startChapterJob: (
+    chapter: ChapterDetail,
+    instruction?: string,
+    allowedBlockTypes?: BlockType[]
+  ) => void;
   dismissChapterJob: (chapterId: string) => void;
   startChapterQuizJob: (
     chapter: ChapterDetail,
@@ -272,7 +278,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
       return { outlineJobsByCourse: next };
     }),
 
-  startChapterJob: (chapter, instruction = "") => {
+  startChapterJob: (chapter, instruction = "", allowedBlockTypes) => {
     const chId = chapter.id;
     const courseId = chapter.course_id;
     if (get().chapterJobsById[chId]?.status === "running") return;
@@ -318,7 +324,12 @@ export const useCourseStore = create<CourseState>((set, get) => ({
 
     streamSSE(
       `/api/chapters/${encodeURIComponent(chId)}/generate`,
-      { instruction },
+      {
+        instruction,
+        ...(allowedBlockTypes && allowedBlockTypes.length > 0
+          ? { allowed_block_types: allowedBlockTypes }
+          : {}),
+      },
       (evt) => {
         const data = evt.data as Record<string, unknown>;
         if (evt.event === "status") {

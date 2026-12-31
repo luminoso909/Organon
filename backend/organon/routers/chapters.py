@@ -29,6 +29,7 @@ class ChapterPatchRequest(BaseModel):
 class RegenerateInstructionRequest(BaseModel):
     instruction: str = ""
     block_type: BlockTypeLiteral | None = None
+    allowed_block_types: list[BlockTypeLiteral] | None = None
 
 
 class BlockPatchRequest(BaseModel):
@@ -150,7 +151,10 @@ async def _chapter_events(
     settings = load_settings(request.app.state.db)
     # Keep the generator under request cleanup even if the first send is cancelled.
     async with aclosing(svc.generate_chapter_stream(
-        chapter_id, settings, instruction=payload.instruction
+        chapter_id,
+        settings,
+        instruction=payload.instruction,
+        allowed_block_types=payload.allowed_block_types,
     )) as stream:
         try:
             first = await anext(stream)
@@ -166,6 +170,20 @@ async def _chapter_events(
                 yield _sse("error", {"message": str(exc)})
 
         yield event_stream()
+
+
+@router.delete("/chapters/{chapter_id}/content")
+async def clear_chapter_content(
+    chapter_id: str, request: Request
+) -> dict[str, Any]:
+    svc: ChapterService = request.app.state.chapter_service
+    try:
+        updated = svc.clear_chapter_content(chapter_id)
+    except ChapterBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    return {"cleared": True, "chapter": updated}
 
 
 @router.post("/chapters/{chapter_id}/generate")

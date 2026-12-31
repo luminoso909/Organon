@@ -1101,6 +1101,9 @@ class QuestionService:
         if detail is None:
             yield ("error", {"message": "Chapter not found"})
             return
+        if not detail.get("blocks"):
+            yield ("error", {"message": "必须先生成本章文档才能生成练习题"})
+            return
         course = self.course_service.require_course_folder(detail["course_id"])
 
         norm_tier = (

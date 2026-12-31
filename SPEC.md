@@ -117,7 +117,7 @@
 ### 3.3 设置系统（Settings）
 - **浏览记忆**：自动记住上次停留的设置分区（常规 / 外观 / 模型注册 / 关于）及各分区的滚动位置，切出设置页再切回时自动恢复原位，不重置回默认入口。
 - **常规（General）**：
-  - 支持配置**默认课程路径**、**默认知识库路径**与**默认练习题路径**（默认指向 `/Users/lucius/projects/data/{courses,kb,questions}`，可随时修改并立即生效）；
+  - 支持配置**默认课程路径**、**默认知识库路径**与**默认练习题路径**（默认指向 `~/projects/data/{courses,kb,questions}`，可随时修改并立即生效）；
   - 所有磁盘文件夹与文件名统一采用**纯 ASCII 编码/哈希命名**（`course_<id>/`、`kb_<id>/`、`q_<id>/`、`ch01_<id>.json`），避免路径含中文导致终端 CLI 或脚本引用出错，应用界面内始终展示用户设定的显示名称；
   - 课程、知识库、练习题库均支持**一键打开本地文件夹**与**独立刷新同步本地目录**；若本地文件夹在未刷新前已消失，操作该条目或打开本地目录时直接报错提醒。
 - **外观（Appearance）**：
@@ -300,6 +300,6 @@ data/
 
 ## 10. 启动与开发准备（Bootstrap）
 
-1. 在 `/Users/lucius/projects/personal-Dev/Organon` 将规格文档重命名为大写 `SPEC.md` 并初始化 Git 仓库（`main` 分支）。
-2. 将开发工作区切换至 `/Users/lucius/projects/personal-Dev/Organon`，验证本机 DeepSeek 环境变量与 Ollama `bge-m3` 可用性。
+1. 在 `Organon` 仓库根目录将规格文档重命名为大写 `SPEC.md` 并初始化 Git 仓库（`main` 分支）。
+2. 将开发工作区切换至 `Organon` 仓库根目录，验证本机 DeepSeek 环境变量与 Ollama `bge-m3` 可用性。
 3. 严格按 **Stage 1（V1 MVP）** 初始化 Python（`uv` + FastAPI）与前端（Vite + React + TypeScript）工程骨架，先跑通最小闭环再逐步加料。

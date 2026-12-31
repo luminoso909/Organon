@@ -19,10 +19,21 @@ interface ResizeHandleProps {
   title?: string;
   onDragStart: (e: React.PointerEvent<HTMLDivElement>) => void;
   active: boolean;
+  align?: "center" | "right";
 }
 
-function ResizeHandle({ orientation, title, onDragStart, active }: ResizeHandleProps) {
+function ResizeHandle({
+  orientation,
+  title,
+  onDragStart,
+  active,
+  align = "center",
+}: ResizeHandleProps) {
   const isVerticalBar = orientation === "vertical";
+  const verticalHitbox =
+    align === "right"
+      ? "group absolute inset-y-0 left-0 w-[6px] cursor-col-resize flex justify-start touch-none"
+      : "group absolute inset-y-0 -left-1.5 w-3 cursor-col-resize flex justify-center touch-none";
   return (
     <div
       onPointerDown={onDragStart}
@@ -36,7 +47,7 @@ function ResizeHandle({ orientation, title, onDragStart, active }: ResizeHandleP
       <div
         className={
           isVerticalBar
-            ? "group absolute inset-y-0 -left-1.5 w-3 cursor-col-resize flex justify-center touch-none"
+            ? verticalHitbox
             : "group absolute inset-x-0 -top-1.5 h-3 cursor-row-resize flex items-center touch-none"
         }
       >
@@ -56,7 +67,7 @@ function ResizeHandle({ orientation, title, onDragStart, active }: ResizeHandleP
           <div
             className={
               isVerticalBar
-                ? "pointer-events-none absolute inset-y-0 w-[3px] opacity-0 group-hover:opacity-75 transition-opacity"
+                ? "pointer-events-none absolute inset-y-0 left-0 w-[3px] opacity-0 group-hover:opacity-75 transition-opacity"
                 : "pointer-events-none absolute inset-x-0 h-[3px] opacity-0 group-hover:opacity-75 transition-opacity"
             }
             style={{ background: "var(--org-accent)" }}
@@ -182,6 +193,7 @@ function SplitTree({ node, totalLeaves, isTopRight, renderTabContent }: SplitTre
 
       <ResizeHandle
         orientation={isHorizontal ? "vertical" : "horizontal"}
+        align={isHorizontal ? "right" : "center"}
         title="拖动调整分栏比例"
         onDragStart={handlePointerDown}
         active={dragging}
@@ -402,6 +414,7 @@ export function WorkbenchLayout({
       {!rightCollapsed && (
         <ResizeHandle
           orientation="vertical"
+          align="right"
           title="拖动调整右侧栏宽度"
           onDragStart={startResizeRight}
           active={activeDrag === "right"}

@@ -3,6 +3,7 @@ import {
   BookOpen,
   Check,
   CheckSquare,
+  Database,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -18,6 +19,7 @@ import {
 import { apiFetch } from "@/api/client";
 import { confirmAction } from "@/stores/confirmStore";
 import { useCourseStore } from "@/stores/courseStore";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 import type { KBSearchHit, SourceDocument } from "@/types/api";
 
 interface KnowledgeBaseViewProps {
@@ -35,6 +37,16 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
   const assignDocCategory = useCourseStore((s) => s.assignDocCategory);
   const refreshKBFromDisk = useCourseStore((s) => s.refreshKBFromDisk);
   const openLocalFolder = useCourseStore((s) => s.openLocalFolder);
+  const openTab = useWorkspaceStore((s) => s.openTab);
+
+  const openDocumentReader = (doc: SourceDocument) => {
+    openTab({
+      id: `kb-doc:${doc.id}`,
+      kind: "kb-doc",
+      title: doc.title,
+      docId: doc.id,
+    });
+  };
 
   const [refreshingKB, setRefreshingKB] = useState(false);
 
@@ -167,10 +179,12 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter((f) =>
-      /\.(pdf|md|markdown|txt)$/i.test(f.name)
+      /\.(pdf|md|markdown|txt|epub|azw3|mobi)$/i.test(f.name)
     );
     if (files.length === 0) {
-      setUploadError("仅支持上传 PDF、Markdown (.md) 或文本 (.txt) 文件");
+      setUploadError(
+        "仅支持上传 PDF、Markdown (.md)、文本 (.txt) 或电子书 (.epub / .azw3 / .mobi) 文件"
+      );
       return;
     }
     setUploading(true);
@@ -359,17 +373,26 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
   const selectedDoc = kbDocs.find((d) => d.id === selectedDocId) ?? null;
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-6">
+    <div className="h-full overflow-y-auto px-6 py-8">
       <div className="org-content-container space-y-6">
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
-          <h1 className="text-xl font-semibold tracking-tight">全局知识库</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Database className="w-5 h-5 shrink-0" style={{ color: "var(--org-accent)" }} />
+            <h1 className="text-lg font-semibold">知识库</h1>
+            <span
+              className="text-xs font-mono px-2 py-0.5 rounded-full"
+              style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
+            >
+              {kbDocs.length}
+            </span>
+          </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={handleOpenKBRoot}
-              title="打开目录"
-              className="w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer hover:border-[var(--org-accent)]"
+              title="打开知识库目录"
+              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
               style={{ background: "var(--org-surface)" }}
             >
               <FolderOpen className="w-4 h-4" />
@@ -378,8 +401,8 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
               type="button"
               onClick={handleRefreshKB}
               disabled={refreshingKB}
-              title="刷新"
-              className="w-9 h-9 rounded-lg border flex items-center justify-center cursor-pointer hover:border-[var(--org-accent)]"
+              title="刷新同步本地目录"
+              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
               style={{ background: "var(--org-surface)" }}
             >
               <RefreshCw className={`w-4 h-4 ${refreshingKB ? "animate-spin" : ""}`} />
@@ -413,7 +436,9 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
               )}
             </div>
             <div className="text-sm font-semibold">
-              {dragging ? "松开上传" : "拖拽 PDF / Markdown 到此处上传"}
+              {dragging
+                ? "松开上传"
+                : "拖拽 PDF / Markdown / EPUB / AZW3 / MOBI 到此处上传"}
             </div>
           </div>
 
@@ -437,7 +462,7 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.md,.markdown,.txt"
+              accept=".pdf,.md,.markdown,.txt,.epub,.azw3,.mobi"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
@@ -707,7 +732,7 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
             </div>
             {visibleDocs.length === 0 ? (
               <div className="p-10 text-center text-sm" style={{ color: "var(--org-muted)" }}>
-                暂无资料，可拖拽 PDF / Markdown 到上方上传
+                暂无资料，可拖拽 PDF / Markdown / EPUB / AZW3 / MOBI 到上方上传
               </div>
             ) : (
               <div className="divide-y max-h-[360px] overflow-y-auto">
@@ -718,6 +743,8 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
                     <div
                       key={doc.id}
                       onClick={() => setSelectedDocId(doc.id)}
+                      onDoubleClick={() => openDocumentReader(doc)}
+                      title="双击在标签页内直接阅读文档"
                       className="flex items-center justify-between gap-3 px-4 py-3 cursor-pointer transition-colors"
                       style={{
                         background: active ? "var(--org-accent-soft)" : "transparent",
@@ -785,6 +812,21 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
                             </option>
                           ))}
                         </select>
+
+                        <button
+                          type="button"
+                          onClick={() => openDocumentReader(doc)}
+                          title="在客户端内直接阅读文档"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] transition-colors"
+                          style={{
+                            background: "var(--org-accent-soft)",
+                            borderColor: "var(--org-accent-ring)",
+                            color: "var(--org-accent)",
+                          }}
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          阅读
+                        </button>
 
                         <button
                           onClick={() => handleOpenDocFolder(doc.id)}
