@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Square,
   Timer,
@@ -55,6 +56,7 @@ export function PersonalView({
   const setCapsuleVisible = useFocusStore((s) => s.setCapsuleVisible);
 
   const [reviewPeriod, setReviewPeriod] = useState<"week" | "month">("week");
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const activeReview: FocusReviewSummary =
@@ -118,15 +120,29 @@ export function PersonalView({
             <h1 className="text-lg font-semibold">个人</h1>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={handleOpenFolder}
               title="打开个人目录（private）"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <FolderOpen className="w-4 h-4" />
+            </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+            <button
+              type="button"
+              onClick={() => {
+                setRefreshing(true);
+                setTimeout(() => setRefreshing(false), 350);
+              }}
+              disabled={refreshing}
+              title="刷新个人统计"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
+            >
+              <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
           </div>
         </div>

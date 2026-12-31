@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -74,12 +75,39 @@ def sanitize_html_content(raw: str, title: str = "Interactive Demo") -> str:
         "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n"
         "<meta charset=\"UTF-8\" />\n"
         f"<title>{title}</title>\n"
-        "<style>body{margin:0;padding:16px;font-family:-apple-system,sans-serif;"
-        "background:#ffffff;color:#1f2328;}</style>\n"
+        "<style>body{margin:0;padding:16px;font-family:var(--org-font-reading,-apple-system,sans-serif);"
+        "background:var(--org-surface,#ffffff);color:var(--org-fg,#1f2328);"
+        "line-height:var(--org-line-height,1.75);}</style>\n"
         "</head>\n<body>\n"
         f"{cleaned}\n"
         "</body>\n</html>"
     )
+
+
+INTERACTIVE_THEME_CONTRACT = (
+    "【Organon 统一主题与配色约束（强制遵守）】\n"
+    "宿主会在渲染时自动向 `:root` 注入以下 CSS 变量，并在用户切换主题时实时更新；"
+    "你必须直接使用这些变量，严禁硬编码刺眼的冷蓝/彩虹色（如 `#2563eb`/`#3b82f6`/`#f8fafc`）、"
+    "严禁覆盖页面大背景/全局字体/行距：\n"
+    "- 页面与层级背景：`var(--org-surface)`（主画布/卡片）、`var(--org-bg)`（外层浅底）、"
+    "`var(--org-surface-subtle)`（次级面板/控制栏）\n"
+    "- 文字与边框：`var(--org-fg)`（主文字）、`var(--org-muted)`（次级说明/坐标轴）、"
+    "`var(--org-border)`（常规边框）、`var(--org-border-strong)`（强调边框）\n"
+    "- 主题主色（按钮/选中态/核心高亮）：`var(--org-accent)`、`var(--org-accent-fg)`"
+    "（主色上的反白字）、`var(--org-accent-soft)`（主色极浅底）、"
+    "`var(--org-accent-ring)`（主色浅边框）\n"
+    "- 受控四色数据色板（用于多曲线/多向量/多节点对比，禁止引入色板以外的杂色）：\n"
+    "  `var(--org-palette-1)`（主色）、`var(--org-palette-2)`（青灰）、"
+    "`var(--org-palette-3)`（暖赭）、`var(--org-palette-4)`（灰紫），"
+    "对应浅底 `var(--org-palette-1-soft)` ~ `var(--org-palette-4-soft)`\n"
+    "- 字体与排版：`var(--org-font-reading)`（正文）、`var(--org-font-ui)`（控件）、"
+    "`var(--org-font-mono)`（数值/代码）、`var(--org-size-reading)`、"
+    "`var(--org-line-height)`、`var(--org-radius)`\n"
+    "- 若使用 `<canvas>` 绘图，请通过 "
+    "`getComputedStyle(document.documentElement).getPropertyValue('--org-accent')` "
+    "动态读取上述变量，并监听 `window.addEventListener('organon-theme-change', redraw)` "
+    "在切换主题时自动重绘。"
+)
 
 
 def sanitize_markdown_content(raw: str) -> str:
@@ -487,24 +515,16 @@ class ChapterService:
         return _format_block_row(updated_row, detail["title"], course["id"])
 
     def clear_chapter_content(self, chapter_id: str) -> dict[str, Any] | None:
-        """Delete all generated blocks, chapter folder & HTMLs, and reset chapter to planned."""
+        """Delete generated blocks and HTMLs, and reset chapter to planned."""
         detail = self.get_chapter_detail(chapter_id)
         if detail is None:
             return None
-        self._check_block_edit(chapter_id)
         course = self.course_service.require_course_folder(detail["course_id"])
-
-        for blk in detail["blocks"]:
-            if blk["block_type"] == "interactive" and blk["meta"].get("html_filename"):
-                self.course_fs.delete_html(
-                    course["slug"],
-                    str(blk["meta"]["html_filename"]),
-                    chapter_id=chapter_id,
-                    chapter_number=detail["chapter_number"],
-                )
 
         now = datetime.now(UTC).isoformat()
         with self.db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_block_edit(chapter_id)
             conn.execute("DELETE FROM chapter_blocks WHERE chapter_id = ?", (chapter_id,))
             conn.execute(
                 "UPDATE chapters SET status = 'planned', updated_at = ? WHERE id = ?",
@@ -515,9 +535,19 @@ class ChapterService:
                 (now, course["id"]),
             )
 
+        for blk in detail["blocks"]:
+            if blk["block_type"] == "interactive" and blk["meta"].get("html_filename"):
+                self.course_fs.delete_html(
+                    course["slug"],
+                    str(blk["meta"]["html_filename"]),
+                    chapter_id=chapter_id,
+                    chapter_number=detail["chapter_number"],
+                )
+
         self.course_fs.delete_chapter_artifacts(
             course["slug"], int(detail["chapter_number"]), chapter_id
         )
+        self.sync_chapter_disk(chapter_id)
         self.course_service.sync_course_disk(course["id"])
         return self.get_chapter_detail(chapter_id)
 
@@ -739,6 +769,7 @@ class ChapterService:
         instruction: str = "",
         llm_override: BaseLLMProvider | None = None,
         allowed_block_types: list[str] | None = None,
+        resume: bool = False,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         detail = self.get_chapter_detail(chapter_id)
         if detail is None:
@@ -750,6 +781,8 @@ class ChapterService:
             return
         self.course_fs.require_course_dir(course["slug"], course["title"])
 
+        if resume and not any(not blk["content"].strip() for blk in detail["blocks"]):
+            raise ChapterBusyError("没有待续写的内容块，请刷新章节")
         committed = False
         # Claim before the first SSE event. Never hold a SQLite transaction over an await.
         with self.db.session() as conn:
@@ -767,6 +800,7 @@ class ChapterService:
                 instruction,
                 llm_override,
                 allowed_block_types=allowed_block_types,
+                resume=resume,
             )) as events:
                 async for event in events:
                     # A new request may claim this chapter after the commit, before
@@ -785,8 +819,8 @@ class ChapterService:
                 "UPDATE chapters SET status = ? WHERE id = ? AND status = 'generating'",
                 (detail["status"], chapter_id),
             ).rowcount
-        if restored and not detail["blocks"]:
-            # First generation keeps each completed block as recoverable progress.
+        if restored:
+            # Keep any planned placeholders & completed blocks synced to disk for resume.
             self.sync_chapter_disk(chapter_id)
 
     async def _generate_blocks(
@@ -797,18 +831,23 @@ class ChapterService:
         instruction: str,
         llm_override: BaseLLMProvider | None,
         allowed_block_types: list[str] | None = None,
+        resume: bool = False,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         allowed_types = normalize_allowed_block_types(allowed_block_types)
         allowed_set = set(allowed_types)
         fallback_btype = "markdown" if "markdown" in allowed_set else allowed_types[0]
         chapter_id = detail["id"]
-        replacing = bool(detail["blocks"])
+        existing_blocks = list(detail.get("blocks") or [])
+        has_existing_content = any(str(b.get("content") or "").strip() for b in existing_blocks)
+        pending_existing = [b for b in existing_blocks if not str(b.get("content") or "").strip()]
+        resuming = bool(resume and existing_blocks and pending_existing)
+        replacing = bool(has_existing_content and not resuming)
         staged: list[tuple[Any, ...]] = []
         yield ("status", {"stage": "retrieving", "message": "正在检索本章相关知识库片段..."})
 
         cat_ids = course["mounted_category_ids"]
         if cat_ids and settings.rag.auto_refresh_before_generation:
-            self.kb.sync_for_generation()
+            await asyncio.to_thread(self.kb.sync_for_generation)
         query = f"{detail['title']} {detail['summary_md']}".strip()
         hits = (
             await self.kb.search(
@@ -828,105 +867,204 @@ class ChapterService:
 
         llm = llm_override or resolve_llm_provider(settings, role="chapter")
 
-        # Phase 1: Plan structured block catalog (DeepTutor-style blueprint first)
-        yield (
-            "status",
-            {"stage": "blueprinting", "message": "正在规划本章块级目录（数量、类型与每块简介）..."},
-        )
-        allowed_guides = "\n".join(BLOCK_TYPE_PLAN_GUIDES[t] for t in allowed_types)
-        allowed_list_str = "、".join(f'"{t}"' for t in allowed_types)
-        plan_system = (
-            "你是 Organon 全学科教材结构编排器。请先为本章规划 4 到 6 个有序内容块，"
-            "形成清晰的章内目录，并同时为本章的「生成练习题」弹窗预填推荐配置。\n"
-            "学科自适应原则：理工/数学/CS/量化类课程侧重严谨推导（LaTeX）、非退化数值/矩阵实例与代码；"
-            "人文/文学/历史/哲学/社科/语言类课程侧重文本细读、原著案例对照、理论脉络与反例质询，"
-            "严禁强行编造数值模拟、量化打分公式、矩阵或无意义的 Python 脚本。\n"
-            f"严格遵守「同块同类型」隔离原则，本章用户仅启用了以下块类型（{allowed_list_str}），"
-            "每个块的 block_type 严禁超出此范围：\n"
-            f"{allowed_guides}\n"
-            "练习题推荐配置 quiz_preset 规范（严禁填写题目方向，方向留给用户）：\n"
-            '- difficulty：从 "easy"|"medium"|"hard"|"expert" 中选最贴合本章深度的 1 档\n'
-            "- count：默认 10（整数 6~15）\n"
-            '- question_types：从 ["choice","calculation","short_answer","essay",'
-            '"interactive","code","proof","feynman","synthesis"] '
-            "中选出 2~4 个最契合本章内容与表达形式的题型\n"
-            "- rationale：一句简短中文推荐理由\n"
-            "严格只返回 JSON 对象：\n"
-            f'{{"blocks": [{{"block_type": "{fallback_btype}", '
-            '"short_title": "6-16字精简中文目录名", '
-            '"summary": "简要介绍本块核心内容与目标（40-80字）", "goal": "详细编写要点", '
-            '"language": "python"}], '
-            '"quiz_preset": {"difficulty": "medium", "count": 10, '
-            '"question_types": ["choice", "calculation", "short_answer"], "rationale": "..."}}'
-        )
-        plan_user = (
-            f"课程：《{course['title']}》（难度：{course.get('difficulty', 'intermediate')}）\n"
-            f"本章：第 {detail['chapter_number']} 章《{detail['title']}》\n"
-            f"本章概述：{detail['summary_md']}\n"
-            f"额外要求：{instruction or '无'}\n\n"
-            f"参考资料片段：\n{rag_context[:4500]}"
-        )
-        raw_quiz_preset: dict[str, Any] | None = None
-        plan_raw = await llm.complete(
-            [LLMMessage("system", plan_system), LLMMessage("user", plan_user)],
-            temperature=0.3,
-        )
-        parsed_plan = extract_json_payload(plan_raw)
-        if isinstance(parsed_plan, dict) and isinstance(parsed_plan.get("blocks"), list):
-            blueprint = parsed_plan["blocks"]
-            if isinstance(parsed_plan.get("quiz_preset"), dict):
-                raw_quiz_preset = parsed_plan["quiz_preset"]
-        elif isinstance(parsed_plan, list) and parsed_plan:
-            blueprint = parsed_plan
-        else:
-            raise ValueError("empty blueprint")
-        if not blueprint:
-            raise ValueError("empty blueprint")
-
-        normalized_plan: list[dict[str, Any]] = []
-        interactive_used = False
-        for idx, item in enumerate(blueprint[:6]):
-            btype = str(item.get("block_type", fallback_btype)).lower()
-            if btype not in allowed_set:
-                btype = fallback_btype
-            if btype == "interactive":
-                if interactive_used and fallback_btype != "interactive":
-                    btype = fallback_btype
-                else:
-                    interactive_used = True
-            raw_title = str(
-                item.get("short_title") or item.get("title") or f"内容块 {idx + 1}"
-            ).strip()
-            raw_summary = str(item.get("summary") or item.get("goal") or "").strip()
-            normalized_plan.append(
-                {
-                    "id": uuid.uuid4().hex[:12],
-                    "ord": idx,
-                    "block_type": btype,
-                    "title": raw_title,
-                    "short_title": raw_title,
-                    "summary": raw_summary,
-                    "goal": str(item.get("goal") or raw_summary).strip(),
-                    "language": str(item.get("language", "python")).strip() or "python",
-                }
-            )
-
-        from organon.services.question_service import normalize_quiz_preset
-
-        chapter_quiz_preset = normalize_quiz_preset(
-            raw_quiz_preset,
-            course_difficulty=str(course.get("difficulty", "intermediate")),
-            blocks=normalized_plan,
-        )
         insert_sql = """
             INSERT INTO chapter_blocks(
                 id, chapter_id, ord, block_type, content, meta_json, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
         """
-        yield ("plan", {"blocks": normalized_plan, "quiz_preset": chapter_quiz_preset})
+        chapter_quiz_preset: dict[str, Any] | None = detail.get("quiz_preset")
+        prior_entries: list[str] = []
+        normalized_plan: list[dict[str, Any]] = []
+
+        if resuming:
+            # Reuse already-completed blocks as context and only generate remaining empty slots
+            for b in existing_blocks:
+                content_str = str(b.get("content") or "")
+                meta = b.get("meta") or {}
+                short_t = str(
+                    b.get("short_title") or meta.get("short_title") or f"内容块 {b['ord'] + 1}"
+                )
+                summ = str(b.get("summary") or meta.get("summary") or "")
+                if content_str.strip():
+                    prior_entries.append(
+                        _build_prior_context_entry(
+                            int(b["ord"]), str(b["block_type"]), short_t, summ, content_str
+                        )
+                    )
+                else:
+                    normalized_plan.append(
+                        {
+                            "id": str(b["id"]),
+                            "ord": int(b["ord"]),
+                            "block_type": str(b["block_type"]),
+                            "title": short_t,
+                            "short_title": short_t,
+                            "summary": summ,
+                            "goal": str(meta.get("goal") or summ or short_t).strip(),
+                            "language": str(meta.get("language") or "python").strip() or "python",
+                        }
+                    )
+            yield (
+                "plan",
+                {
+                    "blocks": [
+                        {
+                            "id": b["id"],
+                            "ord": b["ord"],
+                            "block_type": b["block_type"],
+                            "short_title": b["short_title"],
+                            "summary": b["summary"],
+                            "content": b["content"],
+                            "meta": b.get("meta") or {},
+                        }
+                        for b in existing_blocks
+                    ],
+                    "quiz_preset": chapter_quiz_preset,
+                    "resumed": True,
+                },
+            )
+        else:
+            # Phase 1: Plan structured block catalog (DeepTutor-style blueprint first)
+            yield (
+                "status",
+                {
+                    "stage": "blueprinting",
+                    "message": "正在规划本章块级目录（数量、类型与每块简介）...",
+                },
+            )
+            allowed_guides = "\n".join(BLOCK_TYPE_PLAN_GUIDES[t] for t in allowed_types)
+            allowed_list_str = "、".join(f'"{t}"' for t in allowed_types)
+            plan_system = (
+                "你是 Organon 全学科教材结构编排器。请先为本章规划 4 到 6 个有序内容块，"
+                "形成清晰的章内目录，并同时为本章的「生成练习题」弹窗预填推荐配置。\n"
+                "学科自适应原则：理工/数学/CS/量化类课程侧重严谨推导（LaTeX）、非退化数值/矩阵实例与代码；"
+                "人文/文学/历史/哲学/社科/语言类课程侧重文本细读、原著案例对照、理论脉络与反例质询，"
+                "严禁强行编造数值模拟、量化打分公式、矩阵或无意义的 Python 脚本。\n"
+                f"严格遵守「同块同类型」隔离原则，本章用户仅启用了以下块类型（{allowed_list_str}），"
+                "每个块的 block_type 严禁超出此范围：\n"
+                f"{allowed_guides}\n"
+                "练习题推荐配置 quiz_preset 规范（严禁填写题目方向，方向留给用户）：\n"
+                '- difficulty：从 "easy"|"medium"|"hard"|"expert" 中选最贴合本章深度的 1 档\n'
+                "- count：默认 10（整数 6~15）\n"
+                '- question_types：从 ["choice","calculation","short_answer","essay",'
+                '"interactive","code","proof","feynman","synthesis"] '
+                "中选出 2~4 个最契合本章内容与表达形式的题型\n"
+                "- rationale：一句简短中文推荐理由\n"
+                "严格只返回 JSON 对象：\n"
+                f'{{"blocks": [{{"block_type": "{fallback_btype}", '
+                '"short_title": "6-16字精简中文目录名", '
+                '"summary": "简要介绍本块核心内容与目标（40-80字）", "goal": "详细编写要点", '
+                '"language": "python"}], '
+                '"quiz_preset": {"difficulty": "medium", "count": 10, '
+                '"question_types": ["choice", "calculation", "short_answer"], "rationale": "..."}}'
+            )
+            plan_user = (
+                f"课程：《{course['title']}》（难度：{course.get('difficulty', 'intermediate')}）\n"
+                f"本章：第 {detail['chapter_number']} 章《{detail['title']}》\n"
+                f"本章概述：{detail['summary_md']}\n"
+                f"额外要求：{instruction or '无'}\n\n"
+                f"参考资料片段：\n{rag_context[:4500]}"
+            )
+            raw_quiz_preset: dict[str, Any] | None = None
+            plan_raw = await llm.complete(
+                [LLMMessage("system", plan_system), LLMMessage("user", plan_user)],
+                temperature=0.3,
+            )
+            parsed_plan = extract_json_payload(plan_raw)
+            if isinstance(parsed_plan, dict) and isinstance(parsed_plan.get("blocks"), list):
+                blueprint = parsed_plan["blocks"]
+                if isinstance(parsed_plan.get("quiz_preset"), dict):
+                    raw_quiz_preset = parsed_plan["quiz_preset"]
+            elif isinstance(parsed_plan, list) and parsed_plan:
+                blueprint = parsed_plan
+            else:
+                raise ValueError("empty blueprint")
+            if not blueprint:
+                raise ValueError("empty blueprint")
+
+            interactive_used = False
+            for idx, item in enumerate(blueprint[:6]):
+                btype = str(item.get("block_type", fallback_btype)).lower()
+                if btype not in allowed_set:
+                    btype = fallback_btype
+                if btype == "interactive":
+                    if interactive_used and fallback_btype != "interactive":
+                        btype = fallback_btype
+                    else:
+                        interactive_used = True
+                raw_title = str(
+                    item.get("short_title") or item.get("title") or f"内容块 {idx + 1}"
+                ).strip()
+                raw_summary = str(item.get("summary") or item.get("goal") or "").strip()
+                normalized_plan.append(
+                    {
+                        "id": uuid.uuid4().hex[:12],
+                        "ord": idx,
+                        "block_type": btype,
+                        "title": raw_title,
+                        "short_title": raw_title,
+                        "summary": raw_summary,
+                        "goal": str(item.get("goal") or raw_summary).strip(),
+                        "language": str(item.get("language", "python")).strip() or "python",
+                    }
+                )
+
+            from organon.services.question_service import normalize_quiz_preset
+
+            chapter_quiz_preset = normalize_quiz_preset(
+                raw_quiz_preset,
+                course_difficulty=str(course.get("difficulty", "intermediate")),
+                blocks=normalized_plan,
+            )
+
+            # Persist all planned placeholder slots immediately so refreshing/cancelling
+            # never loses the remaining planned slots and allows seamless resumption.
+            if not replacing:
+                planned_at = datetime.now(UTC).isoformat()
+                placeholder_records: list[tuple[Any, ...]] = []
+                for item in normalized_plan:
+                    p_meta: dict[str, Any] = {
+                        "title": item["short_title"],
+                        "short_title": item["short_title"],
+                        "summary": item["summary"],
+                        "goal": item["goal"],
+                        "pending": True,
+                    }
+                    if item["block_type"] == "code":
+                        p_meta["language"] = item["language"]
+                    elif item["block_type"] == "interactive":
+                        p_meta["html_filename"] = (
+                            f"ch{detail['chapter_number']:02d}_{item['id']}.html"
+                        )
+                    placeholder_records.append(
+                        (
+                            item["id"],
+                            chapter_id,
+                            item["ord"],
+                            item["block_type"],
+                            "",
+                            json.dumps(p_meta, ensure_ascii=False),
+                            planned_at,
+                        )
+                    )
+                with self.db.session() as conn:
+                    conn.execute(
+                        "DELETE FROM chapter_blocks WHERE chapter_id = ?", (chapter_id,)
+                    )
+                    conn.executemany(insert_sql, placeholder_records)
+                    conn.execute(
+                        "UPDATE chapters SET quiz_preset_json = ?, updated_at = ? WHERE id = ?",
+                        (
+                            json.dumps(chapter_quiz_preset, ensure_ascii=False),
+                            planned_at,
+                            chapter_id,
+                        ),
+                    )
+                self.sync_chapter_disk(chapter_id)
+
+            yield ("plan", {"blocks": normalized_plan, "quiz_preset": chapter_quiz_preset})
 
         # Phase 2: Strictly serial generation — each block sees full prior blocks' context
-        prior_entries: list[str] = []
         for item in normalized_plan:
             block_id = item["id"]
             btype = item["block_type"]
@@ -997,7 +1135,23 @@ class ChapterService:
                 staged.append(record)
             else:
                 with self.db.session() as conn:
-                    conn.execute(insert_sql, record)
+                    updated_rows = conn.execute(
+                        """
+                        UPDATE chapter_blocks
+                        SET block_type = ?, content = ?, meta_json = ?, updated_at = ?
+                        WHERE id = ? AND chapter_id = ? AND trim(content) = ''
+                        """,
+                        (
+                            btype,
+                            full_content,
+                            json.dumps(block_meta, ensure_ascii=False),
+                            saved_at,
+                            block_id,
+                            chapter_id,
+                        ),
+                    ).rowcount
+                    if not updated_rows:
+                        raise ChapterBusyError("内容块已修改或删除，已停止生成")
                     conn.execute(
                         "UPDATE chapters SET updated_at = ? WHERE id = ?", (saved_at, chapter_id)
                     )
@@ -1154,7 +1308,11 @@ class ChapterService:
                 "title": short_title,
                 "short_title": short_title,
                 "summary": summary,
-                "goal": f"重写并改进原内容。原内容摘要：{row['content'][:500]}",
+                "goal": (
+                    f"重写并改进原内容。原内容摘要：{row['content'][:500]}"
+                    if str(row["content"] or "").strip()
+                    else str(meta.get("goal") or summary or short_title)
+                ),
                 "language": meta.get("language", "python"),
             },
             prior_entries=prior_entries,
@@ -1180,6 +1338,7 @@ class ChapterService:
             )
 
         saved_at = datetime.now(UTC).isoformat()
+        meta.pop("pending", None)
         with self.db.session() as conn:
             conn.execute(
                 """
@@ -1189,9 +1348,21 @@ class ChapterService:
                 """,
                 (btype, new_content, json.dumps(meta, ensure_ascii=False), saved_at, block_id),
             )
-            conn.execute(
-                "UPDATE chapters SET updated_at = ? WHERE id = ?", (saved_at, chapter["id"])
-            )
+            empty_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM chapter_blocks "
+                "WHERE chapter_id = ? AND TRIM(content) = ''",
+                (chapter["id"],),
+            ).fetchone()["c"]
+            if empty_cnt == 0:
+                conn.execute(
+                    "UPDATE chapters SET status = 'ready', updated_at = ? WHERE id = ?",
+                    (saved_at, chapter["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE chapters SET updated_at = ? WHERE id = ?",
+                    (saved_at, chapter["id"]),
+                )
         self.sync_chapter_disk(chapter["id"])
         self.course_service.sync_course_disk(course["id"])
 
@@ -1244,7 +1415,8 @@ class ChapterService:
                 "- 仅使用原生 Canvas/SVG/CSS/Vanilla JS，禁止依赖任何外部 CDN；\n"
                 "- 交互形态必须贴合课程学科（理工课可用几何/函数/参数实验，人文/社科/文学课可用"
                 "叙事弧线、脉络时间轴、概念图谱或文本结构对比，严禁给人文课硬造数学仪表盘）；\n"
-                "- 界面干净明亮、白底深字、响应式自适应宽度、控制面板紧凑清晰。"
+                "- 界面克制优雅、响应式自适应宽度、控制面板紧凑清晰。\n"
+                f"{INTERACTIVE_THEME_CONTRACT}"
             )
         else:
             sys_prompt = (

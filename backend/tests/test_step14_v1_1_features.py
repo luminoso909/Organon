@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from pathlib import Path
 
@@ -188,7 +189,10 @@ def test_clear_chapter_content_resets_to_planned(tmp_path: Path) -> None:
         (ch_dir / "chapter.json").write_text('{"id": "ch_clear"}', encoding="utf-8")
         (ch_dir / "html" / "ch02_demo.html").write_text("<html></html>", encoding="utf-8")
 
+        notes = ch_dir / "my-notes.md"
+        notes.write_text("keep")
         resp = client.delete("/api/chapters/ch_clear/content")
+        assert notes.read_text() == "keep"
         assert resp.status_code == 200
         body = resp.json()
         assert body["cleared"] is True
@@ -197,7 +201,11 @@ def test_clear_chapter_content_resets_to_planned(tmp_path: Path) -> None:
         assert ch["blocks"] == []
         assert ch["title"] == "成长与回归"
         assert ch["summary_md"] == "本章规划概述保留"
-        assert not ch_dir.exists()
+        assert not (ch_dir / "html").exists()
+        assert (ch_dir / "chapter.json").exists()
+        reinit = json.loads((ch_dir / "chapter.json").read_text(encoding="utf-8"))
+        assert reinit["status"] == "planned"
+        assert reinit["blocks"] == []
 
 
 def test_library_zotero_unpack_rename_and_stale_detection(tmp_path: Path) -> None:

@@ -30,6 +30,7 @@ class RegenerateInstructionRequest(BaseModel):
     instruction: str = ""
     block_type: BlockTypeLiteral | None = None
     allowed_block_types: list[BlockTypeLiteral] | None = None
+    resume: bool = False
 
 
 class BlockPatchRequest(BaseModel):
@@ -155,6 +156,7 @@ async def _chapter_events(
         settings,
         instruction=payload.instruction,
         allowed_block_types=payload.allowed_block_types,
+        resume=payload.resume,
     )) as stream:
         try:
             first = await anext(stream)

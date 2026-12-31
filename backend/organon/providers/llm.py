@@ -88,20 +88,25 @@ class DirectAPIProvider(BaseLLMProvider):
             timeout=120.0,
         )
 
-    def _trim_messages(self, messages: list[LLMMessage]) -> list[dict[str, str]]:
+    def _trim_messages(
+        self, messages: list[LLMMessage], *, image_count: int = 0
+    ) -> list[dict[str, str]]:
         """Trim middle history messages when total prompt size exceeds configured context_length."""
-        max_chars = max(4000, int(self.context_length * 0.75 * 2.2))
+        # Approximate text budget, reserving room for output and vision tokens.
+        max_chars = int((self.context_length * 0.75 - image_count * 1024) * 2.2)
         total = sum(len(m.content) for m in messages)
-        if total <= max_chars or len(messages) <= 2:
+        if total <= max_chars:
             return [{"role": m.role, "content": m.content} for m in messages]
 
         system_msgs = [m for m in messages if m.role == "system"]
         non_system = [m for m in messages if m.role != "system"]
         if not non_system:
-            return [{"role": m.role, "content": m.content} for m in messages]
+            raise ValueError("系统提示超过模型上下文预算")
 
         kept_tail: list[LLMMessage] = [non_system[-1]]
         budget = max_chars - sum(len(m.content) for m in system_msgs) - len(non_system[-1].content)
+        if budget < 0:
+            raise ValueError("本次输入超过模型上下文预算，请缩短内容或选用更长上下文的模型")
         for m in reversed(non_system[:-1]):
             if budget - len(m.content) < 0:
                 break
@@ -130,6 +135,10 @@ class DirectAPIProvider(BaseLLMProvider):
                 [LLMMessage("system", system_prompt), LLMMessage("user", user_text)],
                 temperature=temperature,
             )
+        self._trim_messages(
+            [LLMMessage("system", system_prompt), LLMMessage("user", user_text)],
+            image_count=len(image_data_urls),
+        )
         user_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         for url in image_data_urls:
             user_parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -458,9 +467,6 @@ def resolve_llm_provider(settings: AppSettings, role: TaskRole) -> BaseLLMProvid
             cfg = _find_provider(settings, bindings.practice_provider_id)
             return DirectAPIProvider(cfg, model=bindings.practice_model)
         if bindings.active_engine == "cli":
-            if bindings.chat_override_api:
-                cfg = _find_provider(settings, bindings.chat_provider_id)
-                return DirectAPIProvider(cfg, model=bindings.chat_model)
             return _build_cli_provider(settings, bindings.active_cli, fallback=None)
         cfg = _find_provider(settings, bindings.active_provider_id)
         return DirectAPIProvider(cfg, model=bindings.active_model)

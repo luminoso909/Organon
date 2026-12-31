@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import mimetypes
 import re
+import socket
 import sqlite3
 from typing import Annotated
 from urllib.parse import quote, urlparse
@@ -47,22 +49,46 @@ class ImportWebpageRequest(BaseModel):
     title: str = ""
 
 
-def _validate_public_http_url(raw_url: str) -> str:
-    url = raw_url.strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("请输入合法的 http:// 或 https:// 网页地址")
-    host = parsed.hostname.lower()
-    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"} or host.endswith(".local"):
-        raise ValueError("出于安全限制，不允许抓取本机或局域网地址")
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            raise ValueError("出于安全限制，不允许抓取私有或回环 IP 地址")
-    except ValueError as exc:
-        if "安全限制" in str(exc):
-            raise
-    return url
+async def _fetch_webpage(raw_url: str) -> str:
+    url = httpx.URL(raw_url.strip())
+    for _ in range(6):
+        if url.scheme not in {"http", "https"} or not url.host or url.userinfo:
+            raise ValueError("请输入合法的 http:// 或 https:// 网页地址")
+        host = url.raw_host.decode("ascii")
+        if host.rstrip(".").endswith((".local", ".localhost")) or "%" in host:
+            raise ValueError("安全限制：仅允许访问公网网页")
+        records = await asyncio.get_running_loop().getaddrinfo(
+            host, url.port or (443 if url.scheme == "https" else 80), type=socket.SOCK_STREAM
+        )
+        addresses = [ipaddress.ip_address(row[4][0]) for row in records]
+        if not addresses or any(not ip.is_global or ip.is_multicast for ip in addresses):
+            raise ValueError("安全限制：仅允许访问公网网页")
+        # Pin the checked address per hop, retaining the original Host and TLS identity.
+        headers = {
+            "Host": url.netloc.decode("ascii"), "Accept-Encoding": "identity",
+            "User-Agent": "Organon/1.1 (+local-learning-workbench)",
+        }
+        async with httpx.AsyncClient(trust_env=False, timeout=15) as client:
+            async with client.stream(
+                "GET", url.copy_with(host=str(addresses[0])), headers=headers,
+                extensions={"sni_hostname": host},
+            ) as resp:
+                if resp.has_redirect_location:
+                    url = url.join(resp.headers["location"])
+                    continue
+                resp.raise_for_status()
+                mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                if mime not in {"text/html", "application/xhtml+xml", "text/plain"}:
+                    raise ValueError("仅支持网页或纯文本")
+                if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("网页未按要求返回未压缩正文")
+                data = bytearray()
+                async for chunk in resp.aiter_raw():
+                    if len(data) + len(chunk) > 8 * 1024 * 1024:
+                        raise ValueError("网页正文超过 8 MB")
+                    data.extend(chunk)
+                return data.decode(resp.encoding or "utf-8", errors="replace")
+    raise ValueError("网页重定向次数过多")
 
 
 @router.get("/categories")
@@ -142,19 +168,9 @@ async def import_webpage(
     kb: KBService = request.app.state.kb
     settings = load_settings(request.app.state.db)
     try:
-        url = _validate_public_http_url(payload.url)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=20.0,
-            headers={"User-Agent": "Organon/1.1 (+local-learning-workbench)"},
-        ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            raw_html = resp.text
+        url = payload.url.strip()
+        async with asyncio.timeout(30):
+            raw_html = await _fetch_webpage(url)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"抓取网页失败：{exc}") from exc
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import sqlite3
@@ -304,12 +305,29 @@ class CourseService:
             raise ResourceDirectoryMissingError("请指定交互 HTML 所属的章节")
         return None, None
 
-    def delete_course(self, course_id: str) -> bool:
+    @staticmethod
+    def archive_version(conn: sqlite3.Connection, course_id: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            """SELECT id, updated_at FROM courses WHERE id = ?1
+               UNION ALL SELECT id, updated_at FROM chapters WHERE course_id = ?1
+               UNION ALL SELECT id, updated_at FROM chapter_blocks WHERE chapter_id IN
+                   (SELECT id FROM chapters WHERE course_id = ?1)
+               UNION ALL SELECT id, updated_at FROM question_units WHERE course_id = ?1
+               UNION ALL SELECT id, updated_at FROM idea_annotations WHERE course_id = ?1
+               ORDER BY 1, 2""", (course_id,)
+        ).fetchall()
+
+    def delete_course(
+        self, course_id: str, *, expected_version: list[sqlite3.Row] | None = None
+    ) -> bool:
         course = self.get_course(course_id)
         if course is None:
             return False
         with self.db.session() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if expected_version is not None:
+                if self.archive_version(conn, course_id) != expected_version:
+                    raise ValueError("归档期间课程内容发生变化，已保留原数据，请重试")
             ids = [r[0] for r in conn.execute(
                 "SELECT id FROM question_units WHERE course_id=?", (course_id,)
             )]
@@ -400,7 +418,7 @@ class CourseService:
 
         cat_ids = course["mounted_category_ids"]
         if cat_ids and settings.rag.auto_refresh_before_generation:
-            self.kb.sync_for_generation()
+            await asyncio.to_thread(self.kb.sync_for_generation)
         tocs = self.kb.get_tocs_for_categories(cat_ids)
         search_query = f"{course['title']} {course['brief']} {instruction}".strip()
         hits = (

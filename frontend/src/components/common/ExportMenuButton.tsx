@@ -4,6 +4,7 @@ import { Download, FileText, Loader2 } from "lucide-react";
 interface ExportMenuButtonProps {
   disabled?: boolean;
   loading?: boolean;
+  variant?: "boxed" | "bare";
   onExportMarkdown: () => void | Promise<void>;
   onExportPdf: () => void | Promise<void>;
 }
@@ -11,6 +12,7 @@ interface ExportMenuButtonProps {
 export function ExportMenuButton({
   disabled = false,
   loading = false,
+  variant = "boxed",
   onExportMarkdown,
   onExportPdf,
 }: ExportMenuButtonProps) {
@@ -66,14 +68,26 @@ export function ExportMenuButton({
         disabled={disabled || loading}
         onClick={handleToggle}
         title="导出"
-        className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
-        style={{
-          background: "var(--org-surface)",
-          borderColor: "var(--org-border)",
-          color: "var(--org-fg)",
-        }}
+        className={
+          variant === "bare"
+            ? "w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+            : "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
+        }
+        style={
+          variant === "bare"
+            ? { color: "var(--org-fg)" }
+            : {
+                background: "var(--org-surface)",
+                borderColor: "var(--org-border)",
+                color: "var(--org-fg)",
+              }
+        }
       >
-        {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+        {loading ? (
+          <Loader2 className={variant === "bare" ? "w-3.5 h-3.5 animate-spin" : "w-4 h-4 animate-spin"} />
+        ) : (
+          <Download className={variant === "bare" ? "w-3.5 h-3.5" : "w-4 h-4"} />
+        )}
       </button>
 
       {open && pos && (

@@ -3,9 +3,9 @@ import {
   Copy,
   Database,
   Lightbulb,
-  Loader2,
   MessageSquare,
   Send,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -35,6 +35,7 @@ export function ChatPanel({ activeCourseId }: ChatPanelProps) {
   const [excerptToast, setExcerptToast] = useState<string | null>(null);
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -95,6 +96,8 @@ export function ChatPanel({ activeCourseId }: ChatPanelProps) {
       );
     };
 
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
     try {
       await streamSSE(
         "/api/chat/stream",
@@ -134,17 +137,22 @@ export function ChatPanel({ activeCourseId }: ChatPanelProps) {
             if (flushTimer) clearTimeout(flushTimer);
             flushDelta();
           }
-        }
+        },
+        controller.signal
       );
     } catch (err) {
       if (flushTimer) clearTimeout(flushTimer);
       flushDelta();
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId ? { ...m, content: `⚠️ 请求失败: ${String(err)}` } : m
         )
       );
     } finally {
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
       if (flushTimer) clearTimeout(flushTimer);
       flushDelta();
       setStreaming(false);
@@ -361,15 +369,31 @@ export function ChatPanel({ activeCourseId }: ChatPanelProps) {
           className="flex-1 px-3 py-2 rounded-xl border text-sm outline-none focus:border-[var(--org-accent)] resize-none"
           style={{ background: "var(--org-surface-subtle)" }}
         />
-        <button
-          type="submit"
-          disabled={streaming || !input.trim()}
-          className="p-2.5 rounded-xl cursor-pointer disabled:opacity-40 shrink-0"
-          style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-          title="发送"
-        >
-          {streaming ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-        </button>
+        {streaming ? (
+          <button
+            type="button"
+            onClick={() => chatAbortRef.current?.abort()}
+            className="p-2.5 rounded-xl border cursor-pointer shrink-0 transition-opacity hover:opacity-85"
+            style={{
+              background: "var(--org-accent-soft)",
+              borderColor: "var(--org-accent-ring)",
+              color: "var(--org-accent)",
+            }}
+            title="取消生成"
+          >
+            <Square className="w-4 h-4 fill-current" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!input.trim()}
+            className="p-2.5 rounded-xl cursor-pointer disabled:opacity-40 shrink-0"
+            style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+            title="发送"
+          >
+            <Send className="w-4 h-4" />
+          </button>
+        )}
       </form>
 
       {/* AI Reply Floating Selection Toolbar (appears directly above selection) */}

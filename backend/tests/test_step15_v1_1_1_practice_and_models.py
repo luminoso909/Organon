@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from organon.main import create_app
 from organon.models.settings import APIProviderConfig, AppSettings
@@ -15,6 +17,7 @@ from organon.providers.llm import (
     BaseLLMProvider,
     DirectAPIProvider,
     LLMMessage,
+    NativeCLIAgentProvider,
     resolve_llm_provider,
 )
 from organon.services.question_service import (
@@ -47,6 +50,12 @@ class _StubPracticeLLM(BaseLLMProvider):
         self, messages: list[LLMMessage], temperature: float = 0.4
     ) -> AsyncIterator[str]:
         yield self.reply
+
+
+def _png() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2)).save(buffer, "PNG")
+    return buffer.getvalue()
 
 
 def test_four_model_chains_and_context_length(tmp_path: Path) -> None:
@@ -109,6 +118,10 @@ def test_four_model_chains_and_context_length(tmp_path: Path) -> None:
     assert main_llm.context_length == 200000
     assert prac_llm.model == "fast-practice"
     assert prac_llm.context_length == 32768
+    s.models.bindings.active_engine = "cli"
+    s.models.bindings.chat_override_api = True
+    s.models.bindings.practice_override_api = False
+    assert isinstance(resolve_llm_provider(s, "practice"), NativeCLIAgentProvider)
 
 
 def test_nine_question_types_order_and_legacy_mapping() -> None:
@@ -194,9 +207,11 @@ async def test_practice_evaluate_proof_ocr_and_feynman(tmp_path: Path) -> None:
     # 3. Proof image upload + OCR LaTeX persistence + evaluation
     _seed_question(app, "q_proof", "proof", "证明命题 P", "分步证明略")
     uploaded = svc.upload_proof_image(
-        "q_proof", "step1.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        "q_proof", "step1.png", _png()
     )
     assert uploaded is not None
+    with pytest.raises(ValueError):
+        svc.upload_proof_image("q_proof", "bad.png", b"not an image")
     imgs = uploaded["extra_meta"]["practice"]["proof_images"]
     assert len(imgs) == 1
     stub_proof = _StubPracticeLLM(
@@ -273,7 +288,7 @@ def test_http_practice_routes_legacy_filter_and_context_trim(tmp_path: Path) -> 
         # Proof image HTTP upload -> GET -> DELETE roundtrip
         up = client.post(
             "/api/questions/q_old_prob/practice/proof-image",
-            files={"file": ("hand.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "image/png")},
+            files={"file": ("hand.png", _png(), "image/png")},
         )
         assert up.status_code == 200
         fname = up.json()["extra_meta"]["practice"]["proof_images"][0]["filename"]
@@ -305,6 +320,10 @@ def test_http_practice_routes_legacy_filter_and_context_trim(tmp_path: Path) -> 
     assert trimmed[0]["role"] == "system"
     assert trimmed[-1]["content"] == "latest question"
     assert len(trimmed) < len(msgs)
+    with pytest.raises(ValueError, match="上下文"):
+        provider._trim_messages([msgs[0], LLMMessage("user", "x" * 5000)])
+    with pytest.raises(ValueError, match="上下文"):
+        provider._trim_messages([msgs[0], msgs[-1]], image_count=2)
 
 
 @pytest.mark.asyncio

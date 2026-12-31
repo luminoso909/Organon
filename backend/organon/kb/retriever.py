@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import struct
+import threading
 import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from organon.db.schema import ensure_vec_table
 from organon.kb.chunker import chunk_parsed_document
 from organon.kb.embedder import BaseEmbedder, build_embedder
 from organon.kb.parser import (
+    _PDF_LOCK,
     MinerUDocumentParser,
     ParsedDocument,
     ParsedPage,
@@ -49,7 +51,7 @@ def _extract_pdf_title_fast(pdf_path: Path) -> str:
     try:
         import pymupdf
 
-        with pymupdf.open(str(pdf_path)) as pdf:
+        with _PDF_LOCK, pymupdf.open(str(pdf_path)) as pdf:
             raw = str((pdf.metadata or {}).get("title") or "").strip()
             if raw and raw.lower() not in {"original", "untitled", "document"}:
                 return raw[:120]
@@ -162,6 +164,18 @@ def _is_within_dir(path: Path, root: Path) -> bool:
         return False
 
 
+def _file_fingerprint(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return ""
+
+
+def _is_managed_kb_folder_name(name: str) -> bool:
+    return name.startswith(("kb_", "doc_")) and len(name) > 4
+
+
 def _pack_f32(vec: list[float]) -> bytes:
     return struct.pack(f"{len(vec)}f", *vec)
 
@@ -188,6 +202,7 @@ def _build_fts_query(raw_query: str) -> str:
 class KBService:
     def __init__(self, db: Database, kb_dir: Path) -> None:
         self.db = db
+        self._refresh_lock = threading.Lock()
         self.kb_dir = kb_dir
         self.kb_dir.mkdir(parents=True, exist_ok=True)
 
@@ -300,6 +315,19 @@ class KBService:
             conn.execute("DELETE FROM kb_categories WHERE id = ?", (category_id,))
         return True
 
+    def cache_folder(self, doc_id: str) -> Path:
+        """Return the app-managed cache folder (parsed.md/toc.json/meta.json) for a document."""
+        prefixed = self.kb_dir / ascii_kb_folder(doc_id)
+        if prefixed.is_dir():
+            return prefixed
+        doc_prefixed = self.kb_dir / f"doc_{doc_id}"
+        if doc_prefixed.is_dir():
+            return doc_prefixed
+        legacy = self.kb_dir / doc_id
+        if legacy.is_dir():
+            return legacy
+        return prefixed
+
     def doc_folder(self, doc_id: str, file_path: str = "") -> Path:
         if file_path:
             parent = Path(file_path).parent
@@ -352,30 +380,37 @@ class KBService:
         self._sync_doc_meta(doc_id)
         return self.get_document(doc_id)
 
-    def _sync_doc_meta(self, doc_id: str) -> None:
-        """Persist lightweight meta.json inside doc folder so title/category survive migration."""
+    def _sync_doc_meta(self, doc_id: str, source: Path | None = None) -> None:
+        """Persist lightweight meta.json inside cache folder so title/category survive migration."""
         doc = self.get_document(doc_id)
         if doc is None:
             return
-        folder = self.kb_dir / ascii_kb_folder(doc_id)
+        folder = self.cache_folder(doc_id)
         if not folder.is_dir():
-            fp = Path(str(doc.get("file_path") or ""))
-            if fp.parent.is_dir() and fp.parent.parent == self.kb_dir:
-                folder = fp.parent
-            else:
-                return
+            return
+        meta_path = folder / "meta.json"
         try:
+            previous = read_json(meta_path) if meta_path.is_file() else {}
+            if not isinstance(previous, dict):
+                previous = {}
             atomic_write_json(
-                folder / "meta.json",
+                meta_path,
                 {
                     "id": doc["id"],
                     "title": doc["title"],
                     "category_id": doc.get("category_id"),
                     "category_name": doc.get("category_name") or "",
-                    "original_filename": Path(str(doc.get("file_path") or "")).name,
+                    "managed_cache": previous.get("managed_cache") is True,
+                    "original_filename": (
+                        source.name if source else previous.get("original_filename", "")
+                    ),
+                    "source_fingerprint": (
+                        _file_fingerprint(source) if source
+                        else previous.get("source_fingerprint", "")
+                    ),
                 },
             )
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def resolve_doc_ids_for_categories(self, category_ids: list[str] | None) -> list[str]:
@@ -384,13 +419,15 @@ class KBService:
             if category_ids is None:
                 rows = conn.execute(
                     "SELECT id FROM source_documents WHERE category_id IS NOT NULL"
+                    " AND status='ready'"
                 ).fetchall()
             else:
                 if not category_ids:
                     return []
                 placeholders = ",".join("?" for _ in category_ids)
                 rows = conn.execute(
-                    f"SELECT id FROM source_documents WHERE category_id IN ({placeholders})",
+                    f"SELECT id FROM source_documents WHERE category_id IN ({placeholders})"
+                    " AND status='ready'",
                     category_ids,
                 ).fetchall()
         return [str(r["id"]) for r in rows]
@@ -488,6 +525,8 @@ class KBService:
                 "category_id": category_id,
                 "category_name": cat_obj["name"] if cat_obj else "",
                 "original_filename": filename,
+                "managed_cache": True,
+                "source_fingerprint": _file_fingerprint(original_path),
             },
         )
 
@@ -609,14 +648,14 @@ class KBService:
             ).fetchone()
         return self._row_to_doc(row) if row else None
 
-    def delete_document(self, doc_id: str) -> bool:
+    def _remove_document_index_only(self, doc_id: str) -> bool:
+        """Remove SQLite index rows for a document without deleting any user files on disk."""
         with self.db.session() as conn:
             row = conn.execute(
-                "SELECT id, file_path FROM source_documents WHERE id = ?", (doc_id,)
+                "SELECT id FROM source_documents WHERE id = ?", (doc_id,)
             ).fetchone()
             if row is None:
                 return False
-            file_path = row["file_path"]
             if self.db.vec_available:
                 has_vec = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE name = 'doc_chunks_vec'"
@@ -630,20 +669,109 @@ class KBService:
                         (doc_id,),
                     )
             conn.execute("DELETE FROM source_documents WHERE id = ?", (doc_id,))
-        doc_folders = {
-            self.kb_dir / ascii_kb_folder(doc_id),
-            self.kb_dir / doc_id,
-        }
-        for candidate in doc_folders:
-            if candidate.exists() and candidate.parent == self.kb_dir:
-                shutil.rmtree(candidate, ignore_errors=True)
+        return True
+
+    def delete_document(self, doc_id: str) -> bool:
+        with self.db.session() as conn:
+            row = conn.execute(
+                "SELECT id, file_path FROM source_documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            file_path = row["file_path"]
+        self._remove_document_index_only(doc_id)
         if file_path:
             fp = Path(file_path)
-            if fp.is_file() and _is_within_dir(fp, self.kb_dir) and fp.parent not in doc_folders:
-                try:
-                    fp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if fp.is_file() and _is_within_dir(fp, self.kb_dir):
+                fp.unlink(missing_ok=True)
+        # Names alone never confer ownership of a directory or its other files.
+        folder = self.cache_folder(doc_id)
+        meta = folder / "meta.json"
+        if folder.parent == self.kb_dir and not folder.is_symlink() and meta.is_file():
+            try:
+                info = read_json(meta)
+                if (isinstance(info, dict) and info.get("id") == doc_id
+                        and info.get("managed_cache") is True):
+                    for name in ("parsed.md", "toc.json", "meta.json"):
+                        (folder / name).unlink(missing_ok=True)
+                    folder.rmdir()  # succeeds only for an empty cache
+            except (ValueError, OSError):
+                pass
+        return True
+
+    def _reindex_existing_document_sync(self, doc_id: str, source_file: Path) -> bool:
+        """Re-parse an already-tracked document whose underlying file changed on disk."""
+        if not source_file.is_file() or source_file.stat().st_size == 0:
+            return False
+        doc = self.get_document(doc_id)
+        if doc is None:
+            return False
+        target_dir = self.cache_folder(doc_id)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        parser = default_parser_registry.get("pymupdf")
+        try:
+            parsed = parser.parse(source_file, str(doc.get("title") or source_file.stem))
+        except Exception:
+            return False
+        chunks = chunk_parsed_document(parsed)
+        if not chunks:
+            return False
+        toc_dicts = [asdict(item) for item in parsed.toc]
+        atomic_write_text(target_dir / "parsed.md", parsed.markdown)
+        atomic_write_json(target_dir / "toc.json", toc_dicts)
+        try:
+            with self.db.session() as conn:
+                if self.db.vec_available:
+                    has_vec = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name = 'doc_chunks_vec'"
+                    ).fetchone()
+                    if has_vec:
+                        conn.execute(
+                            """
+                            DELETE FROM doc_chunks_vec
+                            WHERE chunk_id IN (SELECT id FROM doc_chunks WHERE doc_id = ?)
+                            """,
+                            (doc_id,),
+                        )
+                conn.execute("DELETE FROM doc_chunks WHERE doc_id = ?", (doc_id,))
+                conn.execute(
+                    """
+                    UPDATE source_documents
+                    SET file_path = ?, parser_type = ?, toc_json = ?, page_count = ?,
+                        embedding_model = 'fts-only', embedding_dim = 0, status = 'ready'
+                    WHERE id = ?
+                    """,
+                    (
+                        str(source_file.resolve()),
+                        parsed.parser_type,
+                        json.dumps(toc_dicts, ensure_ascii=False),
+                        parsed.page_count,
+                        doc_id,
+                    ),
+                )
+                for ch in chunks:
+                    chunk_id = f"{doc_id}_{ch.chunk_index:04d}"
+                    conn.execute(
+                        """
+                        INSERT INTO doc_chunks(
+                            id, doc_id, chunk_index, page_start, page_end,
+                            heading_path, content, meta_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, '{}')
+                        """,
+                        (
+                            chunk_id,
+                            doc_id,
+                            ch.chunk_index,
+                            ch.page_start,
+                            ch.page_end,
+                            ch.heading_path,
+                            ch.content,
+                        ),
+                    )
+        except Exception:
+            return False
+        self._sync_doc_meta(doc_id, source_file)
         return True
 
     def _import_disk_file_sync(
@@ -655,20 +783,40 @@ class KBService:
         title_override: str | None = None,
         category_id: str | None = None,
     ) -> bool:
-        """Synchronously parse (or reuse cached parsed.md), chunk, and index a local KB file."""
+        """Synchronously parse (or reuse valid cached parsed.md), chunk, and index a local file."""
         if not source_file.is_file() or source_file.stat().st_size == 0:
             return False
         resolved_id = doc_id or uuid.uuid4().hex[:12]
         target_dir = doc_dir or (self.kb_dir / ascii_kb_folder(resolved_id))
+        created_new_dir = not target_dir.exists()
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Fast path: reuse existing parsed.md + toc.json if present (avoids slow PDF re-parse)
-        parsed = _reconstruct_parsed_from_cache(
-            target_dir / "parsed.md",
-            target_dir / "toc.json",
-            source_file,
-            title_override=title_override,
-        )
+        def _cleanup_on_fail() -> None:
+            if created_new_dir and _is_managed_kb_folder_name(target_dir.name):
+                shutil.rmtree(target_dir, ignore_errors=True)
+
+        current_fp = _file_fingerprint(source_file)
+        cached_fp = ""
+        meta_owned = False
+        meta_path = target_dir / "meta.json"
+        if meta_path.is_file():
+            try:
+                raw_m = read_json(meta_path)
+                if isinstance(raw_m, dict):
+                    meta_owned = raw_m.get("managed_cache") is True
+                    cached_fp = str(raw_m.get("source_fingerprint") or "")
+            except (OSError, ValueError):
+                cached_fp = ""
+
+        # Fast path: reuse existing parsed.md + toc.json only if fingerprint matches (or legacy)
+        parsed = None
+        if cached_fp == current_fp and cached_fp:
+            parsed = _reconstruct_parsed_from_cache(
+                target_dir / "parsed.md",
+                target_dir / "toc.json",
+                source_file,
+                title_override=title_override,
+            )
         if parsed is None:
             fallback_title = (
                 title_override.strip()
@@ -683,15 +831,24 @@ class KBService:
             try:
                 parsed = parser.parse(source_file, fallback_title)
             except Exception:
+                _cleanup_on_fail()
                 return False
             toc_dicts = [asdict(item) for item in parsed.toc]
             parsed.title = _infer_title_from_artifacts(
                 source_file, toc_dicts, parsed.markdown, title_override
             )
+            chunks = chunk_parsed_document(parsed)
+            if not chunks:
+                _cleanup_on_fail()
+                return False
             atomic_write_text(target_dir / "parsed.md", parsed.markdown)
             atomic_write_json(target_dir / "toc.json", toc_dicts)
         else:
             toc_dicts = [asdict(item) for item in parsed.toc]
+            chunks = chunk_parsed_document(parsed)
+            if not chunks:
+                _cleanup_on_fail()
+                return False
 
         cat_obj = self.get_category(category_id) if category_id else None
         try:
@@ -703,18 +860,20 @@ class KBService:
                     "category_id": category_id,
                     "category_name": cat_obj["name"] if cat_obj else "",
                     "original_filename": source_file.name,
+                    "managed_cache": created_new_dir or bool(meta_owned),
+                    "source_fingerprint": current_fp,
                 },
             )
         except OSError:
             pass
 
-        chunks = chunk_parsed_document(parsed)
         now = datetime.now(UTC).isoformat()
         try:
             with self.db.session() as conn:
                 if conn.execute(
                     "SELECT 1 FROM source_documents WHERE id = ?", (resolved_id,)
                 ).fetchone():
+                    _cleanup_on_fail()
                     return False
                 conn.execute(
                     """
@@ -756,10 +915,15 @@ class KBService:
                         ),
                     )
         except Exception:
+            _cleanup_on_fail()
             return False
         return True
 
-    def refresh_from_disk(self) -> dict[str, Any]:
+    def refresh_from_disk(self, *, prune_missing: bool = True) -> dict[str, Any]:
+        with self._refresh_lock:
+            return self._refresh(prune_missing)
+
+    def _refresh(self, prune_missing: bool) -> dict[str, Any]:
         """Reconcile SQLite KB records with actual local folders and files under kb_dir."""
         self.kb_dir.mkdir(parents=True, exist_ok=True)
         kb_root = self.kb_dir.resolve()
@@ -768,7 +932,7 @@ class KBService:
         imported = 0
 
         with self.db.session() as conn:
-            rows = conn.execute("SELECT id, file_path FROM source_documents").fetchall()
+            rows = conn.execute("SELECT id, file_path, status FROM source_documents").fetchall()
 
         tracked_ids: set[str] = set()
         tracked_files: set[Path] = set()
@@ -782,13 +946,21 @@ class KBService:
             if fp and fp.is_file() and _is_within_dir(fp, kb_root):
                 folder_ok = True
                 resolved_file = fp.resolve()
-            elif fp and fp.parent.is_dir() and fp.parent.resolve().parent == kb_root:
+            elif (
+                fp
+                and fp.parent.is_dir()
+                and fp.parent.resolve().parent == kb_root
+                and _is_managed_kb_folder_name(fp.parent.name)
+            ):
                 origs = [p for p in fp.parent.glob("original.*") if p.is_file()]
                 if origs:
                     folder_ok = True
                     resolved_file = origs[0].resolve()
             if not folder_ok:
-                for cand_dir in (self.kb_dir / ascii_kb_folder(doc_id), self.kb_dir / doc_id):
+                for cand_dir in (
+                    self.kb_dir / ascii_kb_folder(doc_id),
+                    self.kb_dir / f"doc_{doc_id}",
+                ):
                     if cand_dir.is_dir():
                         origs = [p for p in cand_dir.glob("original.*") if p.is_file()]
                         if origs:
@@ -796,8 +968,12 @@ class KBService:
                             resolved_file = origs[0].resolve()
                             break
             if not folder_ok:
-                self.delete_document(doc_id)
-                removed += 1
+                if prune_missing:
+                    # Index-only cleanup: NEVER delete physical user directories during refresh
+                    self._remove_document_index_only(doc_id)
+                    removed += 1
+                else:
+                    tracked_ids.add(doc_id)
             else:
                 tracked_ids.add(doc_id)
                 if resolved_file is not None:
@@ -809,19 +985,40 @@ class KBService:
                                 (str(resolved_file), doc_id),
                             )
                         updated += 1
-                for cand_dir in (self.kb_dir / ascii_kb_folder(doc_id), self.kb_dir / doc_id):
-                    if cand_dir.is_dir():
-                        tracked_doc_dirs.add(cand_dir.resolve())
-                        if not (cand_dir / "meta.json").is_file():
-                            self._sync_doc_meta(doc_id)
+                cache_dir = self.cache_folder(doc_id)
+                if cache_dir.is_dir():
+                    tracked_doc_dirs.add(cache_dir.resolve())
+                meta_path = cache_dir / "meta.json"
+                if resolved_file is not None:
+                    try:
+                        raw_meta = read_json(meta_path)
+                        stored_fp = (
+                            str(raw_meta.get("source_fingerprint") or "")
+                            if isinstance(raw_meta, dict)
+                            else ""
+                        )
+                    except (OSError, ValueError):
+                        stored_fp = ""
+                    cur_fp = _file_fingerprint(resolved_file)
+                    if stored_fp != cur_fp or row["status"] != "ready":
+                        if self._reindex_existing_document_sync(doc_id, resolved_file):
+                            updated += 1
+                        else:
+                            with self.db.session() as conn:
+                                conn.execute(
+                                    "UPDATE source_documents SET status='stale' WHERE id=?",
+                                    (doc_id,),
+                                )
 
         categories_by_name = {
             c["name"].strip().lower(): c["id"] for c in self.list_categories() if c.get("name")
         }
 
-        # 1. Discover untracked doc_<id> folders (e.g. copied from another data root)
+        # 1. Discover untracked app-managed folders (kb_<id> / doc_<id> copied from another root)
         for child in sorted(self.kb_dir.iterdir()):
             if not child.is_dir() or child.name.startswith("."):
+                continue
+            if not _is_managed_kb_folder_name(child.name):
                 continue
             resolved_child = child.resolve()
             if resolved_child in tracked_doc_dirs:
@@ -847,14 +1044,11 @@ class KBService:
                 except (OSError, ValueError):
                     meta = {}
             cand_id = str(meta.get("id") or "").strip()
-            if not cand_id:
-                cand_id = (
-                    child.name[4:]
-                    if child.name.startswith("doc_") and len(child.name) > 4
-                    else child.name
-                )
-            if not cand_id or cand_id in tracked_ids:
-                cand_id = uuid.uuid4().hex[:12]
+            if not cand_id or child.name not in (ascii_kb_folder(cand_id), f"doc_{cand_id}"):
+                # User folder: import the original as a bare file into a separate cache.
+                continue
+            if cand_id in tracked_ids:
+                continue
             cat_id: str | None = None
             meta_cat_id = str(meta.get("category_id") or "").strip()
             meta_cat_name = str(meta.get("category_name") or "").strip()
@@ -882,7 +1076,7 @@ class KBService:
                 tracked_files.add(orig_file)
                 tracked_doc_dirs.add(resolved_child)
 
-        # 2. Discover newly dropped raw files directly inside kb_dir or category subfolders
+        # 2. Discover newly dropped raw files directly inside kb_dir or user subfolders
         for fp in sorted(self.kb_dir.rglob("*")):
             if not fp.is_file():
                 continue
@@ -896,8 +1090,8 @@ class KBService:
                 continue
             if any(_is_within_dir(resolved_fp, d) for d in tracked_doc_dirs):
                 continue
-            # Skip internal parsed.md inside any doc_* folder
-            if fp.name == "parsed.md" and fp.parent.name.startswith("doc_"):
+            # Skip internal parsed.md inside any managed doc_*/kb_* folder
+            if fp.name == "parsed.md" and _is_managed_kb_folder_name(fp.parent.name):
                 continue
             cat_id = None
             if len(rel.parts) >= 2:
@@ -925,11 +1119,11 @@ class KBService:
         }
 
     def sync_for_generation(self) -> dict[str, Any]:
-        """Auto-refresh RAG repository against disk right before generation/regeneration."""
+        """Non-destructive auto-refresh right before generation (never prunes existing indexes)."""
         try:
-            return self.refresh_from_disk()
+            return self.refresh_from_disk(prune_missing=False)
         except Exception:
-            return {"removed_count": 0, "updated_count": 0}
+            return {"removed_count": 0, "updated_count": 0, "imported_count": 0}
 
     # ---------- Category-Enforced Hybrid Search ----------
 
@@ -1044,6 +1238,7 @@ class KBService:
                 JOIN source_documents d ON d.id = c.doc_id
                 LEFT JOIN kb_categories cat ON cat.id = d.category_id
                 WHERE c.id IN ({hit_placeholders}) AND d.category_id IS NOT NULL
+                  AND d.status='ready'
                 {category_filter}
                 """,
                 [*pool_ids, *(category_ids or [])],
@@ -1164,12 +1359,22 @@ class KBService:
         if res is None:
             return None
         doc, orig_path = res
-        folder = Path(doc["local_path"])
-        parsed_md_path = folder / "parsed.md"
+        if doc["status"] != "ready":
+            return {**doc, "markdown": "文件已变更，解析失败，请修复原文件后刷新。",
+                    "has_original_file": orig_path is not None,
+                    "original_url": f"/api/kb/documents/{doc_id}/file" if orig_path else None}
+        cache_dir = self.cache_folder(doc_id)
+        local_dir = Path(doc["local_path"])
         markdown = ""
-        if parsed_md_path.is_file():
-            markdown = parsed_md_path.read_text(encoding="utf-8", errors="replace")
-        elif orig_path is not None and orig_path.suffix.lower() in {".md", ".markdown", ".txt"}:
+        for cand in (cache_dir / "parsed.md", local_dir / "parsed.md"):
+            if cand.is_file():
+                markdown = cand.read_text(encoding="utf-8", errors="replace")
+                break
+        if (
+            not markdown
+            and orig_path is not None
+            and orig_path.suffix.lower() in {".md", ".markdown", ".txt"}
+        ):
             markdown = orig_path.read_text(encoding="utf-8", errors="replace")
 
         ext = orig_path.suffix.lower() if orig_path is not None else doc.get("file_ext", "")

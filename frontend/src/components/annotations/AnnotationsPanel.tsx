@@ -23,6 +23,7 @@ export interface UnifiedAnnotationItem {
   block_id: string | null;
   source_type: string;
   quote_text: string;
+  anchor?: { start_offset: number } | null;
   content_md: string;
   created_at: string;
   updated_at: string;
@@ -110,7 +111,7 @@ export function AnnotationsPanel({
     const chLabel = item.chapter_number
       ? `${item.chapter_number}. ${item.chapter_title}`
       : item.chapter_title || "章节";
-    focusBlock(item.chapter_id, item.block_id, chLabel, item.course_id, item.quote_text);
+    focusBlock(item.chapter_id, item.block_id, chLabel, item.course_id, item.quote_text, item.anchor?.start_offset);
   };
 
   const handleSaveEdit = async (item: UnifiedAnnotationItem) => {

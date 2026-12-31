@@ -46,6 +46,20 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
     cfg.ensure_dirs()
     db = Database(cfg.db_path)
     init_db(db)
+    # The launch database remembers the selected workspace across restarts.
+    launch_db = db
+    selected = settings_router.selected_workspace(db)
+    if selected is None:
+        selected = settings_router.load_settings(db, with_secrets=False).general
+    if selected.data_root and Path(selected.data_root).resolve() != cfg.data_dir:
+        cfg = AppConfig.from_env(Path(selected.data_root))
+        cfg.ensure_dirs()
+        db = Database(cfg.db_path)
+        init_db(db)
+        workspace = settings_router.load_settings(db, with_secrets=False)
+        if not workspace.general.data_root:
+            workspace.general = selected
+            settings_router.save_settings(db, workspace)
     course_fs = CourseFS(cfg.courses_dir)
     kb_service = KBService(db, cfg.kb_dir)
     course_service = CourseService(db, course_fs, kb_service)
@@ -88,6 +102,8 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
         dependencies=[Depends(check_origin)],
     )
     app.state.config = cfg
+    app.state.launch_db = launch_db
+    app.state.pending_workspace = None
     local_origins = {
         f"http://{host}:{port}"
         for host in ("localhost", "127.0.0.1", "[::1]")

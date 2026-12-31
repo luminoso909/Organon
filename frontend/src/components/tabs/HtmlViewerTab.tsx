@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
-import { Code2, ExternalLink, Eye, FolderOpen, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Code2, ExternalLink, Eye, FolderOpen, RefreshCw } from "lucide-react";
 import { apiFetch } from "@/api/client";
+import {
+  collectInteractiveThemePayload,
+  injectInteractiveThemeBridge,
+  INTERACTIVE_THEME_SYNC_MSG,
+} from "@/lib/themeEngine";
+import { useCourseStore } from "@/stores/courseStore";
+import { useSettingsStore } from "@/stores/settingsStore";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 
 interface HtmlViewerTabProps {
   courseId: string;
@@ -13,6 +21,55 @@ export function HtmlViewerTab({ courseId, chapterId, filename }: HtmlViewerTabPr
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const appearance = useSettingsStore((s) => s.settings.appearance);
+  const courses = useCourseStore((s) => s.courses);
+  const openTab = useWorkspaceStore((s) => s.openTab);
+  const closeTab = useWorkspaceStore((s) => s.closeTab);
+  const activePrimaryTabId = useWorkspaceStore((s) => s.activePrimaryTabId);
+
+  const handleBack = () => {
+    if (chapterId) {
+      const course = courses.find((c) => c.id === courseId);
+      const ch = course?.chapters.find((c) => c.id === chapterId);
+      openTab({
+        id: `chapter:${chapterId}`,
+        kind: "chapter",
+        title: ch ? `${ch.chapter_number}. ${ch.title}` : "章节文档",
+        courseId,
+        chapterId,
+      });
+      return;
+    }
+    if (activePrimaryTabId) {
+      closeTab(activePrimaryTabId, "primary");
+    }
+  };
+  const themePayload = useMemo(
+    () => collectInteractiveThemePayload(appearance),
+    [appearance]
+  );
+  const initialThemeRef = useRef(themePayload);
+  initialThemeRef.current = themePayload;
+  const themedHtml = useMemo(
+    () => (html ? injectInteractiveThemeBridge(html, initialThemeRef.current) : ""),
+    [html]
+  );
+
+  const postThemeToIframe = useCallback(() => {
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: INTERACTIVE_THEME_SYNC_MSG, ...themePayload },
+        "*"
+      );
+    } catch {
+      // ignore
+    }
+  }, [themePayload]);
+
+  useEffect(() => {
+    postThemeToIframe();
+  }, [postThemeToIframe]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,52 +126,62 @@ export function HtmlViewerTab({ courseId, chapterId, filename }: HtmlViewerTabPr
   return (
     <div className="h-full flex flex-col">
       <div
-        className="flex items-center justify-between px-4 py-2 border-b text-xs shrink-0 gap-2"
-        style={{ background: "var(--org-surface-subtle)" }}
+        className="h-10 px-6 border-b flex items-center justify-between gap-4 shrink-0"
+        style={{ background: "var(--org-surface)", borderColor: "var(--org-border)" }}
       >
-        <div className="font-mono truncate" style={{ color: "var(--org-muted)" }}>
-          {chapterId ? `chapters/${chapterId}/html/${filename}` : filename}
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={handleBack}
+          title="返回章节"
+          className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+          style={{ color: "var(--org-fg)" }}
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+        </button>
+
+        <div className="flex items-center gap-1 shrink-0">
           {chapterId && (
-            <button
-              type="button"
-              onClick={handleOpenChapterFolder}
-              title="打开该章节的本地文件夹"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
-            >
-              <FolderOpen className="w-3.5 h-3.5" />
-              章节目录
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleOpenChapterFolder}
+                title="打开章节目录"
+                className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                style={{ color: "var(--org-fg)" }}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+              </button>
+              <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+            </>
           )}
           <button
             type="button"
             onClick={handleOpenExternal}
-            title="在系统浏览器中打开本地 HTML 文件（自动归档到对应章节目录）"
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:border-[var(--org-accent)]"
-            style={{ background: "var(--org-surface)" }}
+            title="在系统浏览器中外部打开"
+            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+            style={{ color: "var(--org-fg)" }}
           >
             <ExternalLink className="w-3.5 h-3.5" />
-            外部打开
           </button>
+          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
           <button
             type="button"
             onClick={() => setShowSource((v) => !v)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer"
-            style={{ background: "var(--org-surface)" }}
+            title={showSource ? "切换预览" : "查看源码"}
+            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+            style={{ color: "var(--org-fg)" }}
           >
             {showSource ? <Eye className="w-3.5 h-3.5" /> : <Code2 className="w-3.5 h-3.5" />}
-            {showSource ? "预览" : "源码"}
           </button>
+          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
           <button
             type="button"
             onClick={load}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer"
-            style={{ background: "var(--org-surface)" }}
+            title="刷新"
+            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+            style={{ color: "var(--org-fg)" }}
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            刷新
           </button>
         </div>
       </div>
@@ -128,10 +195,13 @@ export function HtmlViewerTab({ courseId, chapterId, filename }: HtmlViewerTabPr
         {error && <div className="p-6 text-xs text-red-500">加载失败: {error}</div>}
         {!loading && !error && !showSource && (
           <iframe
+            ref={iframeRef}
             title={filename}
-            srcDoc={html}
+            srcDoc={themedHtml}
+            onLoad={postThemeToIframe}
             sandbox="allow-scripts"
-            className="w-full h-full border-0 bg-white"
+            className="w-full h-full border-0"
+            style={{ background: "var(--org-surface)" }}
           />
         )}
         {!loading && !error && showSource && (

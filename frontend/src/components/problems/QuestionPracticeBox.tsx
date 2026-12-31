@@ -81,6 +81,10 @@ export function QuestionPracticeBox({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveSeqRef = useRef<number>(0);
+
+  const regenToken = String(question?.extra_meta?.regenerated_at ?? "");
 
   useEffect(() => {
     const p = (question?.extra_meta?.practice ?? {}) as QuestionPracticeState;
@@ -89,7 +93,8 @@ export function QuestionPracticeBox({
     setFeynmanDraft("");
     setNotice(null);
     setError(null);
-  }, [question?.id]);
+    saveSeqRef.current += 1;
+  }, [question?.id, regenToken]);
 
   const safeSubIdx = subQuestions.length > 0 ? Math.min(subIdx, subQuestions.length - 1) : 0;
   const curSub = subQuestions[safeSubIdx] ?? null;
@@ -134,19 +139,21 @@ export function QuestionPracticeBox({
 
   const handleSaveDraft = async () => {
     if (!question) return;
+    const qid = question.id;
+    const seq = ++saveSeqRef.current;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
       const updated = await apiFetch<QuestionUnitItem>(
-        `/api/questions/${encodeURIComponent(question.id)}/practice/save`,
+        `/api/questions/${encodeURIComponent(qid)}/practice/save`,
         {
           method: "POST",
           body: JSON.stringify({ user_answer: answerDraft }),
         }
       );
       upsertQuestionLocal(updated);
-      setNotice("已保存");
+      if (seq === saveSeqRef.current) setNotice("已保存");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -156,19 +163,21 @@ export function QuestionPracticeBox({
 
   const handleEvaluate = async () => {
     if (!question) return;
+    const qid = question.id;
+    const seq = ++saveSeqRef.current;
     setEvaluating(true);
     setError(null);
     setNotice(null);
     try {
       const updated = await apiFetch<QuestionUnitItem>(
-        `/api/questions/${encodeURIComponent(question.id)}/practice/evaluate`,
+        `/api/questions/${encodeURIComponent(qid)}/practice/evaluate`,
         {
           method: "POST",
           body: JSON.stringify({ user_answer: answerDraft }),
         }
       );
       upsertQuestionLocal(updated);
-      if (qtype === "essay") {
+      if (seq === saveSeqRef.current && qtype === "essay") {
         setNotice("已生成评阅并展开解答");
       }
     } catch (err) {
@@ -178,25 +187,33 @@ export function QuestionPracticeBox({
     }
   };
 
-  const persistChoiceSub = async (selected: string[], checked: boolean) => {
+  const persistChoiceSub = (selected: string[], checked: boolean) => {
     if (!question) return;
+    const qid = question.id;
+    const targetSubIdx = safeSubIdx;
+    const seq = ++saveSeqRef.current;
     setError(null);
-    try {
-      const updated = await apiFetch<QuestionUnitItem>(
-        `/api/questions/${encodeURIComponent(question.id)}/practice/save`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            choice_selected: selected,
-            choice_checked: checked,
-            choice_sub_index: safeSubIdx,
-          }),
+    // Serialize choice sub-question saves so rapid clicks never race or overwrite newer state
+    saveQueueRef.current = saveQueueRef.current
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const updated = await apiFetch<QuestionUnitItem>(
+            `/api/questions/${encodeURIComponent(qid)}/practice/save`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                choice_selected: selected,
+                choice_checked: checked,
+                choice_sub_index: targetSubIdx,
+              }),
+            }
+          );
+          upsertQuestionLocal(updated);
+        } catch (err) {
+          if (seq === saveSeqRef.current) setError(String(err));
         }
-      );
-      upsertQuestionLocal(updated);
-    } catch (err) {
-      setError(String(err));
-    }
+      });
   };
 
   const handleChoiceSelect = (key: string) => {
@@ -281,7 +298,7 @@ export function QuestionPracticeBox({
         }
       );
       upsertQuestionLocal(updated);
-      setFeynmanDraft("");
+      setFeynmanDraft((draft) => draft === feynmanDraft ? "" : draft);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -326,6 +343,32 @@ export function QuestionPracticeBox({
           </div>
         )}
       </div>
+
+      {fb.stale && (
+        <div
+          className="rounded-lg border px-2.5 py-1.5 text-xs"
+          style={{
+            background: "rgba(245, 158, 11, 0.08)",
+            borderColor: "rgba(245, 158, 11, 0.32)",
+            color: "#B45309",
+          }}
+        >
+          提示：你在评阅期间修改了作答，以下反馈对应修改前的版本，可重新提交评阅。
+        </div>
+      )}
+
+      {fb.truncated && fb.truncation_notice && (
+        <div
+          className="rounded-lg border px-2.5 py-1.5 text-xs"
+          style={{
+            background: "rgba(245, 158, 11, 0.08)",
+            borderColor: "rgba(245, 158, 11, 0.32)",
+            color: "#B45309",
+          }}
+        >
+          {fb.truncation_notice}
+        </div>
+      )}
 
       <div className="text-sm leading-relaxed">
         <MarkdownRenderer content={fb.summary} />
@@ -561,7 +604,9 @@ export function QuestionPracticeBox({
                           {opt.key}
                         </span>
                         <div className="text-sm leading-snug flex-1 min-w-0 overflow-x-auto [&_.org-md]:text-sm [&_.org-md_p]:my-0">
-                          <MarkdownRenderer content={opt.text} />
+                          <MarkdownRenderer
+                            content={opt.text.replace(/^\*\*\s+/, "").trim()}
+                          />
                         </div>
                         {localChecked && right && (
                           <CheckCircle2 className="w-4 h-4 shrink-0 mt-1 text-emerald-600" />

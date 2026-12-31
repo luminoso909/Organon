@@ -13,8 +13,13 @@
           if (!raw) return;
           var snap = JSON.parse(raw);
           var root = document.documentElement;
-          if (snap.theme) root.dataset.theme = snap.theme;
-          if (snap.mdTinted) root.dataset.mdTinted = snap.mdTinted;
+          if (snap.mode === "system") {
+            var current = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+            if (current !== snap.theme) snap.vars = snap.alternate;
+            snap.theme = current;
+          }
+          if (snap.theme) root.dataset.themeMode = snap.theme;
+          if (snap.mdTinted) root.dataset.markdownTinted = snap.mdTinted;
           if (snap.fontSize) root.style.fontSize = snap.fontSize;
           if (snap.vars && typeof snap.vars === "object") {
             var keys = Object.keys(snap.vars);

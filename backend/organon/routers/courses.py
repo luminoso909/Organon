@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import zipfile
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -12,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from organon.routers.settings import load_settings
 from organon.services.archive_service import (
+    ArchiveConflictError,
     archive_course_to_zip,
     delete_archived_course,
     list_archived_courses,
@@ -73,34 +76,43 @@ async def create_course(payload: CourseCreateRequest, request: Request) -> dict[
     )
 
 
+_archive_lock = threading.Lock()
+
+
 @router.get("/archives")
-async def list_course_archives(request: Request) -> list[dict[str, Any]]:
+def list_course_archives(request: Request) -> list[dict[str, Any]]:
     return list_archived_courses(request.app.state.config.archives_dir)
 
 
 @router.post("/archives/{filename}/restore")
-async def restore_course_archive(filename: str, request: Request) -> dict[str, Any]:
+def restore_course_archive(filename: str, request: Request) -> dict[str, Any]:
     try:
-        return restore_archived_course(
-            filename,
-            archives_dir=request.app.state.config.archives_dir,
-            db=request.app.state.db,
-            course_service=request.app.state.course_service,
-            question_service=request.app.state.question_service,
-            course_fs=request.app.state.course_fs,
-        )
+        with _archive_lock:
+            return restore_archived_course(
+                filename,
+                archives_dir=request.app.state.config.archives_dir,
+                db=request.app.state.db,
+                course_service=request.app.state.course_service,
+                question_service=request.app.state.question_service,
+                course_fs=request.app.state.course_fs,
+            )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(400, "归档文件损坏") from exc
+    except ArchiveConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/archives/{filename}")
-async def delete_course_archive(filename: str, request: Request) -> dict[str, bool]:
+def delete_course_archive(filename: str, request: Request) -> dict[str, bool]:
     try:
-        ok = delete_archived_course(
-            filename, archives_dir=request.app.state.config.archives_dir
-        )
+        with _archive_lock:
+            ok = delete_archived_course(
+                filename, archives_dir=request.app.state.config.archives_dir
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not ok:
@@ -109,16 +121,17 @@ async def delete_course_archive(filename: str, request: Request) -> dict[str, bo
 
 
 @router.post("/{course_id}/archive")
-async def archive_course(course_id: str, request: Request) -> dict[str, Any]:
+def archive_course(course_id: str, request: Request) -> dict[str, Any]:
     try:
-        return archive_course_to_zip(
-            course_id,
-            archives_dir=request.app.state.config.archives_dir,
-            course_service=request.app.state.course_service,
-            question_service=request.app.state.question_service,
-            idea_service=request.app.state.idea_service,
-            course_fs=request.app.state.course_fs,
-        )
+        with _archive_lock:
+            return archive_course_to_zip(
+                course_id,
+                archives_dir=request.app.state.config.archives_dir,
+                course_service=request.app.state.course_service,
+                question_service=request.app.state.question_service,
+                idea_service=request.app.state.idea_service,
+                course_fs=request.app.state.course_fs,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

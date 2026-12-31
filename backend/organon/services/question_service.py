@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import mimetypes
 import re
 import shutil
 import sqlite3
+import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from organon.db.connection import Database
 from organon.kb.retriever import KBService
@@ -203,6 +208,19 @@ def normalize_quiz_preset(
     }
 
 
+def _clean_choice_option_text(raw: str) -> str:
+    """Clean stray bold markers (e.g. '** ' leaked from '**A.**') from option text."""
+    txt = re.sub(r"\s+", " ", str(raw or "")).strip()
+    # Strip stray leading '**' left over from '**A.** text' when count of '**' is odd
+    if txt.startswith("**") and txt.count("**") % 2 == 1:
+        txt = txt[2:].lstrip()
+    if txt.endswith("**") and txt.count("**") % 2 == 1:
+        txt = txt[:-2].rstrip()
+    # Remove accidental space right after opening '**' at start of option
+    txt = re.sub(r"^\*\*\s+", "**", txt)
+    return txt.strip()
+
+
 def extract_choice_data(
     stem_md: str,
     answer_md: str,
@@ -214,14 +232,14 @@ def extract_choice_data(
 
     if stem_md:
         matches = re.findall(
-            r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?([A-D])(?:\*\*)?\s*[.．、:：)\]]\s*(.+?)(?=\n\s*(?:[-*]\s*)?(?:\*\*)?[A-D](?:\*\*)?\s*[.．、:：)\]]|\n\s*\n|$)",
+            r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?([A-D])(?:\*\*)?\s*[.．、:：)\]]\s*(?:\*\*)?\s*(.+?)(?=\n\s*(?:[-*]\s*)?(?:\*\*)?[A-D](?:\*\*)?\s*[.．、:：)\]]|\n\s*\n|$)",
             stem_md,
             flags=re.DOTALL,
         )
         cur: list[dict[str, str]] = []
         for k, txt in matches:
             k_up = k.strip().upper()
-            cleaned = re.sub(r"\s+", " ", txt).strip()
+            cleaned = _clean_choice_option_text(txt)
             if k_up not in {"A", "B", "C", "D"} or not cleaned:
                 continue
             if cur and (k_up == "A" or any(o["key"] == k_up for o in cur)):
@@ -237,7 +255,7 @@ def extract_choice_data(
         for item in raw_options:
             if isinstance(item, dict):
                 k = str(item.get("key") or "").strip().upper()[:1]
-                txt = str(item.get("text") or "").strip()
+                txt = _clean_choice_option_text(str(item.get("text") or ""))
                 if k in {"A", "B", "C", "D"} and txt and not any(o["key"] == k for o in single):
                     single.append({"key": k, "text": txt})
         if len(single) >= 2:
@@ -355,6 +373,12 @@ def _round_number(
     ).fetchone()[0]
 
 
+def _score(value: Any) -> int:
+    if type(value) not in (float, int) or not 0 <= value <= 100:
+        raise ValueError("AI 评分必须为 0 到 100 之间的数值，未记录分数，请重试")
+    return round(value)
+
+
 class QuestionService:
     def __init__(
         self,
@@ -365,6 +389,7 @@ class QuestionService:
         course_service: CourseService,
         chapter_service: ChapterService,
     ) -> None:
+        self._practice_lock = threading.Lock()
         self.db = db
         self.questions_dir = questions_dir
         self.questions_dir.mkdir(parents=True, exist_ok=True)
@@ -724,6 +749,9 @@ class QuestionService:
         edited = dict(existing, title=next_title, difficulty=next_diff,
                       question_type=next_qtype, blocks=blocks)
         invalidate = _review_input(existing) != _review_input(edited)
+        extra_meta = dict(existing.get("extra_meta") or {})
+        if invalidate:
+            self._sync_meta_after_content_edit(extra_meta, next_qtype, blocks)
         now = datetime.now(UTC).isoformat()
         with self.db.session() as conn:
             conn.execute(
@@ -731,7 +759,8 @@ class QuestionService:
                 UPDATE question_units
                 SET review_json = CASE WHEN ? THEN '{"verified":false}' ELSE review_json END,
                     title = ?, difficulty = ?, question_type = ?, knowledge_points_json = ?,
-                    status = ?, flagged = ?, answer_revealed = ?, blocks_json = ?, updated_at = ?
+                    extra_meta_json = ?, status = ?, flagged = ?, answer_revealed = ?,
+                    blocks_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -740,6 +769,7 @@ class QuestionService:
                     next_diff,
                     next_qtype,
                     json.dumps(next_kps, ensure_ascii=False),
+                    json.dumps(extra_meta, ensure_ascii=False),
                     next_status,
                     1 if next_flagged else 0,
                     1 if next_revealed else 0,
@@ -750,6 +780,34 @@ class QuestionService:
             )
         self._sync_question_disk(question_id)
         return self.get_question(question_id)
+
+    @staticmethod
+    def _sync_meta_after_content_edit(
+        extra_meta: dict[str, Any], qtype: str, blocks: list[dict[str, Any]]
+    ) -> None:
+        """Rebuild choice_data and clear stale grading state when stem/answer changes."""
+        extra_meta.pop("hint_md", None)
+        stem_md = next((str(b.get("content") or "") for b in blocks if b.get("type") == "stem"), "")
+        answer_md = next(
+            (str(b.get("content") or "") for b in blocks if b.get("type") == "answer"), ""
+        )
+        if normalize_question_type(qtype) == "choice":
+            cd = extract_choice_data(stem_md, answer_md)
+            if cd.get("options"):
+                extra_meta["choice_data"] = cd
+            else:
+                extra_meta.pop("choice_data", None)
+        else:
+            extra_meta.pop("choice_data", None)
+
+        practice = extra_meta.get("practice")
+        if isinstance(practice, dict):
+            cleaned_practice = dict(practice)
+            cleaned_practice.pop("choice_checked", None)
+            cleaned_practice.pop("choice_correct", None)
+            cleaned_practice.pop("choice_sub_answers", None)
+            cleaned_practice.pop("ai_feedback", None)
+            extra_meta["practice"] = cleaned_practice
 
     async def regenerate_question(
         self,
@@ -1222,6 +1280,8 @@ class QuestionService:
                     "answer_revealed", "blocks", "knowledge_points", "extra_meta",
                 )):
                     return None
+                if _review_input(item) != _review_input(old):
+                    self._sync_meta_after_content_edit(meta, item["question_type"], blocks)
                 review = old["review"] if _review_input(item) == _review_input(old) else {
                     "verified": False, "notes": "题目已从磁盘更新，待复核",
                 }
@@ -1346,7 +1406,7 @@ class QuestionService:
 
         cat_ids = course["mounted_category_ids"]
         if cat_ids and settings.rag.auto_refresh_before_generation:
-            self.kb.sync_for_generation()
+            await asyncio.to_thread(self.kb.sync_for_generation)
         rag_hits = (
             await self.kb.search(
                 query=f"{detail['title']} {detail['summary_md']} {direction}".strip(),
@@ -1657,12 +1717,15 @@ class QuestionService:
         diff = slot["difficulty"]
         type_desc = QUESTION_TYPE_LABELS.get(qtype, qtype)
 
+        from organon.services.chapter_service import INTERACTIVE_THEME_CONTRACT
+
         interactive_rule = (
             "【交互题强制要求】必须输出字段 interactive_html（完整独立 HTML5 文档，"
             "<!doctype html> 开头，</html> 结尾，零外部 CDN 依赖，内联 CSS/JS/Canvas/SVG）。\n"
             "题目设问必须真正依赖该交互组件（如理工课的画布/参数调节/填数验证，或人文社科课的"
             "叙事弧线/脉络对比/概念图谱/文本结构标注），脱离该交互组件则题目无法成立；\n"
             "同时在 stem_md 中清晰指引学生如何操作交互组件完成各小问。\n"
+            f"{INTERACTIVE_THEME_CONTRACT}\n"
             if qtype == "interactive"
             else 'interactive_html 字段请留空字符串 ""。\n'
         )
@@ -1680,7 +1743,9 @@ class QuestionService:
             "2. 尽量设置 2~4 个有梯度曲线的小问"
             "（(1) 具体实例/文本切入 → (2) 核心机制分析、证明或计算 → (3) 反例/边界/迁移推广）；\n"
             "3. 若为选择题（choice），必须是纯客观选择题（只能通过选项作答，不可混入简答/填空），"
-            "清晰列出 A/B/C/D 四个具诊断性的选项，同时在 JSON 中提供 choice_options 与 "
+            "清晰列出 A/B/C/D 四个具诊断性的选项（统一写为 `A. 选项内容`，"
+            "禁止写成 `**A.**` 或在 `**` 后加空格），"
+            "同时在 JSON 中提供 choice_options（`text` 只写纯选项正文，不要带 `A.` 或多余 `**`）与 "
             "correct_options 字段，答案块写逐项干扰项剖析与可选 1~2 个追问；\n"
             "4. 若为计算题（calculation），求解具体数值/闭式解/矩阵/积分/复杂度等，"
             "设 2~4 个递进小问，不承担证明任务；若为简答题（short_answer），可为名词解释、"
@@ -1860,11 +1925,17 @@ class QuestionService:
                     "verified": passed, "auto_fixed": modified, "checks": checks,
                     "notes": note, "verified_at": now if passed else None,
                 }
+                extra_meta = dict(latest.get("extra_meta") or {})
+                if modified:
+                    self._sync_meta_after_content_edit(
+                        extra_meta, str(latest.get("question_type") or ""), blocks
+                    )
                 conn.execute(
-                    "UPDATE question_units SET blocks_json = ?, review_json = ?, updated_at = ? "
-                    "WHERE id = ?",
+                    "UPDATE question_units SET blocks_json = ?, extra_meta_json = ?, "
+                    "review_json = ?, updated_at = ? WHERE id = ?",
                     (
                         json.dumps(blocks, ensure_ascii=False),
+                        json.dumps(extra_meta, ensure_ascii=False),
                         json.dumps(review_obj, ensure_ascii=False),
                         now, q["id"],
                     ),
@@ -1875,32 +1946,30 @@ class QuestionService:
     # ---------- Practice Answering, AI Grading/Evaluation & Feynman Questioning ----------
 
     def _save_extra_meta(
-        self,
-        question_id: str,
-        extra_meta: dict[str, Any],
-        *,
-        answer_revealed: bool | None = None,
-        status: str | None = None,
+        self, question_id: str, change: Callable[[dict[str, Any]], None],
     ) -> dict[str, Any] | None:
-        now = datetime.now(UTC).isoformat()
-        sets = ["extra_meta_json = ?", "updated_at = ?"]
-        params: list[Any] = [json.dumps(extra_meta, ensure_ascii=False), now]
-        if answer_revealed is not None:
-            sets.append("answer_revealed = ?")
-            params.append(1 if answer_revealed else 0)
-        if status is not None and status in {"todo", "mastered", "wrong"}:
-            sets.append("status = ?")
-            params.append(status)
-        params.append(question_id)
-        with self.db.session() as conn:
-            cur = conn.execute(
-                f"UPDATE question_units SET {', '.join(sets)} WHERE id = ?",
-                params,
-            )
-            if cur.rowcount == 0:
-                return None
-        self._sync_question_disk(question_id)
-        return self.get_question(question_id)
+        # Serialize the commit and disk snapshot. Never hold this lock during AI or OCR.
+        with self._practice_lock:
+            with self.db.session() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM question_units WHERE id=?", (question_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                item = self._format_row(row)
+                change(item)
+                now = datetime.now(UTC).isoformat()
+                meta = item["extra_meta"]
+                meta.setdefault("practice", {})["updated_at"] = now
+                conn.execute(
+                    "UPDATE question_units SET extra_meta_json=?, answer_revealed=?, "
+                    "updated_at=? WHERE id=?",
+                    (json.dumps(meta, ensure_ascii=False), item["answer_revealed"],
+                     now, question_id),
+                )
+            self._sync_question_disk(question_id)
+            return self.get_question(question_id)
 
     def save_practice_state(
         self,
@@ -1911,107 +1980,69 @@ class QuestionService:
         choice_checked: bool | None = None,
         choice_sub_index: int | None = None,
     ) -> dict[str, Any] | None:
-        q = self.get_question(question_id)
-        if q is None:
-            return None
-        extra_meta = dict(q.get("extra_meta") or {})
-        practice = dict(extra_meta.get("practice") or {})
-        now = datetime.now(UTC).isoformat()
+        def save(item: dict[str, Any]) -> None:
+            meta = item["extra_meta"]
+            practice = meta.setdefault("practice", {})
+            if user_answer is not None and user_answer != practice.get("user_answer"):
+                practice["user_answer"] = user_answer
+                practice.pop("ai_feedback", None)
+            if choice_selected is None and choice_checked is None:
+                return
 
-        if user_answer is not None:
-            practice["user_answer"] = user_answer
-
-        if choice_selected is not None or choice_checked is not None:
-            cleaned = (
-                sorted(
-                    {
-                        str(x).strip().upper()[:1]
-                        for x in (choice_selected or [])
-                        if str(x).strip().upper()[:1] in {"A", "B", "C", "D"}
-                    }
+            cd = meta.get("choice_data") or {}
+            subs = cd.get("sub_questions") or ([cd] if cd.get("options") else [])
+            idx = choice_sub_index if choice_sub_index is not None else 0
+            if not 0 <= idx < len(subs):
+                raise ValueError(f"无效的小问索引：{idx}（本题共 {len(subs)} 道小题）")
+            target = subs[idx]
+            entry = practice.setdefault("choice_sub_answers", {}).setdefault(str(idx), {})
+            if choice_selected is not None:
+                selected = sorted({key.strip().upper() for key in choice_selected})
+                allowed = {opt["key"] for opt in target["options"]}
+                if not allowed.issuperset(selected) or (
+                    len(selected) > 1 and not target.get("multi")
+                ):
+                    raise ValueError("所选答案不符合当前小问的选项范围")
+                entry.update(selected=selected, checked=False, correct=None)
+            if choice_checked is not None:
+                correct = sorted(target.get("correct_options") or [])
+                entry["checked"] = choice_checked
+                entry["correct"] = (
+                    bool(correct and entry.get("selected") == correct) if choice_checked else None
                 )
-                if choice_selected is not None
-                else None
-            )
-            cd = extra_meta.get("choice_data") or {}
-            sub_qs = cd.get("sub_questions") or []
-            if choice_sub_index is not None and choice_sub_index >= 0:
-                sub_answers = dict(practice.get("choice_sub_answers") or {})
-                key = str(choice_sub_index)
-                prev_sub = dict(sub_answers.get(key) or {})
-                if cleaned is not None:
-                    prev_sub["selected"] = cleaned
-                if choice_checked is not None:
-                    prev_sub["checked"] = bool(choice_checked)
-                    if choice_checked:
-                        target_cd = (
-                            sub_qs[choice_sub_index]
-                            if choice_sub_index < len(sub_qs)
-                            else cd
-                        )
-                        correct_opts = sorted(
-                            {
-                                str(c).strip().upper()[:1]
-                                for c in (target_cd.get("correct_options") or [])
-                            }
-                        )
-                        sel = sorted(set(prev_sub.get("selected") or []))
-                        prev_sub["correct"] = bool(correct_opts and sel == correct_opts)
-                    else:
-                        prev_sub["correct"] = None
-                sub_answers[key] = prev_sub
-                practice["choice_sub_answers"] = sub_answers
-                if choice_sub_index == 0:
-                    if cleaned is not None:
-                        practice["choice_selected"] = cleaned
-                    if choice_checked is not None:
-                        practice["choice_checked"] = bool(choice_checked)
-                        practice["choice_correct"] = prev_sub.get("correct")
-            else:
-                if cleaned is not None:
-                    practice["choice_selected"] = cleaned
-                if choice_checked is not None:
-                    practice["choice_checked"] = bool(choice_checked)
-                    if choice_checked:
-                        correct_opts = sorted(
-                            {str(c).strip().upper()[:1] for c in (cd.get("correct_options") or [])}
-                        )
-                        sel = sorted(set(practice.get("choice_selected") or []))
-                        practice["choice_correct"] = bool(correct_opts and sel == correct_opts)
+            if idx == 0:
+                for key in ("selected", "checked", "correct"):
+                    practice["choice_" + key] = entry.get(key)
 
-        practice["updated_at"] = now
-        extra_meta["practice"] = practice
-        return self._save_extra_meta(question_id, extra_meta)
+        return self._save_extra_meta(question_id, save)
 
     def upload_proof_image(
         self, question_id: str, filename: str, raw_bytes: bytes
     ) -> dict[str, Any] | None:
-        q = self.get_question(question_id)
-        if q is None:
-            return None
         if len(raw_bytes) > 8 * 1024 * 1024:
             raise ValueError("单张推导图片不能超过 8MB")
-        ext = Path(filename or "proof.png").suffix.lower()
-        if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
-            ext = ".png"
+        formats = {"PNG": ".png", "JPEG": ".jpg", "GIF": ".gif", "WEBP": ".webp"}
+        try:
+            with Image.open(BytesIO(raw_bytes), formats=list(formats)) as image:
+                if image.width * image.height > 25_000_000:
+                    raise ValueError("图片像素过多，请缩小后上传")
+                ext = formats[image.format]
+                image.load()
+        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise ValueError("请上传有效的 PNG、JPEG、GIF 或 WebP 图片") from exc
         safe_name = f"proof_{uuid.uuid4().hex[:10]}{ext}"
         img_dir = self.question_dir(question_id) / "proof_images"
-        img_dir.mkdir(parents=True, exist_ok=True)
-        (img_dir / safe_name).write_bytes(raw_bytes)
-
-        extra_meta = dict(q.get("extra_meta") or {})
-        practice = dict(extra_meta.get("practice") or {})
-        imgs = list(practice.get("proof_images") or [])
-        imgs.append(
-            {
-                "filename": safe_name,
-                "ocr_latex": "",
+        def add(item: dict[str, Any]) -> None:
+            practice = item["extra_meta"].setdefault("practice", {})
+            img_dir.mkdir(parents=True, exist_ok=True)
+            (img_dir / safe_name).write_bytes(raw_bytes)
+            practice.setdefault("proof_images", []).append({
+                "filename": safe_name, "ocr_latex": "",
                 "uploaded_at": datetime.now(UTC).isoformat(),
-            }
-        )
-        practice["proof_images"] = imgs
-        extra_meta["practice"] = practice
-        return self._save_extra_meta(question_id, extra_meta)
+            })
+            practice.pop("ai_feedback", None)
+
+        return self._save_extra_meta(question_id, add)
 
     def get_proof_image_path(self, question_id: str, filename: str) -> Path | None:
         safe = Path(filename).name
@@ -2021,20 +2052,18 @@ class QuestionService:
         return cand if cand.is_file() else None
 
     def delete_proof_image(self, question_id: str, filename: str) -> dict[str, Any] | None:
-        q = self.get_question(question_id)
-        if q is None:
-            return None
-        safe = Path(filename).name
-        path = self.get_proof_image_path(question_id, safe)
-        if path is not None:
+        path = self.get_proof_image_path(question_id, filename)
+
+        def remove(item: dict[str, Any]) -> None:
+            practice = item["extra_meta"].setdefault("practice", {})
+            images = practice.get("proof_images", [])
+            practice["proof_images"] = [img for img in images if img["filename"] != filename]
+            practice.pop("ai_feedback", None)
+
+        result = self._save_extra_meta(question_id, remove)
+        if result and path:
             path.unlink(missing_ok=True)
-        extra_meta = dict(q.get("extra_meta") or {})
-        practice = dict(extra_meta.get("practice") or {})
-        practice["proof_images"] = [
-            it for it in (practice.get("proof_images") or []) if it.get("filename") != safe
-        ]
-        extra_meta["practice"] = practice
-        return self._save_extra_meta(question_id, extra_meta)
+        return result
 
     async def evaluate_practice_answer(
         self,
@@ -2054,23 +2083,25 @@ class QuestionService:
 
         extra_meta = dict(q.get("extra_meta") or {})
         practice = dict(extra_meta.get("practice") or {})
+        initial_saved_answer = practice.get("user_answer")
         answer_text = user_answer.strip()
-        practice["user_answer"] = user_answer
 
         stem_md = next((b["content"] for b in q["blocks"] if b.get("type") == "stem"), "")
         ref_answer_md = next((b["content"] for b in q["blocks"] if b.get("type") == "answer"), "")
         llm = llm_override or resolve_llm_provider(settings, role="practice")
 
-        # For proof questions: OCR any uploaded images without LaTeX yet and persist locally
+        # For proof questions: OCR any uploaded images without LaTeX yet
         proof_latex_parts: list[str] = []
+        newly_ocred_by_file: dict[str, str] = {}
         if qtype == "proof":
             imgs = [dict(it) for it in (practice.get("proof_images") or [])]
             for it in imgs:
+                fname = str(it.get("filename") or "")
                 existing_ocr = str(it.get("ocr_latex") or "").strip()
                 if existing_ocr:
                     proof_latex_parts.append(existing_ocr)
                     continue
-                img_path = self.get_proof_image_path(question_id, str(it.get("filename") or ""))
+                img_path = self.get_proof_image_path(question_id, fname)
                 if img_path is None:
                     continue
                 mime = mimetypes.guess_type(img_path.name)[0] or "image/png"
@@ -2088,10 +2119,10 @@ class QuestionService:
                     temperature=0.1,
                 )
                 recognized = sanitize_markdown_content(ocr_raw.strip())
-                it["ocr_latex"] = recognized
+                if fname:
+                    newly_ocred_by_file[fname] = recognized
                 if recognized:
                     proof_latex_parts.append(recognized)
-            practice["proof_images"] = imgs
 
         if not answer_text and not proof_latex_parts:
             raise ValueError("请先输入你的作答内容（推导题也可上传解答图片）后再提交评价")
@@ -2150,11 +2181,31 @@ class QuestionService:
             )
             mode = "soft"
 
+        ctx_tokens = int(getattr(llm, "context_length", 128000) or 128000)
+        budget_scale = max(1.0, min(4.0, ctx_tokens / 32000.0))
+        stem_limit = int(3500 * budget_scale)
+        ref_limit = int(3500 * budget_scale)
+        ans_limit = int(4000 * budget_scale)
+
+        truncated_parts: list[str] = []
+        stem_excerpt = stem_md
+        if len(stem_md) > stem_limit:
+            stem_excerpt = stem_md[:stem_limit] + "\n...[题干过长已截断]"
+            truncated_parts.append("题干")
+        ref_excerpt = ref_answer_md
+        if len(ref_answer_md) > ref_limit:
+            ref_excerpt = ref_answer_md[:ref_limit] + "\n...[参考答案过长已截断]"
+            truncated_parts.append("参考答案")
+        ans_excerpt = combined_user_answer
+        if len(combined_user_answer) > ans_limit:
+            ans_excerpt = combined_user_answer[:ans_limit] + "\n...[用户作答过长已截断]"
+            truncated_parts.append("用户作答/推导")
+
         user_prompt = (
             f"题目标题：{q['title']}\n\n"
-            f"【题干】\n{stem_md[:3500]}\n\n"
-            f"【参考答案与评分维度】\n{ref_answer_md[:3500]}\n\n"
-            f"【用户作答】\n{combined_user_answer[:4000]}"
+            f"【题干】\n{stem_excerpt}\n\n"
+            f"【参考答案与评分维度】\n{ref_excerpt}\n\n"
+            f"【用户作答】\n{ans_excerpt}"
         )
         raw = await llm.complete(
             [LLMMessage("system", sys_prompt), LLMMessage("user", user_prompt)],
@@ -2164,24 +2215,35 @@ class QuestionService:
             parsed = extract_json_payload(raw)
             if not isinstance(parsed, dict):
                 raise ValueError("not dict")
-        except Exception:
+        except Exception as exc:
+            if mode == "score":
+                raise ValueError("AI 评分返回格式异常，未记录分数，请重试") from exc
             parsed = {"summary": raw.strip()[:1200]}
 
         now = datetime.now(UTC).isoformat()
         feedback: dict[str, Any] = {
             "mode": mode,
+            **(
+                {
+                    "truncated": True,
+                    "truncation_notice": (
+                        f"以下内容超出长度上限，已截断后参与评价：{'、'.join(truncated_parts)}。"
+                        "建议精简或分段核对关键步骤。"
+                    ),
+                }
+                if truncated_parts
+                else {}
+            ),
             "summary": str(parsed.get("summary") or "").strip() or "已完成评价。",
             "updated_at": now,
         }
         if mode == "score":
-            try:
-                score_val = max(0, min(100, int(round(float(parsed.get("score", 0))))))
-            except (TypeError, ValueError):
-                score_val = 0
-            feedback["score"] = score_val
+            feedback["score"] = _score(parsed.get("score"))
             feedback["max_score"] = 100
             if "is_correct" in parsed:
-                feedback["is_correct"] = bool(parsed["is_correct"])
+                if not isinstance(parsed["is_correct"], bool):
+                    raise ValueError("AI 判题结果必须为布尔值，请重试")
+                feedback["is_correct"] = parsed["is_correct"]
             if isinstance(parsed.get("matched_points"), list):
                 feedback["matched_points"] = [
                     str(x).strip() for x in parsed["matched_points"] if str(x).strip()
@@ -2200,12 +2262,27 @@ class QuestionService:
                     str(x).strip() for x in parsed["weaknesses"] if str(x).strip()
                 ][:6]
 
-        practice["ai_feedback"] = feedback
-        practice["updated_at"] = now
-        extra_meta["practice"] = practice
+        def commit(item: dict[str, Any]) -> None:
+            latest = item["extra_meta"].setdefault("practice", {})
+            if _review_input(item) != _review_input(q):
+                raise ValueError("题目已经修改，请重新评价")
+            if latest.get("ai_feedback") and latest["ai_feedback"] != practice.get("ai_feedback"):
+                raise ValueError("已有更新的评价，已保留最新结果")
+            files = [img["filename"] for img in latest.get("proof_images", [])]
+            if files != [img["filename"] for img in practice.get("proof_images", [])]:
+                raise ValueError("推导图片已变化，请重新评价")
+            for img in latest.get("proof_images", []):
+                if img["filename"] in newly_ocred_by_file:
+                    img["ocr_latex"] = newly_ocred_by_file[img["filename"]]
+            if latest.get("user_answer") not in (initial_saved_answer, user_answer):
+                feedback["stale"] = True
+            else:
+                latest["user_answer"] = user_answer
+                if qtype == "essay":
+                    item["answer_revealed"] = True
+            latest["ai_feedback"] = feedback
 
-        reveal = True if qtype == "essay" else None
-        return self._save_extra_meta(question_id, extra_meta, answer_revealed=reveal)
+        return self._save_extra_meta(question_id, commit)
 
     async def submit_feynman_turn(
         self,
@@ -2223,10 +2300,9 @@ class QuestionService:
         extra_meta = dict(q.get("extra_meta") or {})
         practice = dict(extra_meta.get("practice") or {})
         if reset:
-            practice["feynman_turns"] = []
-            practice["updated_at"] = datetime.now(UTC).isoformat()
-            extra_meta["practice"] = practice
-            return self._save_extra_meta(question_id, extra_meta)
+            def clear(item: dict[str, Any]) -> None:
+                item["extra_meta"].setdefault("practice", {})["feynman_turns"] = []
+            return self._save_extra_meta(question_id, clear)
 
         text = explanation.strip()
         if not text:
@@ -2274,34 +2350,30 @@ class QuestionService:
             parsed = extract_json_payload(raw)
             if not isinstance(parsed, dict):
                 raise ValueError("not dict")
-        except Exception:
-            parsed = {
-                "ai_score": 75,
-                "ai_feedback": raw.strip()[:800],
-                "ai_followup": "",
-                "completed": round_idx >= 5,
-            }
+        except Exception as exc:
+            raise ValueError("AI 费曼反问返回格式异常，请重试") from exc
 
-        try:
-            score_val = max(0, min(100, int(round(float(parsed.get("ai_score", 75))))))
-        except (TypeError, ValueError):
-            score_val = 75
-        completed = bool(parsed.get("completed")) or round_idx >= 5
+        score_val = _score(parsed.get("ai_score"))
+        if not isinstance(parsed.get("completed", False), bool):
+            raise ValueError("费曼评价完成标识无效，请重试")
+        completed = parsed.get("completed", False) or round_idx >= 5
         followup = "" if completed else str(parsed.get("ai_followup") or "").strip()
 
         now = datetime.now(UTC).isoformat()
-        turns.append(
-            {
-                "round": round_idx,
-                "user_explanation": text,
-                "ai_score": score_val,
-                "ai_feedback": str(parsed.get("ai_feedback") or "").strip() or "已完成本轮评价。",
-                "ai_followup": followup,
-                "completed": completed,
-                "created_at": now,
-            }
-        )
-        practice["feynman_turns"] = turns
-        practice["updated_at"] = now
-        extra_meta["practice"] = practice
-        return self._save_extra_meta(question_id, extra_meta)
+        new_turn = {
+            "round": round_idx,
+            "user_explanation": text,
+            "ai_score": score_val,
+            "ai_feedback": str(parsed.get("ai_feedback") or "").strip() or "已完成本轮评价。",
+            "ai_followup": followup,
+            "completed": completed,
+            "created_at": now,
+        }
+
+        def append_turn(item: dict[str, Any]) -> None:
+            latest = item["extra_meta"].setdefault("practice", {})
+            if latest.get("feynman_turns", []) != turns or _review_input(item) != _review_input(q):
+                raise ValueError("题目或讲解轮次已变化，请重新提交")
+            latest["feynman_turns"] = [*turns, new_turn]
+
+        return self._save_extra_meta(question_id, append_turn)

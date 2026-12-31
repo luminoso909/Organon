@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Save,
   Sparkles,
+  Square,
   Tag,
   Trash2,
 } from "lucide-react";
@@ -50,6 +51,7 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
   const kbCategories = useCourseStore((s) => s.kbCategories);
   const outlineJob = useCourseStore((s) => s.outlineJobsByCourse[courseId] ?? null);
   const startOutlineJob = useCourseStore((s) => s.startOutlineJob);
+  const cancelOutlineJob = useCourseStore((s) => s.cancelOutlineJob);
   const refreshCourse = useCourseStore((s) => s.refreshCourse);
   const refreshCoursesFromDisk = useCourseStore((s) => s.refreshCoursesFromDisk);
   const updateCourse = useCourseStore((s) => s.updateCourse);
@@ -391,12 +393,12 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
               type="button"
               onClick={() => openTab({ id: "courses", kind: "courses", title: "课程" })}
               title="返回课程列表"
-              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] shrink-0 mt-0.5"
-              style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] shrink-0 mt-0.5"
+              style={{ color: "var(--org-fg)" }}
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
-            <div className="min-w-0 space-y-1.5">
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-xl font-semibold tracking-tight">{course.title}</h1>
                 <span
@@ -424,40 +426,41 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                   难度：{difficultyMeta.label}
                 </span>
               </div>
-              <p className="text-xs font-mono" style={{ color: "var(--org-muted)" }}>
-                {course.local_path || course.slug}
-              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {course.outline_status === "confirmed" && (
-              <button
-                type="button"
-                onClick={() => setEditingConfirmed((v) => !v)}
-                title={editingConfirmed ? "返回课程总览" : "调整规划"}
-                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
-                style={{
-                  background: editingConfirmed ? "var(--org-accent-soft)" : "var(--org-surface)",
-                  borderColor: editingConfirmed ? "var(--org-accent)" : undefined,
-                  color: editingConfirmed ? "var(--org-accent)" : "var(--org-fg)",
-                }}
-              >
-                <Pencil className="w-4 h-4" />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setEditingConfirmed((v) => !v)}
+                  title={editingConfirmed ? "返回课程总览" : "调整规划"}
+                  className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                  style={{
+                    background: editingConfirmed ? "var(--org-accent-soft)" : undefined,
+                    color: editingConfirmed ? "var(--org-accent)" : "var(--org-fg)",
+                  }}
+                >
+                  <Pencil className="w-4 h-4" />
+                </button>
+                <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+              </>
             )}
             <ExportMenuButton
+              variant="bare"
               loading={exportingCourse}
               onExportMarkdown={() => handleExportCourse("markdown")}
               onExportPdf={() => handleExportCourse("pdf")}
             />
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handleArchiveCourse}
               disabled={archivingCourse}
               title="归档并压缩至 archives 目录"
-              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
-              style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
             >
               {archivingCourse ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -465,31 +468,34 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                 <Archive className="w-4 h-4" />
               )}
             </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handleOpenFolder}
               title="打开该课程本地文件夹"
-              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <FolderOpen className="w-4 h-4" />
             </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handleRefresh}
               disabled={refreshing}
               title="扫描本地路径刷新课程"
-              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handleDeleteCourse}
               title="删除此课程"
-              className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all opacity-70 hover:opacity-100 hover:border-red-300 hover:text-red-600"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -580,20 +586,8 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                 </div>
               </div>
 
-              {course.brief && (
-                <div className="space-y-1.5 pt-2 border-t">
-                  <div className="text-xs font-semibold" style={{ color: "var(--org-muted)" }}>
-                    课程简介
-                  </div>
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap">{course.brief}</p>
-                </div>
-              )}
-
               {course.overview_md && (
-                <div className="space-y-1.5 pt-3 border-t">
-                  <div className="text-xs font-semibold" style={{ color: "var(--org-muted)" }}>
-                    课程总体概述
-                  </div>
+                <div className="pt-3 border-t">
                   <MarkdownRenderer content={course.overview_md} className="text-sm" />
                 </div>
               )}
@@ -855,26 +849,42 @@ export function CourseOutlineView({ courseId }: CourseOutlineViewProps) {
                     重置并重新生成大纲…
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => handleGenerateOutline()}
-                  disabled={planning}
-                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold cursor-pointer disabled:opacity-60 shadow-xs"
-                  style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-                >
-                  {planning ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-4 h-4" />
-                  )}
-                  {planning
-                    ? "规划中..."
-                    : course.outline_protected
-                    ? "保留章节，仅更新概览"
-                    : course.chapters.length > 0
-                    ? "重新生成大纲"
-                    : "生成课程大纲"}
-                </button>
+                {outlineJob?.status === "running" ? (
+                  <button
+                    type="button"
+                    onClick={() => cancelOutlineJob(course.id)}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl border text-sm font-semibold cursor-pointer shadow-xs transition-opacity hover:opacity-85"
+                    style={{
+                      background: "var(--org-accent-soft)",
+                      borderColor: "var(--org-accent-ring)",
+                      color: "var(--org-accent)",
+                    }}
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    取消生成
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleGenerateOutline()}
+                    disabled={planning}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold cursor-pointer disabled:opacity-60 shadow-xs"
+                    style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                  >
+                    {planning ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    {planning
+                      ? "规划中..."
+                      : course.outline_protected
+                      ? "保留章节，仅更新概览"
+                      : course.chapters.length > 0
+                      ? "重新生成大纲"
+                      : "生成课程大纲"}
+                  </button>
+                )}
               </div>
 
               {planStatus && (

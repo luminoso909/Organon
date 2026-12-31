@@ -57,7 +57,7 @@ const spectrum = (matrix: number[][]) => {
   return \`dim=\${matrix.length}, ready for derivation\`;
 };`;
 
-export function SettingsView() {
+export function SettingsView({ onClose }: { onClose?: () => void } = {}) {
   const section = useWorkspaceStore((s) => s.activeSettingsSection);
   const setSection = useWorkspaceStore((s) => s.setActiveSettingsSection);
   const settingsScrollTopBySection = useWorkspaceStore((s) => s.settingsScrollTopBySection);
@@ -73,6 +73,7 @@ export function SettingsView() {
     providerStatus,
     vecAvailable,
     mineruAvailable,
+    legacyDataDir,
     about,
     saving,
     loadAbout,
@@ -254,10 +255,12 @@ export function SettingsView() {
     e.preventDefault();
     setGeneralMsg(null);
     try {
-      await updateGeneral(generalDraft);
+      const resp = await updateGeneral(generalDraft);
       setGeneralMsg({
         ok: true,
-        text: "路径已切换，原索引已保留。请先迁移文件，再手动刷新对应列表。刷新会清理新目录中缺失的条目。",
+        text: resp.requires_restart
+          ? "重启后切换整个工作区。当前数据和目录保持不变，已有工作区保留自身设置，不自动迁移数据。"
+          : "路径已保存，原索引已保留。若已切换目录，请先迁移文件再手动刷新对应列表。",
       });
     } catch (err) {
       setGeneralMsg({ ok: false, text: String(err) });
@@ -726,59 +729,105 @@ export function SettingsView() {
     );
   }
 
+  const SECTION_META: Record<
+    "general" | "appearance" | "rag" | "models" | "terminal" | "about",
+    { title: string; desc: string }
+  > = {
+    general: { title: "常规", desc: "配置个人信息、默认数据目录与各模块存储路径。" },
+    appearance: { title: "外观", desc: "配置主题配色、字体字号、代码高亮与空白页问候语。" },
+    rag: { title: "知识库", desc: "配置向量检索参数与文档解析引擎。" },
+    models: { title: "模型", desc: "配置主模型、CLI 引擎、分场景链路与 API Providers。" },
+    terminal: { title: "终端", desc: "管理右侧终端的快捷命令与执行控制。" },
+    about: { title: "关于", desc: "查看 Organon 版本、依赖库与开源许可信息。" },
+  };
+  const currentMeta = SECTION_META[section] ?? SECTION_META.general;
+
   return (
-    <div
-      ref={scrollRef}
-      onScroll={(e) => setSettingsScrollTop(section, e.currentTarget.scrollTop)}
-      className="h-full overflow-y-auto px-8 py-6"
-    >
-      <div className="max-w-4xl mx-auto space-y-6">
-        {/* Header */}
-        <div className="flex items-center justify-between border-b pb-3.5">
-          <h1 className="text-xl font-semibold tracking-tight">设置</h1>
-          {saving && (
-            <span
-              className="text-xs px-2.5 py-1 rounded-full"
-              style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
+    <div className="h-full flex min-h-0 overflow-hidden" style={{ background: "var(--org-surface)" }}>
+      {/* Left Navigation Sidebar */}
+      <aside
+        className="w-52 shrink-0 border-r flex flex-col py-4 px-3 gap-1 overflow-y-auto select-none"
+        style={{ background: "var(--org-bg)", borderColor: "var(--org-border)" }}
+      >
+        <div
+          className="px-2.5 pb-2 text-[11px] font-semibold tracking-wide"
+          style={{ color: "var(--org-muted)" }}
+        >
+          偏好设置
+        </div>
+        {(
+          [
+            ["general", "常规", SlidersHorizontal],
+            ["appearance", "外观", Palette],
+            ["rag", "知识库", Database],
+            ["models", "模型", Cpu],
+            ["terminal", "终端", TerminalIcon],
+            ["about", "关于", Info],
+          ] as const
+        ).map(([id, label, Icon]) => {
+          const active = section === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSection(id)}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer text-left"
+              style={{
+                background: active ? "var(--org-accent-soft)" : "transparent",
+                color: active ? "var(--org-accent)" : "var(--org-fg)",
+              }}
             >
-              保存中...
-            </span>
+              <Icon className="w-4 h-4 shrink-0 opacity-85" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+
+        {saving && (
+          <div
+            className="mt-auto pt-3 px-2.5 text-[11px]"
+            style={{ color: "var(--org-muted)" }}
+          >
+            正在保存...
+          </div>
+        )}
+      </aside>
+
+      {/* Right Content Pane */}
+      <div className="flex-1 min-w-0 flex flex-col min-h-0">
+        <div
+          className="px-8 pt-6 pb-4 border-b flex items-start justify-between gap-4 shrink-0"
+          style={{ borderColor: "var(--org-border)" }}
+        >
+          <div className="min-w-0">
+            <h1 className="text-xl font-semibold tracking-tight">{currentMeta.title}</h1>
+            <p className="text-xs mt-1" style={{ color: "var(--org-muted)" }}>
+              {currentMeta.desc}
+            </p>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              title="关闭设置"
+              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] shrink-0"
+              style={{
+                background: "var(--org-surface)",
+                borderColor: "var(--org-border)",
+                color: "var(--org-muted)",
+              }}
+            >
+              <X className="w-4 h-4" />
+            </button>
           )}
         </div>
 
-        {/* Section Tabs */}
         <div
-          className="inline-flex flex-wrap p-1 rounded-lg border gap-1"
-          style={{ background: "var(--org-surface-subtle)" }}
+          ref={scrollRef}
+          onScroll={(e) => setSettingsScrollTop(section, e.currentTarget.scrollTop)}
+          className="flex-1 min-h-0 overflow-y-auto px-8 py-6"
         >
-          {(
-            [
-              ["general", "常规", SlidersHorizontal],
-              ["appearance", "外观", Palette],
-              ["rag", "知识库", Database],
-              ["models", "模型", Cpu],
-              ["terminal", "终端", TerminalIcon],
-              ["about", "关于", Info],
-            ] as const
-          ).map(([id, label, Icon]) => {
-            const active = section === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setSection(id)}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-sm font-medium transition-colors cursor-pointer"
-                style={{
-                  background: active ? "var(--org-surface)" : "transparent",
-                  color: active ? "var(--org-fg)" : "var(--org-muted)",
-                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
-                }}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {label}
-              </button>
-            );
-          })}
-        </div>
+          <div className="max-w-3xl space-y-6 pb-8">
 
         {/* GENERAL */}
         {section === "general" && (
@@ -930,6 +979,20 @@ export function SettingsView() {
             <form onSubmit={handleSaveGeneral} className="space-y-5">
             <section className="space-y-3">
               <h2 className="text-sm font-semibold">默认本地存储路径</h2>
+
+              {legacyDataDir && (
+                <div
+                  className="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
+                  style={{
+                    background: "rgba(245, 158, 11, 0.08)",
+                    borderColor: "rgba(245, 158, 11, 0.35)",
+                    color: "#B45309",
+                  }}
+                >
+                  检测到旧版数据目录 <span className="font-mono">{legacyDataDir}</span>
+                  （含原有数据库）。如需沿用旧数据，可将「默认总存储路径」切回该目录后重启应用，或手动迁移文件。
+                </div>
+              )}
 
               <div
                 className="rounded-xl border divide-y overflow-hidden"
@@ -3231,6 +3294,8 @@ export function SettingsView() {
             </div>
           </div>
         )}
+          </div>
+        </div>
       </div>
     </div>
   );

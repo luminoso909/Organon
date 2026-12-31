@@ -115,10 +115,8 @@ function saveSidebarNavConfig(cfg: SidebarNavConfig): void {
 
 function StatusDot({ status }: { status: ChapterStatus }) {
   const color =
-    status === "ready"
+    status === "ready" || status === "generating"
       ? "var(--org-accent)"
-      : status === "generating"
-      ? "#D97706"
       : "var(--org-border-strong)";
   return (
     <span
@@ -143,6 +141,8 @@ export function LeftSidebar({
   const activePrimaryTabId = useWorkspaceStore((s) => s.activePrimaryTabId);
   const setActiveSettingsSection = useWorkspaceStore((s) => s.setActiveSettingsSection);
   const settings = useSettingsStore((s) => s.settings);
+  const chapterJobsById = useCourseStore((s) => s.chapterJobsById);
+  const blockRegenChapters = useCourseStore((s) => s.blockRegenChapters);
   const refreshCoursesFromDisk = useCourseStore((s) => s.refreshCoursesFromDisk);
   const openLocalFolder = useCourseStore((s) => s.openLocalFolder);
 
@@ -675,7 +675,7 @@ export function LeftSidebar({
                       type="button"
                       onClick={(e) => handleOpenCourseFolder(e, course.id)}
                       title="打开课程本地文件夹"
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded-md cursor-pointer shrink-0"
+                      className="p-1 rounded-md cursor-pointer shrink-0 opacity-65 hover:opacity-100 transition-opacity"
                       style={{ color: "var(--org-muted)" }}
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
@@ -740,7 +740,14 @@ export function LeftSidebar({
                                   }
                                   className="flex-1 min-w-0 flex items-center gap-2 pr-2 py-1.5 text-xs text-left cursor-pointer"
                                 >
-                                  <StatusDot status={ch.status} />
+                                  <StatusDot
+                                    status={
+                                      chapterJobsById[ch.id]?.status === "running" ||
+                                      Boolean(blockRegenChapters[ch.id])
+                                        ? "generating"
+                                        : ch.status
+                                    }
+                                  />
                                   <FileText className="w-3.5 h-3.5 shrink-0 opacity-65" />
                                   <span className="truncate">
                                     {ch.chapter_number}. {ch.title}

@@ -1,17 +1,6 @@
 import { createHighlighterCore, type HighlighterCore } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 
-import langBash from "shiki/langs/bash.mjs";
-import langCss from "shiki/langs/css.mjs";
-import langHtml from "shiki/langs/html.mjs";
-import langJavascript from "shiki/langs/javascript.mjs";
-import langJson from "shiki/langs/json.mjs";
-import langLatex from "shiki/langs/latex.mjs";
-import langMarkdown from "shiki/langs/markdown.mjs";
-import langPython from "shiki/langs/python.mjs";
-import langSql from "shiki/langs/sql.mjs";
-import langTypescript from "shiki/langs/typescript.mjs";
-
 import themeGithubDark from "shiki/themes/github-dark.mjs";
 import themeGithubLight from "shiki/themes/github-light.mjs";
 import themeOneDarkPro from "shiki/themes/one-dark-pro.mjs";
@@ -34,18 +23,18 @@ export const BUNDLED_CODE_THEMES: BundledCodeTheme[] = [
   { id: "vitesse-dark", label: "Vitesse Dark", mode: "dark" },
 ];
 
-const SUPPORTED_LANGS = new Set([
-  "python",
-  "typescript",
-  "javascript",
-  "bash",
-  "json",
-  "markdown",
-  "html",
-  "css",
-  "sql",
-  "latex",
-]);
+const languages = {
+  python: () => import("shiki/langs/python.mjs"),
+  typescript: () => import("shiki/langs/typescript.mjs"),
+  javascript: () => import("shiki/langs/javascript.mjs"),
+  bash: () => import("shiki/langs/bash.mjs"),
+  json: () => import("shiki/langs/json.mjs"),
+  markdown: () => import("shiki/langs/markdown.mjs"),
+  html: () => import("shiki/langs/html.mjs"),
+  css: () => import("shiki/langs/css.mjs"),
+  sql: () => import("shiki/langs/sql.mjs"),
+  latex: () => import("shiki/langs/latex.mjs"),
+};
 
 let highlighterPromise: Promise<HighlighterCore> | null = null;
 
@@ -60,18 +49,7 @@ export function getShikiHighlighter(): Promise<HighlighterCore> {
         themeOneDarkPro,
         themeVitesseDark,
       ],
-      langs: [
-        langPython,
-        langTypescript,
-        langJavascript,
-        langBash,
-        langJson,
-        langMarkdown,
-        langHtml,
-        langCss,
-        langSql,
-        langLatex,
-      ],
+      langs: [],
       engine: createJavaScriptRegexEngine(),
     });
   }
@@ -84,9 +62,11 @@ export async function highlightCodeToHtml(
   theme: string
 ): Promise<string> {
   const hl = await getShikiHighlighter();
-  const normalizedLang = SUPPORTED_LANGS.has(lang.toLowerCase())
-    ? lang.toLowerCase()
-    : "text";
+  const name = lang.toLowerCase() as keyof typeof languages;
+  const normalizedLang = Object.hasOwn(languages, name) ? name : "text";
+  if (normalizedLang !== "text" && !hl.getLoadedLanguages().includes(name)) {
+    await hl.loadLanguage((await languages[name]()).default);
+  }
   const validTheme = BUNDLED_CODE_THEMES.some((t) => t.id === theme)
     ? theme
     : "github-light";

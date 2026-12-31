@@ -177,6 +177,50 @@ async def test_course_outline_and_block_streaming_persistence(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_archive_resume_and_clear(tmp_path):
+    app = create_app(tmp_path, enable_watcher=False)
+    state = app.state
+    client = TestClient(app)
+    cid = state.course_service.create_course("resume")["id"]
+    settings = AppSettings()
+    async for _ in state.course_service.generate_outline_stream(
+        cid, settings, llm_override=FakeLLM()
+    ):
+        pass
+    ch = state.course_service.get_course(cid)["chapters"][0]["id"]
+    svc = state.chapter_service
+
+    def roundtrip():
+        name = client.post(f"/api/courses/{cid}/archive").json()["filename"]
+        res = client.post(f"/api/courses/archives/{name}/restore")
+        assert res.is_success, res.text
+        return svc.get_chapter_detail(ch)["blocks"]
+
+    course = state.course_service.get_course(cid)
+    path = Path(course["local_path"]) / "course.json"
+    original = path.read_bytes()
+    changed = json.loads(original)
+    changed["chapters"][0]["title"] = "CLI 改名"
+    atomic_write_json(path, changed)
+    assert client.post(f"/api/courses/{cid}/archive").status_code == 400
+    assert read_json(path) == changed
+    path.write_bytes(original)
+    stream = svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM())
+    async for name, _ in stream:
+        if name == "block_saved":
+            break
+    await stream.aclose()
+    blocks = roundtrip()
+    assert blocks[0]["content"] and not blocks[1]["content"]
+    async for _ in svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM(), resume=True):
+        pass
+    done = svc.get_chapter_detail(ch)["blocks"]
+    assert done[0]["content"] == blocks[0]["content"] and all(b["content"] for b in done)
+    assert client.post(f"/api/chapters/{ch}/generate", json={"resume": True}).status_code == 409
+    svc.clear_chapter_content(ch)
+    assert roundtrip() == []
+
+
 async def test_chapter_claim_watcher_and_failed_replacement(tmp_path: Path) -> None:
     app = create_app(tmp_path, enable_watcher=False)
     state = app.state

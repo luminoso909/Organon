@@ -219,33 +219,31 @@ export function LibraryView() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={refreshing}
+              title="刷新扫描已链接文件夹"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
+            >
+              <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
+            </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handlePickNativeFolder}
               disabled={pickingFolder}
               title="选择本地文件夹"
-              className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-60"
-              style={{
-                background: "var(--org-accent)",
-                color: "var(--org-accent-fg)",
-              }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-accent)" }}
             >
               {pickingFolder ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <FolderPlus className="w-4 h-4" />
               )}
-            </button>
-            <button
-              type="button"
-              onClick={handleRefresh}
-              disabled={refreshing}
-              title="刷新扫描已链接文件夹"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)] disabled:opacity-60"
-              style={{ background: "var(--org-surface)" }}
-            >
-              <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
           </div>
         </div>

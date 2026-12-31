@@ -17,9 +17,12 @@ export function BackgroundQuizTray() {
   const chapterJobsById = useCourseStore((s) => s.chapterJobsById);
   const quizJobsByChapter = useCourseStore((s) => s.quizJobsByChapter);
   const dismissOutlineJob = useCourseStore((s) => s.dismissOutlineJob);
+  const cancelOutlineJob = useCourseStore((s) => s.cancelOutlineJob);
   const dismissChapterJob = useCourseStore((s) => s.dismissChapterJob);
+  const cancelChapterJob = useCourseStore((s) => s.cancelChapterJob);
   const setQuizJobMinimized = useCourseStore((s) => s.setQuizJobMinimized);
   const dismissQuizJob = useCourseStore((s) => s.dismissQuizJob);
+  const cancelQuizJob = useCourseStore((s) => s.cancelQuizJob);
   const openTab = useWorkspaceStore((s) => s.openTab);
   const activePrimaryTabId = useWorkspaceStore((s) => s.activePrimaryTabId);
 
@@ -107,6 +110,21 @@ export function BackgroundQuizTray() {
               >
                 查看
               </button>
+              {job.status === "running" && (
+                <button
+                  type="button"
+                  onClick={() => cancelOutlineJob(job.courseId)}
+                  title="取消大纲生成"
+                  className="px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85"
+                  style={{
+                    background: "var(--org-accent-soft)",
+                    borderColor: "var(--org-accent-ring)",
+                    color: "var(--org-accent)",
+                  }}
+                >
+                  取消
+                </button>
+              )}
               {job.status !== "running" && (
                 <button
                   type="button"
@@ -193,6 +211,21 @@ export function BackgroundQuizTray() {
                 >
                   打开
                 </button>
+                {job.status === "running" && (
+                  <button
+                    type="button"
+                    onClick={() => cancelChapterJob(job.chapterId)}
+                    title="取消章节生成"
+                    className="px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85"
+                    style={{
+                      background: "var(--org-accent-soft)",
+                      borderColor: "var(--org-accent-ring)",
+                      color: "var(--org-accent)",
+                    }}
+                  >
+                    取消
+                  </button>
+                )}
                 {job.status !== "running" && (
                   <button
                     type="button"
@@ -268,24 +301,39 @@ export function BackgroundQuizTray() {
 
               <div className="flex items-center gap-1 shrink-0">
                 {job.status === "running" && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuizJobMinimized(job.chapterId, false);
-                      openTab({
-                        id: `chapter:${job.chapterId}`,
-                        kind: "chapter",
-                        title: `${job.chapterNumber}. ${job.chapterTitle}`,
-                        courseId: job.courseId,
-                        chapterId: job.chapterId,
-                      });
-                    }}
-                    title="展开查看进度"
-                    className="p-1 rounded-md cursor-pointer hover:bg-[var(--org-hover)]"
-                    style={{ color: "var(--org-muted)" }}
-                  >
-                    <Maximize2 className="w-3 h-3" />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => cancelQuizJob(job.chapterId)}
+                      title="取消习题生成"
+                      className="px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85"
+                      style={{
+                        background: "var(--org-accent-soft)",
+                        borderColor: "var(--org-accent-ring)",
+                        color: "var(--org-accent)",
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuizJobMinimized(job.chapterId, false);
+                        openTab({
+                          id: `chapter:${job.chapterId}`,
+                          kind: "chapter",
+                          title: `${job.chapterNumber}. ${job.chapterTitle}`,
+                          courseId: job.courseId,
+                          chapterId: job.chapterId,
+                        });
+                      }}
+                      title="展开查看进度"
+                      className="p-1 rounded-md cursor-pointer hover:bg-[var(--org-hover)]"
+                      style={{ color: "var(--org-muted)" }}
+                    >
+                      <Maximize2 className="w-3 h-3" />
+                    </button>
+                  </>
                 )}
                 {job.status === "done" && (
                   <button

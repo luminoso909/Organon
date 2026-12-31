@@ -273,13 +273,16 @@ async def save_practice_answer(
     question_id: str, payload: PracticeSaveRequest, request: Request
 ) -> dict[str, Any]:
     svc: QuestionService = request.app.state.question_service
-    updated = svc.save_practice_state(
-        question_id,
-        user_answer=payload.user_answer,
-        choice_selected=payload.choice_selected,
-        choice_checked=payload.choice_checked,
-        choice_sub_index=payload.choice_sub_index,
-    )
+    try:
+        updated = svc.save_practice_state(
+            question_id,
+            user_answer=payload.user_answer,
+            choice_selected=payload.choice_selected,
+            choice_checked=payload.choice_checked,
+            choice_sub_index=payload.choice_sub_index,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Question not found")
     return updated
@@ -323,13 +326,13 @@ async def submit_feynman_turn(
 
 
 @router.post("/questions/{question_id}/practice/proof-image")
-async def upload_proof_image(
+def upload_proof_image(
     question_id: str,
     request: Request,
     file: Annotated[UploadFile, File(...)],
 ) -> dict[str, Any]:
     svc: QuestionService = request.app.state.question_service
-    raw = await file.read()
+    raw = file.file.read(8 * 1024 * 1024 + 1)
     try:
         updated = svc.upload_proof_image(question_id, file.filename or "proof.png", raw)
     except ValueError as exc:

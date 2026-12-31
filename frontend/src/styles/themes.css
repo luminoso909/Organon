@@ -185,37 +185,35 @@ body,
 
 /* Block highlight flash on Chat/CLI back-navigation */
 @keyframes org-flash-ring {
-  0% { box-shadow: 0 0 0 2px var(--org-accent); background-color: var(--org-accent-soft); }
-  100% { box-shadow: 0 0 0 0 transparent; background-color: transparent; }
+  0% { background-color: color-mix(in srgb, var(--org-accent) 14%, transparent); }
+  25% { background-color: color-mix(in srgb, var(--org-accent) 14%, transparent); }
+  100% { background-color: transparent; }
 }
 
 .org-block-flash {
-  animation: org-flash-ring 1.8s ease-out;
+  animation: org-flash-ring 1.6s ease-out;
   border-radius: 10px;
 }
 
-/* Exact quoted-passage highlight flash (single-peak soft fade, zero DOM mutation) */
+/* Exact quoted-passage highlight flash (single-peak soft fade, no harsh borders) */
 @keyframes org-quote-flash-anim {
   0% {
-    background-color: color-mix(in srgb, var(--org-accent) 24%, transparent);
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--org-accent) 34%, transparent);
+    background-color: color-mix(in srgb, var(--org-accent) 20%, transparent);
     opacity: 1;
   }
-  25% {
-    background-color: color-mix(in srgb, var(--org-accent) 24%, transparent);
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--org-accent) 34%, transparent);
+  24% {
+    background-color: color-mix(in srgb, var(--org-accent) 20%, transparent);
     opacity: 1;
   }
   100% {
     background-color: transparent;
-    box-shadow: 0 0 0 0 transparent;
     opacity: 0;
   }
 }
 
 .org-quote-flash {
-  animation: org-quote-flash-anim 3.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  border-radius: 4px;
+  animation: org-quote-flash-anim 2.0s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  border-radius: 5px;
 }
 
 /* Unified interactive hover & selected states (avoids inline-style specificity conflicts) */

@@ -1,3 +1,4 @@
+import katex from "katex";
 import type { ChapterDetail, Course } from "@/types/api";
 
 export function triggerMarkdownDownload(filename: string, content: string): void {
@@ -20,14 +21,219 @@ function escapeHtmlForPrint(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
+function renderInlineMarkdownForPrint(text: string): string {
+  const placeholders: string[] = [];
+  const hold = (html: string): string => {
+    const idx = placeholders.length;
+    placeholders.push(html);
+    return `\u0000HOLD${idx}\u0000`;
+  };
+
+  // Inline code first so `$` inside code is untouched
+  let out = text.replace(/`([^`\n]+)`/g, (_, code: string) =>
+    hold(`<code>${escapeHtmlForPrint(code)}</code>`)
+  );
+
+  // Inline LaTeX $...$
+  out = out.replace(/\$([^$\n]+?)\$/g, (_, tex: string) => {
+    try {
+      return hold(katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }));
+    } catch {
+      return hold(`<code>${escapeHtmlForPrint(tex)}</code>`);
+    }
+  });
+
+  out = escapeHtmlForPrint(out);
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+
+  return out.replace(/\u0000HOLD(\d+)\u0000/g, (_, i: string) => placeholders[Number(i)] ?? "");
+}
+
+function renderMarkdownForPrint(markdown: string): string {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const html: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block
+    const fence = line.startsWith("```");
+    if (fence) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      html.push(`<pre><code>${escapeHtmlForPrint(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // Display math block $$ ... $$
+    if (line.trim().startsWith("$$")) {
+      const trimmed = line.trim();
+      if (trimmed.length > 4 && trimmed.endsWith("$$")) {
+        const tex = trimmed.slice(2, -2).trim();
+        html.push(
+          `<div class="math-block">${katex.renderToString(tex, {
+            displayMode: true,
+            throwOnError: false,
+          })}</div>`
+        );
+        i += 1;
+        continue;
+      }
+      const mathLines: string[] = [trimmed.slice(2)];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().endsWith("$$")) {
+        mathLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) {
+        mathLines.push(lines[i].trim().slice(0, -2));
+        i += 1;
+      }
+      html.push(
+        `<div class="math-block">${katex.renderToString(mathLines.join("\n").trim(), {
+          displayMode: true,
+          throwOnError: false,
+        })}</div>`
+      );
+      continue;
+    }
+
+    // Markdown table
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+    ) {
+      const splitRow = (row: string) =>
+        row
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => renderInlineMarkdownForPrint(c.trim()));
+      const headers = splitRow(line);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+        bodyRows.push(splitRow(lines[i]));
+        i += 1;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows
+        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+        .join("")}</tbody>`;
+      html.push(`<table>${thead}${tbody}</table>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^\s*---+\s*$/.test(line)) {
+      html.push("<hr/>");
+      i += 1;
+      continue;
+    }
+
+    // Headings
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      const lvl = heading[1].length;
+      html.push(`<h${lvl}>${renderInlineMarkdownForPrint(heading[2])}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (line.trimStart().startsWith("> ")) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].trimStart().startsWith("> ")) {
+        quoteLines.push(lines[i].trimStart().slice(2));
+        i += 1;
+      }
+      html.push(
+        `<blockquote>${quoteLines.map((q) => renderInlineMarkdownForPrint(q)).join("<br/>")}</blockquote>`
+      );
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
+        i += 1;
+      }
+      html.push(
+        `<ul>${items.map((it) => `<li>${renderInlineMarkdownForPrint(it)}</li>`).join("")}</ul>`
+      );
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+        i += 1;
+      }
+      html.push(
+        `<ol>${items.map((it) => `<li>${renderInlineMarkdownForPrint(it)}</li>`).join("")}</ol>`
+      );
+      continue;
+    }
+
+    // Blank line
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // Paragraph
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !lines[i].startsWith("```") &&
+      !lines[i].trim().startsWith("$$") &&
+      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^\s*---+\s*$/.test(lines[i]) &&
+      !lines[i].trimStart().startsWith("> ") &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    if (!paraLines.length) paraLines.push(lines[i++]);
+    html.push(`<p>${paraLines.map((p) => renderInlineMarkdownForPrint(p)).join("<br/>")}</p>`);
+  }
+
+  return html.join("\n");
+}
+
+function collectHostStylesForPrint(): string {
+  const tags: string[] = [];
+  for (const el of Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))) {
+    if (el.tagName === "LINK") {
+      const href = el.getAttribute("href");
+      if (href) tags.push(`<link rel="stylesheet" href="${href}" />`);
+    } else if (el.textContent && el.textContent.includes(".katex")) {
+      tags.push(`<style>${el.textContent}</style>`);
+    }
+  }
+  return tags.join("\n");
+}
+
 export function triggerPdfPrint(title: string, markdown: string): void {
   const safeTitle = escapeHtmlForPrint(title.replace(/\.md$/i, ""));
-  const bodyHtml = escapeHtmlForPrint(markdown)
-    .replace(/^### (.+)$/gm, "<h3>$1</h3>")
-    .replace(/^## (.+)$/gm, "<h2>$1</h2>")
-    .replace(/^# (.+)$/gm, "<h1>$1</h1>")
-    .replace(/^---$/gm, "<hr/>")
-    .replace(/\n/g, "<br/>");
+  const bodyHtml = renderMarkdownForPrint(markdown);
+  const hostStyles = collectHostStylesForPrint();
   const iframe = document.createElement("iframe");
   iframe.style.position = "fixed";
   iframe.style.right = "0";
@@ -47,11 +253,13 @@ export function triggerPdfPrint(title: string, markdown: string): void {
 <head>
   <meta charset="utf-8" />
   <title>${safeTitle}</title>
+  ${hostStyles}
   <style>
     @page { margin: 18mm; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       color: #1f2328;
+      background: #ffffff;
       line-height: 1.7;
       font-size: 13px;
       white-space: normal;
@@ -60,13 +268,24 @@ export function triggerPdfPrint(title: string, markdown: string): void {
     h1 { font-size: 20px; border-bottom: 1px solid #d0d7de; padding-bottom: 6px; margin: 16px 0 10px; }
     h2 { font-size: 16px; margin: 16px 0 8px; }
     h3 { font-size: 14px; margin: 12px 0 6px; }
+    h4 { font-size: 13px; margin: 10px 0 4px; }
+    p { margin: 0 0 10px; }
     hr { border: 0; border-top: 1px solid #d0d7de; margin: 14px 0; }
+    blockquote { border-left: 3px solid #d0d7de; margin: 10px 0; padding: 4px 12px; color: #57606a; }
+    pre { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 12px; overflow-x: auto; font-size: 12px; line-height: 1.5; margin: 10px 0; white-space: pre-wrap; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; background: #f6f8fa; padding: 1px 4px; border-radius: 4px; }
+    pre code { background: transparent; padding: 0; }
+    table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 12px; }
+    th, td { border: 1px solid #d0d7de; padding: 6px 8px; text-align: left; }
+    th { background: #f6f8fa; font-weight: 600; }
+    ul, ol { margin: 6px 0 10px; padding-left: 22px; }
+    .math-block { margin: 12px 0; text-align: center; overflow-x: auto; }
   </style>
 </head>
 <body>${bodyHtml}</body>
 </html>`);
   doc.close();
-  window.setTimeout(() => {
+  const doPrint = () => {
     try {
       iframe.contentWindow?.focus();
       iframe.contentWindow?.print();
@@ -75,7 +294,13 @@ export function triggerPdfPrint(title: string, markdown: string): void {
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
       }, 1000);
     }
-  }, 120);
+  };
+  const fontsReady = (doc as Document & { fonts?: { ready?: Promise<unknown> } }).fonts?.ready;
+  if (fontsReady) {
+    fontsReady.then(() => window.setTimeout(doPrint, 120)).catch(() => window.setTimeout(doPrint, 200));
+  } else {
+    window.setTimeout(doPrint, 200);
+  }
 }
 
 export function formatChapterMarkdown(detail: ChapterDetail): string {

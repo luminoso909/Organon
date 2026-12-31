@@ -2,17 +2,22 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpDown,
   Bookmark,
   BookOpen,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Download,
   FileText,
+  Filter,
   FolderOpen,
   LayoutList,
   ListChecks,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -79,8 +84,21 @@ const DIFF_LABELS: Record<QuestionDifficulty, string> = {
 
 const STATUS_LABELS: Record<"todo" | "mastered" | "wrong", string> = {
   todo: "未做",
-  mastered: "已掌握",
+  mastered: "掌握",
   wrong: "错题",
+};
+
+const DIFF_SORT_ORDER: Record<string, number> = {
+  easy: 0,
+  medium: 1,
+  hard: 2,
+  expert: 3,
+};
+
+const STATUS_SORT_ORDER: Record<string, number> = {
+  todo: 0,
+  wrong: 1,
+  mastered: 2,
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -197,6 +215,7 @@ export function ProblemsView({
     scopedChapterId ? s.quizJobsByChapter[scopedChapterId] : undefined
   );
   const questions = useCourseStore((s) => s.questions);
+  const questionJump = useCourseStore((s) => s.questionJump);
   const selectedQuestionId = useCourseStore((s) => s.selectedQuestionId);
   const setSelectedQuestionId = useCourseStore((s) => s.setSelectedQuestionId);
   const loadQuestions = useCourseStore((s) => s.loadQuestions);
@@ -222,7 +241,33 @@ export function ProblemsView({
   const [diffFilter, setDiffFilter] = useState<string>("__all__");
   const [typeFilter, setTypeFilter] = useState<string>("__all__");
   const [statusFilter, setStatusFilter] = useState<string>("__all__");
+  const [sortBy, setSortBy] = useState<"default" | "difficulty" | "type" | "status">("default");
+  const [openMenu, setOpenMenu] = useState<null | "round" | "filter" | "sort">(null);
+  const [filterSubmenu, setFilterSubmenu] = useState<null | "type" | "difficulty" | "status">(null);
+  const toolbarMenuRef = useRef<HTMLDivElement | null>(null);
   const [flaggedOnly, setFlaggedOnly] = useState(false);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (toolbarMenuRef.current && !toolbarMenuRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+        setFilterSubmenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenu(null);
+        setFilterSubmenu(null);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openMenu]);
   const [keyword, setKeyword] = useState("");
   const [globalViewMode, setGlobalViewMode] = useState<"by-chapter" | "all">("by-chapter");
   const [collapsedCourseIds, setCollapsedCourseIds] = useState<Record<string, boolean>>({});
@@ -255,7 +300,27 @@ export function ProblemsView({
     return questions.filter((q) => q.chapter_id === scopedChapterId);
   }, [questions, scopedChapterId]);
 
-  // Resizable left master question list (min 220px, max 520px, persisted)
+  // Resizable & collapsible left master question list (min 220px, max 520px, persisted)
+  const [listCollapsed, setListCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("organon.problems.listCollapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [showSelectAllLabel, setShowSelectAllLabel] = useState<boolean>(() => !listCollapsed);
+  const toggleListCollapsed = () => {
+    setListCollapsed((prev) => {
+      const next = !prev;
+      if (next) setShowSelectAllLabel(false);
+      try {
+        window.localStorage.setItem("organon.problems.listCollapsed", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [listWidth, setListWidth] = useState<number>(() => {
     try {
       const raw = Number(window.localStorage.getItem("organon.problems.listWidth"));
@@ -266,6 +331,21 @@ export function ProblemsView({
     return 320;
   });
   const masterListRef = useRef<HTMLDivElement | null>(null);
+
+  // Only reveal the "全选" text label once the list panel has expanded to a comfortable width
+  useEffect(() => {
+    if (listCollapsed) {
+      setShowSelectAllLabel(false);
+      return;
+    }
+    const el = masterListRef.current;
+    if (!el) return;
+    const sync = () => setShowSelectAllLabel(el.getBoundingClientRect().width >= 150);
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [listCollapsed]);
   const workspaceRowRef = useRef<HTMLDivElement | null>(null);
 
   // Resizable right side column inside Problem Detail (when idea / answer / interactive uses side-*)
@@ -378,7 +458,7 @@ export function ProblemsView({
 
   const filteredQuestions = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
-    return scopedQuestions.filter((q) => {
+    const list = scopedQuestions.filter((q) => {
       if (!isChapterScoped) {
         if (courseFilter !== "__all__" && q.course_id !== courseFilter) return false;
         if (chapterFilter !== "__all__" && q.chapter_id !== chapterFilter) return false;
@@ -394,6 +474,22 @@ export function ProblemsView({
       }
       return true;
     });
+
+    if (sortBy === "default") return list;
+    return [...list].sort((a, b) => {
+      if (sortBy === "difficulty") {
+        return (DIFF_SORT_ORDER[a.difficulty] ?? 99) - (DIFF_SORT_ORDER[b.difficulty] ?? 99);
+      }
+      if (sortBy === "type") {
+        const ia = ACTIVE_QUESTION_TYPES.indexOf(a.question_type as QuestionType);
+        const ib = ACTIVE_QUESTION_TYPES.indexOf(b.question_type as QuestionType);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      }
+      if (sortBy === "status") {
+        return (STATUS_SORT_ORDER[a.status] ?? 99) - (STATUS_SORT_ORDER[b.status] ?? 99);
+      }
+      return 0;
+    });
   }, [
     isChapterScoped,
     scopedQuestions,
@@ -405,6 +501,7 @@ export function ProblemsView({
     statusFilter,
     flaggedOnly,
     keyword,
+    sortBy,
   ]);
 
   const selectedQuestion: QuestionUnitItem | null = useMemo(() => {
@@ -413,10 +510,24 @@ export function ProblemsView({
   }, [filteredQuestions, selectedQuestionId]);
 
   useEffect(() => {
+    if (questionJump) {
+      if (isChapterScoped) return;
+      setGlobalViewMode("all");
+      setCourseFilter("__all__");
+      setChapterFilter("__all__");
+      setRoundFilter("__all__");
+      setDiffFilter("__all__");
+      setTypeFilter("__all__");
+      setStatusFilter("__all__");
+      setKeyword("");
+      setFlaggedOnly(false);
+      useCourseStore.setState({ selectedQuestionId: questionJump, questionJump: null });
+      return;
+    }
     if (selectedQuestion && selectedQuestion.id !== selectedQuestionId) {
       setSelectedQuestionId(selectedQuestion.id);
     }
-  }, [selectedQuestion, selectedQuestionId, setSelectedQuestionId]);
+  }, [questionJump, isChapterScoped, selectedQuestion, selectedQuestionId, setSelectedQuestionId]);
 
   useEffect(() => {
     setEditingQuestion(false);
@@ -531,23 +642,36 @@ export function ProblemsView({
     }
   };
 
+  const regenAbortRef = useRef<AbortController | null>(null);
+
   const handleRegenerateCurrent = async () => {
     if (!selectedQuestion) return;
+    regenAbortRef.current?.abort();
+    const controller = new AbortController();
+    regenAbortRef.current = controller;
     setRegeneratingId(selectedQuestion.id);
     setError(null);
     setNotice(null);
     try {
-      const updated = await regenerateQuestion(selectedQuestion.id, {
-        instruction: regenInstruction.trim(),
-        difficulty: regenDifficulty,
-        question_type: regenType,
-      });
+      const updated = await regenerateQuestion(
+        selectedQuestion.id,
+        {
+          instruction: regenInstruction.trim(),
+          difficulty: regenDifficulty,
+          question_type: regenType,
+        },
+        controller.signal
+      );
       setRegenOpen(false);
       setRegenInstruction("");
       setNotice(`已重新生成「${updated.title}」，${updated.review?.verified === true ? "核验通过" : "待复核"}。`);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
       setError(String(err));
     } finally {
+      if (regenAbortRef.current === controller) regenAbortRef.current = null;
       setRegeneratingId(null);
     }
   };
@@ -1113,8 +1237,8 @@ export function ProblemsView({
                 type="button"
                 onClick={() => openTab({ id: "problems", kind: "problems", title: "练习题库" })}
                 title="返回题库主目录"
-                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] shrink-0"
-                style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+                className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] shrink-0"
+                style={{ color: "var(--org-fg)" }}
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
@@ -1156,208 +1280,176 @@ export function ProblemsView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 relative">
+          <div className="flex items-center gap-1 relative shrink-0">
             {isChapterScoped && scopedChapterId && (
-              <button
-                type="button"
-                onClick={() =>
-                  openTab({
-                    id: `chapter:${scopedChapterId}`,
-                    kind: "chapter",
-                    title: scopedChapterNum
-                      ? `${scopedChapterNum}. ${scopedChapterTitle}`
-                      : scopedChapterTitle,
-                    courseId:
-                      chapterDetail?.course_id ?? scopedCourse?.id ?? scopedCourseId ?? "",
-                    chapterId: scopedChapterId,
-                  })
-                }
-                title="查看本章正文"
-                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] shrink-0"
-                style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
-              >
-                <FileText className="w-4 h-4" />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openTab({
+                      id: `chapter:${scopedChapterId}`,
+                      kind: "chapter",
+                      title: scopedChapterNum
+                        ? `${scopedChapterNum}. ${scopedChapterTitle}`
+                        : scopedChapterTitle,
+                      courseId:
+                        chapterDetail?.course_id ?? scopedCourse?.id ?? scopedCourseId ?? "",
+                      chapterId: scopedChapterId,
+                    })
+                  }
+                  title="查看本章正文"
+                  className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] shrink-0"
+                  style={{ color: "var(--org-fg)" }}
+                >
+                  <FileText className="w-4 h-4" />
+                </button>
+                <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+              </>
             )}
             {/* Export Dropdown (only in chapter-scoped problem view; removed from global 练习题库 header) */}
             {isChapterScoped && (
-              <div className="relative">
-                <button
-                  ref={exportBtnRef}
-                  type="button"
-                  disabled={exporting || scopedQuestions.length === 0}
-                  onClick={handleToggleExportMenu}
-                  title="导出"
-                  className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
-                  style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
-                >
-                  {exporting ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Download className="w-4 h-4" />
-                  )}
-                </button>
-
-                {exportMenuOpen && exportMenuPos && (
-                  <div
-                    ref={exportMenuRef}
-                    className="fixed w-48 rounded-xl border shadow-xl p-1.5 z-[70] space-y-1 text-xs"
-                    style={{
-                      top: exportMenuPos.top,
-                      left: exportMenuPos.left,
-                      background: "var(--org-surface)",
-                    }}
+              <>
+                <div className="relative">
+                  <button
+                    ref={exportBtnRef}
+                    type="button"
+                    disabled={exporting || scopedQuestions.length === 0}
+                    onClick={handleToggleExportMenu}
+                    title="导出"
+                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                    style={{ color: "var(--org-fg)" }}
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleExport(resolveDefaultExportScope(), { format: "markdown" })
-                      }
-                      className="w-full text-left px-2.5 py-2 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-hover)] flex items-center gap-2"
-                    >
-                      <Download className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--org-accent)" }} />
-                      <span>导出 Markdown</span>
-                    </button>
+                    {exporting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                  </button>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleExport(resolveDefaultExportScope(), { format: "pdf" })
-                      }
-                      className="w-full text-left px-2.5 py-2 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-hover)] flex items-center gap-2"
-                    >
-                      <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--org-accent)" }} />
-                      <span>导出 PDF</span>
-                    </button>
-
+                  {exportMenuOpen && exportMenuPos && (
                     <div
-                      className="px-2 pt-1.5 pb-1 border-t space-y-1.5"
-                      style={{ color: "var(--org-muted)" }}
+                      ref={exportMenuRef}
+                      className="fixed w-48 rounded-xl border shadow-xl p-1.5 z-[70] space-y-1 text-xs"
+                      style={{
+                        top: exportMenuPos.top,
+                        left: exportMenuPos.left,
+                        background: "var(--org-surface)",
+                      }}
                     >
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={exportIncludeAnswers}
-                          onChange={(e) => setExportIncludeAnswers(e.target.checked)}
-                        />
-                        <span>包含解答</span>
-                      </label>
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={exportIncludeIdeas}
-                          onChange={(e) => setExportIncludeIdeas(e.target.checked)}
-                        />
-                        <span>包含笔记</span>
-                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleExport(resolveDefaultExportScope(), { format: "markdown" })
+                        }
+                        className="w-full text-left px-2.5 py-2 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-hover)] flex items-center gap-2"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--org-accent)" }} />
+                        <span>导出 Markdown</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleExport(resolveDefaultExportScope(), { format: "pdf" })
+                        }
+                        className="w-full text-left px-2.5 py-2 rounded-lg cursor-pointer font-medium hover:bg-[var(--org-hover)] flex items-center gap-2"
+                      >
+                        <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--org-accent)" }} />
+                        <span>导出 PDF</span>
+                      </button>
+
+                      <div
+                        className="px-2 pt-1.5 pb-1 border-t space-y-1.5"
+                        style={{ color: "var(--org-muted)" }}
+                      >
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={exportIncludeAnswers}
+                            onChange={(e) => setExportIncludeAnswers(e.target.checked)}
+                          />
+                          <span>包含解答</span>
+                        </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={exportIncludeIdeas}
+                            onChange={(e) => setExportIncludeIdeas(e.target.checked)}
+                          />
+                          <span>包含笔记</span>
+                        </label>
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+                <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+              </>
             )}
 
             <button
               type="button"
               onClick={() => handleOpen("questions_root")}
               title="打开题库目录"
-              className={
-                isChapterScoped
-                  ? "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
-                  : "w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              }
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <FolderOpen className="w-4 h-4" />
             </button>
+
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
 
             <button
               type="button"
               onClick={handleRefresh}
               disabled={refreshing}
               title="刷新同步本地目录"
-              className={
-                isChapterScoped
-                  ? "w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
-                  : "w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)] disabled:opacity-60"
-              }
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
 
             {isChapterScoped && targetRoundForRegen !== null && (
-              <button
-                type="button"
-                disabled={!chapterDetail || chapterQuizJob?.status === "running"}
-                onClick={() => openRegenerateRoundModal(targetRoundForRegen)}
-                title={`重新生成第 ${targetRoundForRegen} 轮`}
-                className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-50"
-                style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
+              <>
+                <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+                <button
+                  type="button"
+                  disabled={!chapterDetail || chapterQuizJob?.status === "running"}
+                  onClick={() => openRegenerateRoundModal(targetRoundForRegen)}
+                  title={`重新生成第 ${targetRoundForRegen} 轮`}
+                  className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                  style={{ color: "var(--org-fg)" }}
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+              </>
             )}
 
             {isChapterScoped && (
-              <button
-                type="button"
-                disabled={!chapterDetail}
-                onClick={openNewRoundModal}
-                title={
-                  chapterQuizJob?.status === "running"
-                    ? `生成中 (${chapterQuizJob.doneCount}/${chapterQuizJob.totalCount})`
-                    : "新生成一轮题目"
-                }
-                className="w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer transition-opacity disabled:opacity-50 shadow-sm"
-                style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-              >
-                {chapterQuizJob?.status === "running" ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Sparkles className="w-4 h-4" />
-                )}
-              </button>
+              <>
+                <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+                <button
+                  type="button"
+                  disabled={!chapterDetail}
+                  onClick={openNewRoundModal}
+                  title={
+                    chapterQuizJob?.status === "running"
+                      ? `生成中 (${chapterQuizJob.doneCount}/${chapterQuizJob.totalCount})`
+                      : "新生成一轮题目"
+                  }
+                  className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                  style={{ color: "var(--org-accent)" }}
+                >
+                  {chapterQuizJob?.status === "running" ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                </button>
+              </>
             )}
           </div>
         </div>
-
-        {/* Chapter-Scoped Round Switcher Strip */}
-        {isChapterScoped && chapterRoundCounts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setRoundFilter("__all__")}
-              className="px-2.5 py-1 rounded-lg border font-medium cursor-pointer transition-colors"
-              style={{
-                background:
-                  roundFilter === "__all__" ? "var(--org-accent-soft)" : "var(--org-surface)",
-                borderColor:
-                  roundFilter === "__all__" ? "var(--org-accent)" : "var(--org-border)",
-                color: roundFilter === "__all__" ? "var(--org-accent)" : "var(--org-muted)",
-              }}
-            >
-              全部轮次 ({scopedQuestions.length})
-            </button>
-            {chapterRoundCounts.map(({ round, count }) => {
-              const active = roundFilter === String(round);
-              return (
-                <button
-                  key={round}
-                  type="button"
-                  onClick={() => setRoundFilter(String(round))}
-                  className="px-2.5 py-1 rounded-lg border font-medium cursor-pointer transition-colors"
-                  style={{
-                    background: active ? "var(--org-accent-soft)" : "var(--org-surface)",
-                    borderColor: active ? "var(--org-accent)" : "var(--org-border)",
-                    color: active ? "var(--org-accent)" : "var(--org-fg)",
-                  }}
-                >
-                  第 {round} 轮 ({count})
-                </button>
-              );
-            })}
-          </div>
-        )}
 
         {/* Multi-dimensional Filter Strip (or Search + Expand/Collapse in Course-Chapter view) */}
         {!isChapterScoped && globalViewMode === "by-chapter" ? (
@@ -1505,61 +1597,436 @@ export function ProblemsView({
             </>
           )}
 
-          {!isChapterScoped && (
-            <select
-              value={roundFilter}
-              onChange={(e) => setRoundFilter(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
-              style={{ background: "var(--org-surface)" }}
-            >
-              <option value="__all__">全部轮次</option>
-              {availableRounds.map((rn) => (
-                <option key={rn} value={String(rn)}>
-                  第 {rn} 轮
-                </option>
-              ))}
-            </select>
-          )}
+          {/* Inline Rounds Dropdown (全部 + divider + 第1轮, 第2轮...) */}
+          <div ref={toolbarMenuRef} className="flex flex-wrap items-center gap-2">
+            {(isChapterScoped ? chapterRoundCounts.length > 0 : availableRounds.length > 0) && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu((m) => (m === "round" ? null : "round"));
+                    setFilterSubmenu(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                  style={{
+                    background:
+                      roundFilter !== "__all__" ? "var(--org-accent-soft)" : "var(--org-surface)",
+                    borderColor:
+                      roundFilter !== "__all__" ? "var(--org-accent)" : "var(--org-border)",
+                    color: roundFilter !== "__all__" ? "var(--org-accent)" : "var(--org-fg)",
+                  }}
+                >
+                  <span>
+                    {roundFilter === "__all__" ? "轮次" : `第 ${roundFilter} 轮`}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                </button>
+                {openMenu === "round" && (
+                  <div
+                    className="absolute left-0 top-full mt-1.5 min-w-[144px] rounded-xl border shadow-xl p-1 z-40 text-xs"
+                    style={{ background: "var(--org-surface)", borderColor: "var(--org-border)" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRoundFilter("__all__");
+                        setOpenMenu(null);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                      style={{
+                        color:
+                          roundFilter === "__all__" ? "var(--org-accent)" : "var(--org-fg)",
+                        fontWeight: roundFilter === "__all__" ? 600 : 400,
+                      }}
+                    >
+                      <span>
+                        全部{isChapterScoped ? ` (${scopedQuestions.length})` : ""}
+                      </span>
+                      {roundFilter === "__all__" && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                    <div
+                      className="my-1 border-t"
+                      style={{ borderColor: "var(--org-border)" }}
+                    />
+                    {(isChapterScoped
+                      ? chapterRoundCounts
+                      : availableRounds.map((rn) => ({ round: rn, count: null as number | null }))
+                    ).map(({ round, count }) => {
+                      const active = roundFilter === String(round);
+                      return (
+                        <button
+                          key={round}
+                          type="button"
+                          onClick={() => {
+                            setRoundFilter(String(round));
+                            setOpenMenu(null);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                          style={{
+                            color: active ? "var(--org-accent)" : "var(--org-fg)",
+                            fontWeight: active ? 600 : 400,
+                          }}
+                        >
+                          <span>
+                            第 {round} 轮{count !== null ? ` (${count})` : ""}
+                          </span>
+                          {active && <Check className="w-3.5 h-3.5" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
-          <select
-            value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
-            style={{ background: "var(--org-surface)" }}
-          >
-            <option value="__all__">全部题型</option>
-            {ACTIVE_QUESTION_TYPES.map((k) => (
-              <option key={k} value={k}>
-                {TYPE_LABELS[k]}
-              </option>
-            ))}
-          </select>
+            {/* Cascading Filter Dropdown: 筛选 -> (题型 | 难度 | 状态) -> right submenu */}
+            {(() => {
+              const activeFilterCount =
+                (typeFilter !== "__all__" ? 1 : 0) +
+                (diffFilter !== "__all__" ? 1 : 0) +
+                (statusFilter !== "__all__" ? 1 : 0);
+              return (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu((m) => {
+                        const next = m === "filter" ? null : "filter";
+                        if (!next) setFilterSubmenu(null);
+                        return next;
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                    style={{
+                      background:
+                        activeFilterCount > 0 ? "var(--org-accent-soft)" : "var(--org-surface)",
+                      borderColor:
+                        activeFilterCount > 0 ? "var(--org-accent)" : "var(--org-border)",
+                      color: activeFilterCount > 0 ? "var(--org-accent)" : "var(--org-fg)",
+                    }}
+                  >
+                    <Filter className="w-3.5 h-3.5 opacity-75" />
+                    <span>筛选{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}</span>
+                    <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                  </button>
 
-          <select
-            value={diffFilter}
-            onChange={(e) => setDiffFilter(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
-            style={{ background: "var(--org-surface)" }}
-          >
-            <option value="__all__">全部难度</option>
-            {(Object.keys(DIFF_LABELS) as QuestionDifficulty[]).map((k) => (
-              <option key={k} value={k}>
-                {DIFF_LABELS[k]}
-              </option>
-            ))}
-          </select>
+                  {openMenu === "filter" && (
+                    <div
+                      className="absolute left-0 top-full mt-1.5 min-w-[132px] rounded-xl border shadow-xl p-1 z-40 text-xs"
+                      style={{
+                        background: "var(--org-surface)",
+                        borderColor: "var(--org-border)",
+                      }}
+                    >
+                      {(
+                        [
+                          {
+                            id: "type" as const,
+                            label: "题型",
+                            activeVal:
+                              typeFilter !== "__all__"
+                                ? TYPE_LABELS[typeFilter as QuestionType] ?? typeFilter
+                                : null,
+                          },
+                          {
+                            id: "difficulty" as const,
+                            label: "难度",
+                            activeVal:
+                              diffFilter !== "__all__"
+                                ? DIFF_LABELS[diffFilter as QuestionDifficulty] ?? diffFilter
+                                : null,
+                          },
+                          {
+                            id: "status" as const,
+                            label: "状态",
+                            activeVal:
+                              statusFilter !== "__all__"
+                                ? STATUS_LABELS[statusFilter as "todo" | "mastered" | "wrong"]
+                                : null,
+                          },
+                        ]
+                      ).map((cat) => {
+                        const isOpenSub = filterSubmenu === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() =>
+                              setFilterSubmenu((cur) => (cur === cat.id ? null : cat.id))
+                            }
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                            style={{
+                              background: isOpenSub ? "var(--org-hover)" : "transparent",
+                              color: cat.activeVal ? "var(--org-accent)" : "var(--org-fg)",
+                              fontWeight: cat.activeVal ? 600 : 400,
+                            }}
+                          >
+                            <span>{cat.label}</span>
+                            <span className="inline-flex items-center gap-1">
+                              {cat.activeVal && (
+                                <span className="text-[10px] opacity-85">{cat.activeVal}</span>
+                              )}
+                              <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+                            </span>
+                          </button>
+                        );
+                      })}
 
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border outline-none cursor-pointer"
-            style={{ background: "var(--org-surface)" }}
-          >
-            <option value="__all__">全部状态</option>
-            <option value="todo">未做</option>
-            <option value="mastered">已掌握</option>
-            <option value="wrong">错题</option>
-          </select>
+                      {activeFilterCount > 0 && (
+                        <>
+                          <div
+                            className="my-1 border-t"
+                            style={{ borderColor: "var(--org-border)" }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTypeFilter("__all__");
+                              setDiffFilter("__all__");
+                              setStatusFilter("__all__");
+                              setFilterSubmenu(null);
+                              setOpenMenu(null);
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                            style={{ color: "var(--org-muted)" }}
+                          >
+                            重置筛选
+                          </button>
+                        </>
+                      )}
+
+                      {/* Second-level submenu positioned to the right */}
+                      {filterSubmenu && (
+                        <div
+                          className="absolute left-full top-0 ml-1.5 min-w-[136px] max-h-[280px] overflow-y-auto rounded-xl border shadow-xl p-1 z-50 text-xs"
+                          style={{
+                            background: "var(--org-surface)",
+                            borderColor: "var(--org-border)",
+                          }}
+                        >
+                          {filterSubmenu === "type" && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTypeFilter("__all__");
+                                  setFilterSubmenu(null);
+                                  setOpenMenu(null);
+                                }}
+                                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                                style={{
+                                  color:
+                                    typeFilter === "__all__"
+                                      ? "var(--org-accent)"
+                                      : "var(--org-fg)",
+                                  fontWeight: typeFilter === "__all__" ? 600 : 400,
+                                }}
+                              >
+                                <span>不限</span>
+                                {typeFilter === "__all__" && <Check className="w-3.5 h-3.5" />}
+                              </button>
+                              <div
+                                className="my-1 border-t"
+                                style={{ borderColor: "var(--org-border)" }}
+                              />
+                              {ACTIVE_QUESTION_TYPES.map((k) => {
+                                const active = typeFilter === k;
+                                return (
+                                  <button
+                                    key={k}
+                                    type="button"
+                                    onClick={() => {
+                                      setTypeFilter(k);
+                                      setFilterSubmenu(null);
+                                      setOpenMenu(null);
+                                    }}
+                                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                                    style={{
+                                      color: active ? "var(--org-accent)" : "var(--org-fg)",
+                                      fontWeight: active ? 600 : 400,
+                                    }}
+                                  >
+                                    <span>{TYPE_LABELS[k]}</span>
+                                    {active && <Check className="w-3.5 h-3.5" />}
+                                  </button>
+                                );
+                              })}
+                            </>
+                          )}
+
+                          {filterSubmenu === "difficulty" && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDiffFilter("__all__");
+                                  setFilterSubmenu(null);
+                                  setOpenMenu(null);
+                                }}
+                                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                                style={{
+                                  color:
+                                    diffFilter === "__all__"
+                                      ? "var(--org-accent)"
+                                      : "var(--org-fg)",
+                                  fontWeight: diffFilter === "__all__" ? 600 : 400,
+                                }}
+                              >
+                                <span>不限</span>
+                                {diffFilter === "__all__" && <Check className="w-3.5 h-3.5" />}
+                              </button>
+                              <div
+                                className="my-1 border-t"
+                                style={{ borderColor: "var(--org-border)" }}
+                              />
+                              {(Object.keys(DIFF_LABELS) as QuestionDifficulty[]).map((k) => {
+                                const active = diffFilter === k;
+                                return (
+                                  <button
+                                    key={k}
+                                    type="button"
+                                    onClick={() => {
+                                      setDiffFilter(k);
+                                      setFilterSubmenu(null);
+                                      setOpenMenu(null);
+                                    }}
+                                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                                    style={{
+                                      color: active ? "var(--org-accent)" : "var(--org-fg)",
+                                      fontWeight: active ? 600 : 400,
+                                    }}
+                                  >
+                                    <span>{DIFF_LABELS[k]}</span>
+                                    {active && <Check className="w-3.5 h-3.5" />}
+                                  </button>
+                                );
+                              })}
+                            </>
+                          )}
+
+                          {filterSubmenu === "status" && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStatusFilter("__all__");
+                                  setFilterSubmenu(null);
+                                  setOpenMenu(null);
+                                }}
+                                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                                style={{
+                                  color:
+                                    statusFilter === "__all__"
+                                      ? "var(--org-accent)"
+                                      : "var(--org-fg)",
+                                  fontWeight: statusFilter === "__all__" ? 600 : 400,
+                                }}
+                              >
+                                <span>不限</span>
+                                {statusFilter === "__all__" && <Check className="w-3.5 h-3.5" />}
+                              </button>
+                              <div
+                                className="my-1 border-t"
+                                style={{ borderColor: "var(--org-border)" }}
+                              />
+                              {(["todo", "wrong", "mastered"] as const).map((k) => {
+                                const active = statusFilter === k;
+                                return (
+                                  <button
+                                    key={k}
+                                    type="button"
+                                    onClick={() => {
+                                      setStatusFilter(k);
+                                      setFilterSubmenu(null);
+                                      setOpenMenu(null);
+                                    }}
+                                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                                    style={{
+                                      color: active ? "var(--org-accent)" : "var(--org-fg)",
+                                      fontWeight: active ? 600 : 400,
+                                    }}
+                                  >
+                                    <span>{STATUS_LABELS[k]}</span>
+                                    {active && <Check className="w-3.5 h-3.5" />}
+                                  </button>
+                                );
+                              })}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Sort Dropdown: 默认 | 按难度 | 按题型 | 按完成度 */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu((m) => (m === "sort" ? null : "sort"));
+                  setFilterSubmenu(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors"
+                style={{
+                  background:
+                    sortBy !== "default" ? "var(--org-accent-soft)" : "var(--org-surface)",
+                  borderColor:
+                    sortBy !== "default" ? "var(--org-accent)" : "var(--org-border)",
+                  color: sortBy !== "default" ? "var(--org-accent)" : "var(--org-fg)",
+                }}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5 opacity-75" />
+                <span>
+                  {sortBy === "default"
+                    ? "排序"
+                    : sortBy === "difficulty"
+                    ? "按难度"
+                    : sortBy === "type"
+                    ? "按题型"
+                    : "按完成度"}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+              </button>
+              {openMenu === "sort" && (
+                <div
+                  className="absolute left-0 top-full mt-1.5 min-w-[144px] rounded-xl border shadow-xl p-1 z-40 text-xs"
+                  style={{ background: "var(--org-surface)", borderColor: "var(--org-border)" }}
+                >
+                  {(
+                    [
+                      { id: "default" as const, label: "默认排序" },
+                      { id: "difficulty" as const, label: "按难度排序" },
+                      { id: "type" as const, label: "按题型排序" },
+                      { id: "status" as const, label: "按完成度（未做/错题/掌握）" },
+                    ]
+                  ).map((opt) => {
+                    const active = sortBy === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setSortBy(opt.id);
+                          setOpenMenu(null);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer hover:bg-[var(--org-hover)] text-left"
+                        style={{
+                          color: active ? "var(--org-accent)" : "var(--org-fg)",
+                          fontWeight: active ? 600 : 400,
+                        }}
+                      >
+                        <span className="whitespace-nowrap">{opt.label}</span>
+                        {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
 
           <button
             type="button"
@@ -1668,7 +2135,7 @@ export function ProblemsView({
                       >
                         {entry.totalMastered > 0 && (
                           <span style={{ color: "var(--org-accent)" }}>
-                            已掌握 {entry.totalMastered}
+                            掌握 {entry.totalMastered}
                           </span>
                         )}
                         {entry.totalWrong > 0 && (
@@ -1816,68 +2283,107 @@ export function ProblemsView({
         </div>
       ) : (
         <div ref={workspaceRowRef} className="flex-1 min-h-0 flex overflow-hidden">
-          {/* LEFT MASTER LIST: Resizable (220px–520px) + Selection Toolbar + 1-line rows */}
+          {/* LEFT MASTER LIST: Resizable (220px–520px) + Collapsible + Selection Toolbar + 1-line rows */}
           <div
             ref={masterListRef}
-            style={{ width: listWidth, minWidth: 220, maxWidth: 520, background: "var(--org-bg)" }}
-            className="shrink-0 flex flex-col min-h-0 overflow-hidden"
+            style={{
+              width: listCollapsed ? 40 : listWidth,
+              minWidth: listCollapsed ? 40 : 220,
+              maxWidth: listCollapsed ? 40 : 520,
+              background: "var(--org-bg)",
+            }}
+            className="shrink-0 flex flex-col min-h-0 overflow-hidden transition-[width,min-width] duration-200 ease-out"
           >
+            {listCollapsed ? (
+              <div
+                className="h-full flex flex-col items-center py-2 border-r"
+                style={{ background: "var(--org-surface-subtle)", borderColor: "var(--org-border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={toggleListCollapsed}
+                  title="展开题目列表"
+                  className="org-icon-btn w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer"
+                  style={{ color: "var(--org-fg)" }}
+                >
+                  <PanelLeftOpen className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
+              <>
             {/* Smart Select-All / Deselect-All & Batch Action Strip */}
             <div
-              className="px-3 py-2 border-b flex items-center justify-between gap-2 text-xs shrink-0 select-none"
+              className="h-10 px-3 border-b flex items-center justify-between gap-2 text-xs shrink-0 select-none overflow-hidden"
               style={{ background: "var(--org-surface-subtle)" }}
             >
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={handleToggleSelectAllOrNone}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer transition-colors hover:border-[var(--org-accent)]"
+                  title={hasAnySelected ? "全不选" : "全选"}
+                  className="inline-flex items-center gap-1.5 px-1 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--org-hover)] whitespace-nowrap shrink-0"
                   style={{
-                    background: hasAnySelected ? "var(--org-accent-soft)" : "var(--org-surface)",
-                    borderColor: hasAnySelected ? "var(--org-accent-ring)" : "var(--org-border)",
                     color: hasAnySelected ? "var(--org-accent)" : "var(--org-fg)",
                   }}
                 >
                   {hasAnySelected ? (
-                    <CheckSquare className="w-3.5 h-3.5" />
+                    <CheckSquare className="w-3.5 h-3.5 shrink-0" />
                   ) : (
-                    <Square className="w-3.5 h-3.5" />
+                    <Square className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span>{hasAnySelected ? "全不选" : "全选"}</span>
+                  {showSelectAllLabel && (
+                    <span className="whitespace-nowrap">
+                      {hasAnySelected ? "全不选" : "全选"}
+                    </span>
+                  )}
                 </button>
 
-                {hasAnySelected && (
-                  <span className="font-mono text-[11px]" style={{ color: "var(--org-accent)" }}>
+                {hasAnySelected && showSelectAllLabel && (
+                  <span
+                    className="font-mono text-[11px] whitespace-nowrap shrink-0"
+                    style={{ color: "var(--org-accent)" }}
+                  >
                     已选 {selectedIds.size}
                   </span>
                 )}
               </div>
 
-              {hasAnySelected && (
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={exporting}
-                    onClick={() => handleExport("selected")}
-                    title={`导出已勾选的 ${selectedIds.size} 道题目`}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer hover:border-[var(--org-accent)]"
-                    style={{ background: "var(--org-surface)", color: "var(--org-accent)" }}
-                  >
-                    <Download className="w-3 h-3" />
-                    导出
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDeleteSelected}
-                    title={`删除已勾选的 ${selectedIds.size} 道题目`}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-red-300 text-red-600 text-[11px] font-medium cursor-pointer hover:bg-red-50/70"
-                    style={{ background: "var(--org-surface)" }}
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    删除
-                  </button>
-                </div>
-              )}
+              <div className="flex items-center gap-1">
+                {hasAnySelected && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={exporting}
+                      onClick={() => handleExport("selected")}
+                      title={`导出已勾选的 ${selectedIds.size} 道题目`}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer hover:border-[var(--org-accent)]"
+                      style={{ background: "var(--org-surface)", color: "var(--org-accent)" }}
+                    >
+                      <Download className="w-3 h-3" />
+                      导出
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDeleteSelected}
+                      title={`删除已勾选的 ${selectedIds.size} 道题目`}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-red-300 text-red-600 text-[11px] font-medium cursor-pointer hover:bg-red-50/70"
+                      style={{ background: "var(--org-surface)" }}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      删除
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleListCollapsed}
+                  title="收起题目列表"
+                  className="org-icon-btn w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer"
+                  style={{ color: "var(--org-muted)" }}
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto divide-y">
@@ -1964,7 +2470,7 @@ export function ProblemsView({
                           q.status === "mastered"
                             ? "var(--org-accent)"
                             : q.status === "wrong"
-                            ? "#EF4444"
+                            ? "#DC2626"
                             : "var(--org-border-strong)",
                       }}
                     />
@@ -1984,9 +2490,12 @@ export function ProblemsView({
                 );
               })}
             </div>
+              </>
+            )}
           </div>
 
           {/* Drag Resize Handle between Question List and Detail Workspace */}
+          {!listCollapsed && (
           <div
             onPointerDown={startResizeMasterList}
             title="拖动调整题目列表宽度"
@@ -2000,6 +2509,7 @@ export function ProblemsView({
               />
             </div>
           </div>
+          )}
 
           {/* RIGHT DETAIL WORKSPACE (Stem Column + Optional Composable Side Column) */}
           <div
@@ -2088,29 +2598,7 @@ export function ProblemsView({
                           )}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRegenOpen((v) => !v);
-                              setEditingQuestion(false);
-                            }}
-                            disabled={regeneratingId === selectedQuestion.id}
-                            title="重新生成"
-                            className="p-2 rounded-xl border cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
-                            style={{
-                              background: regenOpen
-                                ? "var(--org-accent-soft)"
-                                : "var(--org-surface)",
-                              color: regenOpen ? "var(--org-accent)" : "var(--org-fg)",
-                            }}
-                          >
-                            {regeneratingId === selectedQuestion.id ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <Sparkles className="w-4 h-4" />
-                            )}
-                          </button>
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() =>
@@ -2119,27 +2607,27 @@ export function ProblemsView({
                                 : handleStartEditQuestion()
                             }
                             title="编辑"
-                            className="p-2 rounded-xl border cursor-pointer hover:border-[var(--org-accent)]"
+                            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
                             style={{
-                              background: editingQuestion
-                                ? "var(--org-accent-soft)"
-                                : "var(--org-surface)",
+                              background: editingQuestion ? "var(--org-accent-soft)" : undefined,
                               color: editingQuestion ? "var(--org-accent)" : "var(--org-fg)",
                             }}
                           >
                             <Pencil className="w-4 h-4" />
                           </button>
+                          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
                           <button
                             type="button"
                             onClick={() =>
                               handleExport("single", { question_id: selectedQuestion.id })
                             }
                             title="导出"
-                            className="p-2 rounded-xl border cursor-pointer hover:border-[var(--org-accent)]"
-                            style={{ background: "var(--org-surface)" }}
+                            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                            style={{ color: "var(--org-fg)" }}
                           >
                             <Download className="w-4 h-4" />
                           </button>
+                          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
                           <button
                             type="button"
                             onClick={() =>
@@ -2148,17 +2636,11 @@ export function ProblemsView({
                               })
                             }
                             title={selectedQuestion.flagged ? "取消标记" : "标记"}
-                            className="p-2 rounded-xl border cursor-pointer"
+                            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
                             style={{
-                              background: selectedQuestion.flagged
-                                ? "var(--org-accent-soft)"
-                                : "var(--org-surface)",
-                              borderColor: selectedQuestion.flagged
-                                ? "var(--org-accent)"
-                                : "var(--org-border)",
                               color: selectedQuestion.flagged
                                 ? "var(--org-accent)"
-                                : "var(--org-muted)",
+                                : "var(--org-fg)",
                             }}
                           >
                             <Bookmark
@@ -2166,23 +2648,46 @@ export function ProblemsView({
                               fill={selectedQuestion.flagged ? "currentColor" : "none"}
                             />
                           </button>
+                          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
                           <button
                             type="button"
                             onClick={() => handleOpen("question", selectedQuestion.id)}
                             title="打开目录"
-                            className="p-2 rounded-xl border cursor-pointer hover:border-[var(--org-accent)]"
-                            style={{ background: "var(--org-surface)" }}
+                            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                            style={{ color: "var(--org-fg)" }}
                           >
                             <FolderOpen className="w-4 h-4" />
                           </button>
+                          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
                           <button
                             type="button"
                             onClick={() => handleDeleteOne(selectedQuestion)}
                             title="删除"
-                            className="p-2 rounded-xl border cursor-pointer hover:border-red-300 hover:text-red-600"
-                            style={{ background: "var(--org-surface)" }}
+                            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                            style={{ color: "var(--org-fg)" }}
                           >
                             <Trash2 className="w-4 h-4" />
+                          </button>
+                          <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRegenOpen((v) => !v);
+                              setEditingQuestion(false);
+                            }}
+                            disabled={regeneratingId === selectedQuestion.id}
+                            title="重新生成"
+                            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                            style={{
+                              background: regenOpen ? "var(--org-accent-soft)" : undefined,
+                              color: "var(--org-accent)",
+                            }}
+                          >
+                            {regeneratingId === selectedQuestion.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-4 h-4" />
+                            )}
                           </button>
                         </div>
                       </div>
@@ -2245,25 +2750,34 @@ export function ProblemsView({
                             className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border outline-none focus:border-[var(--org-accent)]"
                             style={{ background: "var(--org-surface)" }}
                           />
-                          <button
-                            type="button"
-                            disabled={regeneratingId === selectedQuestion.id}
-                            onClick={handleRegenerateCurrent}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium cursor-pointer disabled:opacity-60"
-                            style={{
-                              background: "var(--org-accent)",
-                              color: "var(--org-accent-fg)",
-                            }}
-                          >
-                            {regeneratingId === selectedQuestion.id ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
+                          {regeneratingId === selectedQuestion.id ? (
+                            <button
+                              type="button"
+                              onClick={() => regenAbortRef.current?.abort()}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border font-medium cursor-pointer transition-opacity hover:opacity-85"
+                              style={{
+                                background: "var(--org-accent-soft)",
+                                borderColor: "var(--org-accent-ring)",
+                                color: "var(--org-accent)",
+                              }}
+                            >
+                              <Square className="w-3.5 h-3.5 fill-current" />
+                              取消生成
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handleRegenerateCurrent}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
+                              style={{
+                                background: "var(--org-accent)",
+                                color: "var(--org-accent-fg)",
+                              }}
+                            >
                               <Sparkles className="w-3.5 h-3.5" />
-                            )}
-                            {regeneratingId === selectedQuestion.id
-                              ? "重生成审校中..."
-                              : "重新生成"}
-                          </button>
+                              重新生成
+                            </button>
+                          )}
                         </div>
                       </div>
                     )}
@@ -2426,29 +2940,6 @@ export function ProblemsView({
                           </span>
                         ))}
                       </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {(["todo", "mastered", "wrong"] as const).map((st) => {
-                          const active = selectedQuestion.status === st;
-                          return (
-                            <button
-                              key={st}
-                              type="button"
-                              onClick={() => updateQuestion(selectedQuestion.id, { status: st })}
-                              className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer transition-colors"
-                              style={{
-                                background: active
-                                  ? "var(--org-accent-soft)"
-                                  : "var(--org-surface)",
-                                borderColor: active ? "var(--org-accent)" : "var(--org-border)",
-                                color: active ? "var(--org-accent)" : "var(--org-muted)",
-                              }}
-                            >
-                              {STATUS_LABELS[st]}
-                            </button>
-                          );
-                        })}
-                      </div>
                     </div>
                   </div>
 
@@ -2458,14 +2949,54 @@ export function ProblemsView({
                     style={{ background: "var(--org-surface)" }}
                   >
                     <div
-                      className="min-h-[44px] px-3.5 py-2 border-b text-sm font-semibold flex items-center gap-2"
+                      className="min-h-[44px] px-3.5 py-2 border-b text-sm font-semibold flex items-center justify-between gap-2"
                       style={{ background: "var(--org-surface-subtle)" }}
                     >
-                      <FileText
-                        className="w-4 h-4 shrink-0"
-                        style={{ color: "var(--org-accent)" }}
-                      />
-                      <span>题干</span>
+                      <div className="flex items-center gap-2">
+                        <FileText
+                          className="w-4 h-4 shrink-0"
+                          style={{ color: "var(--org-accent)" }}
+                        />
+                        <span>题干</span>
+                      </div>
+
+                      {/* Fused minimalist status selector: 未做 | 掌握 | 错题 */}
+                      <div className="flex items-center gap-1 text-xs font-normal shrink-0">
+                        {(["todo", "mastered", "wrong"] as const).map((st, idx) => {
+                          const active = selectedQuestion.status === st;
+                          const isWrongActive = active && st === "wrong";
+                          return (
+                            <span key={st} className="inline-flex items-center gap-1">
+                              {idx > 0 && (
+                                <span
+                                  className="h-3 w-px shrink-0"
+                                  style={{ background: "var(--org-border)" }}
+                                />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => updateQuestion(selectedQuestion.id, { status: st })}
+                                className="px-2 py-0.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                                style={{
+                                  background: isWrongActive
+                                    ? "#DC2626"
+                                    : active
+                                    ? "var(--org-accent-soft)"
+                                    : "transparent",
+                                  color: isWrongActive
+                                    ? "#FFFFFF"
+                                    : active
+                                    ? "var(--org-accent)"
+                                    : "var(--org-muted)",
+                                  fontWeight: active ? 600 : 400,
+                                }}
+                              >
+                                {STATUS_LABELS[st]}
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
                     </div>
                     <div className="px-5 py-4 min-w-0 overflow-x-auto">
                       <MarkdownRenderer content={stemBlock?.content ?? "_无题干内容_"} />

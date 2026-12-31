@@ -226,6 +226,8 @@ class SettingsResponse(BaseModel):
     provider_status: list[ProviderRuntimeStatus]
     vec_available: bool
     mineru_available: bool = False
+    legacy_data_dir: str | None = None
+    requires_restart: bool = False
 
 
 class SettingsPatchRequest(BaseModel):

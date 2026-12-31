@@ -420,23 +420,24 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
               {kbDocs.length}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={handleOpenKBRoot}
               title="打开知识库目录"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <FolderOpen className="w-4 h-4" />
             </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handleRefreshKB}
               disabled={refreshingKB}
               title="刷新同步本地目录"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
             >
               <RefreshCw className={`w-4 h-4 ${refreshingKB ? "animate-spin" : ""}`} />
             </button>
@@ -920,6 +921,9 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
                             <span>{doc.chunk_count} chunks</span>
                             <span>·</span>
                             <span className="font-mono">{doc.embedding_model || "fts-only"}</span>
+                            {doc.status === "stale" && (
+                              <span style={{ color: "#B45309" }}>更新失败 · 已暂停检索</span>
+                            )}
                             {doc.chunk_count === 0 && (
                               <span
                                 className="px-1.5 py-0.5 rounded text-[10px] font-medium"
@@ -1016,6 +1020,8 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
                 <div style={{ color: "var(--org-muted)" }}>
                   {visibleDocs.length === 0 ? "当前分类下暂无资料" : "点击左侧资料查看目录树"}
                 </div>
+              ) : selectedDoc.status === "stale" ? (
+                <div style={{ color: "#B45309" }}>原文件已变更，解析失败。请修复文件后刷新。</div>
               ) : selectedDoc.chunk_count === 0 ? (
                 <div style={{ color: "#B45309" }}>
                   该文件未提取到可检索文字（常见于纯扫描版 PDF，文件内无嵌入文本层），请先 OCR 后重新上传。

@@ -11,8 +11,10 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCw,
   Save,
   Sparkles,
+  Square,
   Terminal as TerminalIcon,
   Trash2,
   X,
@@ -75,7 +77,16 @@ interface FlashRect {
  * Locate an exact quoted passage inside a rendered block element without mutating React's DOM.
  * Supports multi-node inline formatting and KaTeX spans via whitespace-normalized fallback.
  */
-function findQuoteRangeInElement(rootEl: HTMLElement, quoteText: string): Range | null {
+function occurrenceIndex(text: string, quote: string, occurrence?: number): number {
+  let pos = text.indexOf(quote);
+  if (occurrence == null) return text.indexOf(quote, pos + 1) < 0 ? pos : -1;
+  for (let n = 0; n < occurrence && pos >= 0; n++) pos = text.indexOf(quote, pos + quote.length);
+  return pos;
+}
+
+function findQuoteRangeInElement(
+  rootEl: HTMLElement, quoteText: string, occurrence?: number
+): Range | null {
   const trimmed = quoteText.trim();
   if (!trimmed) return null;
 
@@ -130,7 +141,7 @@ function findQuoteRangeInElement(rootEl: HTMLElement, quoteText: string): Range 
 
   // 1. Exact raw substring match
   const rawText = rawChars.join("");
-  const rawIdx = rawText.indexOf(trimmed);
+  const rawIdx = occurrenceIndex(rawText, trimmed, occurrence);
   if (rawIdx >= 0) {
     return buildRange(rawMap, rawIdx, rawIdx + trimmed.length);
   }
@@ -140,23 +151,25 @@ function findQuoteRangeInElement(rootEl: HTMLElement, quoteText: string): Range 
   const compactQuote = trimmed.replace(/\s+/g, "");
   if (!compactQuote) return null;
 
-  const compactIdx = compactText.indexOf(compactQuote);
+  const compactIdx = occurrenceIndex(compactText, compactQuote, occurrence);
   if (compactIdx >= 0) {
     return buildRange(compactMap, compactIdx, compactIdx + compactQuote.length);
   }
+
+  if (compactText.includes(compactQuote)) return null;
 
   // 3. Head + tail anchor match (handles inline formula text variations in the middle)
   if (compactQuote.length >= 16) {
     const headLen = Math.min(20, Math.floor(compactQuote.length / 2));
     const tailLen = Math.min(14, Math.floor(compactQuote.length / 3));
-    const headIdx = compactText.indexOf(compactQuote.slice(0, headLen));
+    const headIdx = occurrenceIndex(compactText, compactQuote.slice(0, headLen));
     if (headIdx >= 0) {
       const tailSearchFrom = headIdx + headLen;
       const tailIdx = compactText.indexOf(compactQuote.slice(-tailLen), tailSearchFrom);
       if (tailIdx >= 0 && tailIdx + tailLen - headIdx <= compactQuote.length * 2.5) {
         return buildRange(compactMap, headIdx, tailIdx + tailLen);
       }
-      return buildRange(compactMap, headIdx, Math.min(compactMap.length, headIdx + headLen));
+      return null;
     }
   }
 
@@ -171,8 +184,7 @@ function findQuoteRangeInElement(rootEl: HTMLElement, quoteText: string): Range 
     let firstLen = 0;
     let lastEnd = -1;
     for (const seg of proseSegments) {
-      const searchFrom = firstHit >= 0 ? firstHit : 0;
-      const idx = compactText.indexOf(seg, searchFrom);
+      const idx = firstHit < 0 ? occurrenceIndex(compactText, seg) : compactText.indexOf(seg, lastEnd);
       if (idx < 0) continue;
       if (firstHit < 0) {
         firstHit = idx;
@@ -187,47 +199,127 @@ function findQuoteRangeInElement(rootEl: HTMLElement, quoteText: string): Range 
     }
   }
 
-  // 5. Short prefix fallback
-  const prefixLen = Math.min(14, compactQuote.length);
-  if (prefixLen >= 4) {
-    const prefixIdx = compactText.indexOf(compactQuote.slice(0, prefixLen));
-    if (prefixIdx >= 0) {
-      return buildRange(compactMap, prefixIdx, prefixIdx + prefixLen);
+  return null;
+}
+
+function collectQuoteRects(targetEl: HTMLElement, range: Range): FlashRect[] {
+  const blockRect = targetEl.getBoundingClientRect();
+  const rawRects: FlashRect[] = [];
+  const seenKatex = new Set<Element>();
+
+  const pushDomRect = (r: DOMRect, padX = 2, padY = 1) => {
+    if (r.width < 1 || r.height < 1) return;
+    rawRects.push({
+      left: r.left - blockRect.left - padX,
+      top: r.top - blockRect.top - padY,
+      width: r.width + padX * 2,
+      height: r.height + padY * 2,
+    });
+  };
+
+  const common = range.commonAncestorContainer;
+  const rootNode =
+    common.nodeType === Node.ELEMENT_NODE ? (common as Element) : common.parentElement ?? targetEl;
+
+  // If the entire range lies inside a single text node outside KaTeX, handle directly
+  if (
+    range.startContainer === range.endContainer &&
+    range.startContainer.nodeType === Node.TEXT_NODE
+  ) {
+    const katexHost = range.startContainer.parentElement?.closest(".katex-display, .katex");
+    if (katexHost) {
+      pushDomRect(katexHost.getBoundingClientRect(), 4, 2);
+    } else {
+      for (const r of Array.from(range.getClientRects())) pushDomRect(r);
     }
+    return mergeLineRects(rawRects);
   }
 
-  return null;
+  const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest(".katex-mathml, script, style, .org-quote-flash-layer, [data-block-header]")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (!node.nodeValue) return NodeFilter.FILTER_SKIP;
+      try {
+        return range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      } catch {
+        return NodeFilter.FILTER_SKIP;
+      }
+    },
+  });
+
+  let cur = walker.nextNode() as Text | null;
+  while (cur) {
+    const katexHost = cur.parentElement?.closest(".katex-display, .katex");
+    if (katexHost) {
+      if (!seenKatex.has(katexHost)) {
+        seenKatex.add(katexHost);
+        pushDomRect(katexHost.getBoundingClientRect(), 4, 2);
+      }
+    } else {
+      const sub = document.createRange();
+      const len = cur.nodeValue?.length ?? 0;
+      const startOff = cur === range.startContainer ? range.startOffset : 0;
+      const endOff = cur === range.endContainer ? range.endOffset : len;
+      if (endOff > startOff) {
+        try {
+          sub.setStart(cur, startOff);
+          sub.setEnd(cur, endOff);
+          for (const r of Array.from(sub.getClientRects())) pushDomRect(r);
+        } catch {
+          // Ignore invalid range edge
+        }
+      }
+    }
+    cur = walker.nextNode() as Text | null;
+  }
+
+  if (rawRects.length === 0) {
+    for (const r of Array.from(range.getClientRects())) pushDomRect(r);
+  }
+  return mergeLineRects(rawRects);
 }
 
 function mergeLineRects(rawRects: FlashRect[]): FlashRect[] {
   const valid = rawRects.filter((r) => r.width >= 1 && r.height >= 1);
   if (valid.length <= 1) return valid;
-  const sorted = [...valid].sort((a, b) =>
-    Math.abs(a.top - b.top) < 5 ? a.left - b.left : a.top - b.top
-  );
+  const sorted = [...valid].sort((a, b) => {
+    const aMid = a.top + a.height / 2;
+    const bMid = b.top + b.height / 2;
+    return Math.abs(aMid - bMid) < Math.min(a.height, b.height) * 0.6
+      ? a.left - b.left
+      : a.top - b.top;
+  });
   const merged: FlashRect[] = [];
   for (const r of sorted) {
     const prev = merged[merged.length - 1];
-    if (
-      prev &&
-      Math.abs(prev.top - r.top) < 6 &&
-      Math.abs(prev.height - r.height) < 10 &&
-      r.left <= prev.left + prev.width + 6
-    ) {
-      const right = Math.max(prev.left + prev.width, r.left + r.width);
-      const bottom = Math.max(prev.top + prev.height, r.top + r.height);
-      prev.left = Math.min(prev.left, r.left);
-      prev.top = Math.min(prev.top, r.top);
-      prev.width = right - prev.left;
-      prev.height = bottom - prev.top;
-    } else {
-      merged.push({ ...r });
+    if (prev) {
+      const overlap =
+        Math.min(prev.top + prev.height, r.top + r.height) - Math.max(prev.top, r.top);
+      const minH = Math.min(prev.height, r.height);
+      const sameVisualLine = overlap >= minH * 0.35;
+      const horizClose = r.left <= prev.left + prev.width + 14;
+      if (sameVisualLine && horizClose) {
+        const right = Math.max(prev.left + prev.width, r.left + r.width);
+        const bottom = Math.max(prev.top + prev.height, r.top + r.height);
+        prev.left = Math.min(prev.left, r.left);
+        prev.top = Math.min(prev.top, r.top);
+        prev.width = right - prev.left;
+        prev.height = bottom - prev.top;
+        continue;
+      }
     }
+    merged.push({ ...r });
   }
   return merged;
 }
 
 const EMPTY_IDEAS_LIST: IdeaAnnotation[] = [];
+
+const editModeByChapter = new Map<string, boolean>();
 
 export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
   const detail = useCourseStore((s) => s.chaptersById[chapterId] ?? null);
@@ -238,6 +330,8 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     (s) => s.questions.reduce((acc, q) => acc + (q.chapter_id === chapterId ? 1 : 0), 0)
   );
   const startChapterJob = useCourseStore((s) => s.startChapterJob);
+  const cancelChapterJob = useCourseStore((s) => s.cancelChapterJob);
+  const setChapterBlockRegening = useCourseStore((s) => s.setChapterBlockRegening);
   const loadChapter = useCourseStore((s) => s.loadChapter);
   const refreshChapterFromDisk = useCourseStore((s) => s.refreshChapterFromDisk);
   const refreshCourse = useCourseStore((s) => s.refreshCourse);
@@ -263,8 +357,18 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     return map;
   }, [courseIdeas, chapterId]);
 
-  // Edit mode toggle (hides all editing controls when false)
-  const [editMode, setEditMode] = useState(false);
+  // Edit mode toggle (hides all editing controls when false; persisted per chapter so regen stays in edit mode)
+  const [editMode, setEditModeState] = useState(() => editModeByChapter.get(chapterId) ?? false);
+  const setEditMode = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setEditModeState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        editModeByChapter.set(chapterId, resolved);
+        return resolved;
+      });
+    },
+    [chapterId]
+  );
   const [quizModalOpen, setQuizModalOpen] = useState(false);
   const [generateModalOpen, setGenerateModalOpen] = useState(false);
   const [refreshingDisk, setRefreshingDisk] = useState(false);
@@ -327,6 +431,18 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
   const [localStreamingBlocks, setLocalStreamingBlocks] = useState<ChapterBlock[] | null>(null);
   const [localStreamingBlockId, setLocalStreamingBlockId] = useState<string | null>(null);
 
+  // Guard against any local streaming/audit state leaking across chapterId switches
+  useEffect(() => {
+    setLocalStreamingBlocks(null);
+    setLocalStreamingBlockId(null);
+    setLocalAuditMsg(null);
+    setLocalGenError(null);
+    setRegenBlockId(null);
+    setRegenPromptFor(null);
+    setEditingBlockId(null);
+    setInsertSlotAfterOrd(null);
+  }, [chapterId]);
+
   const isBgChapterRunning = chapterJob?.status === "running";
   const generating = cliGenerating || isBgChapterRunning;
   const statusMsg = isBgChapterRunning ? chapterJob.statusMsg : null;
@@ -345,8 +461,11 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
 
   // Edit-mode block controls
   const [regenBlockId, setRegenBlockId] = useState<string | null>(null);
+  const regenAbortRef = useRef<AbortController | null>(null);
+  const insertAbortRef = useRef<AbortController | null>(null);
   const [regenPromptFor, setRegenPromptFor] = useState<string | null>(null);
   const [regenInstruction, setRegenInstruction] = useState("");
+  const [regenTargetType, setRegenTargetType] = useState<BlockType>("markdown");
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
   const [editBlockDraft, setEditBlockDraft] = useState<{
     short_title: string;
@@ -383,17 +502,21 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
   const hoverCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const quoteFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastHighlightedNonceRef = useRef<number>(0);
+  const settledChapterIdRef = useRef<string | null>(null);
+  const cancelPendingJumpRef = useRef<(() => void) | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [showStickyHeader, setShowStickyHeader] = useState(false);
   const blockRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [quoteFlashOverlay, setQuoteFlashOverlay] = useState<{
     blockId: string;
     rects: FlashRect[];
     nonce: number;
   } | null>(null);
+  const [crossChapterLanding, setCrossChapterLanding] = useState(false);
 
   useEffect(() => {
     setLoadError(null);
-    setEditMode(false);
     setEditingBlockId(null);
     setInsertSlotAfterOrd(null);
     loadChapter(chapterId).catch((err) => setLoadError(String(err)));
@@ -407,6 +530,24 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     window.addEventListener("mousedown", onMouseDown);
     return () => window.removeEventListener("mousedown", onMouseDown);
   }, []);
+
+  // Show compact sticky top bar once the main chapter header scrolls out of view
+  useEffect(() => {
+    const root = scrollContainerRef.current;
+    const headerEl = headerRef.current;
+    if (!root || !headerEl) {
+      setShowStickyHeader(false);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        setShowStickyHeader(!entry.isIntersecting);
+      },
+      { root, threshold: 0 }
+    );
+    observer.observe(headerEl);
+    return () => observer.disconnect();
+  }, [chapterId, detail?.id]);
 
   const blocksToRender = streamingBlocks ?? detail?.blocks ?? [];
 
@@ -461,16 +602,93 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     };
   }, [chapterId, blockIdsKey]);
 
-  // Scroll & flash block (or exact quoted passage when quoteText is provided)
-  const scrollToBlock = useCallback((blockId: string) => {
-    const el = blockRefs.current[blockId];
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "start" });
-    el.classList.remove("org-block-flash");
-    void el.offsetWidth;
-    el.classList.add("org-block-flash");
-    setActiveBlockId(blockId);
+  const clearAllFlashes = useCallback(() => {
+    cancelPendingJumpRef.current?.();
+    cancelPendingJumpRef.current = null;
+    if (quoteFlashTimerRef.current) {
+      clearTimeout(quoteFlashTimerRef.current);
+      quoteFlashTimerRef.current = null;
+    }
+    setQuoteFlashOverlay(null);
+    for (const node of Object.values(blockRefs.current)) {
+      node?.classList.remove("org-block-flash");
+    }
   }, []);
+
+  // Scroll & flash block: instant jump for cross-chapter / long distance, smooth for short in-chapter
+  const scrollToBlock = useCallback(
+    (blockId: string, opts?: { instant?: boolean }) => {
+      const el = blockRefs.current[blockId];
+      if (!el) return;
+      clearAllFlashes();
+      setActiveBlockId(blockId);
+
+      const triggerFlash = () => {
+        const node = blockRefs.current[blockId];
+        if (!node) return;
+        node.classList.remove("org-block-flash");
+        void node.offsetWidth;
+        node.classList.add("org-block-flash");
+      };
+
+      const container = scrollContainerRef.current;
+      if (!container) {
+        el.scrollIntoView({ behavior: opts?.instant ? "instant" : "smooth", block: "start" });
+        const t = setTimeout(triggerFlash, opts?.instant ? 30 : 320);
+        cancelPendingJumpRef.current = () => clearTimeout(t);
+        return;
+      }
+
+      const targetTop = Math.max(
+        0,
+        container.scrollTop + el.getBoundingClientRect().top - container.getBoundingClientRect().top
+      );
+      const dist = Math.abs(targetTop - container.scrollTop);
+      const useInstant = Boolean(opts?.instant) || dist > container.clientHeight * 1.1;
+
+      if (dist < 4) {
+        triggerFlash();
+        return;
+      }
+      if (useInstant) {
+        container.scrollTo({ top: targetTop, behavior: "instant" });
+        const raf = window.requestAnimationFrame(triggerFlash);
+        cancelPendingJumpRef.current = () => window.cancelAnimationFrame(raf);
+        return;
+      }
+
+      let fired = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (fired) return;
+        fired = true;
+        if (timer) clearTimeout(timer);
+        container.removeEventListener("scrollend", done);
+        triggerFlash();
+      };
+      container.addEventListener("scrollend", done, { once: true });
+      container.scrollTo({ top: targetTop, behavior: "smooth" });
+      timer = setTimeout(done, Math.min(550, Math.max(240, Math.round(dist * 0.32))));
+      cancelPendingJumpRef.current = () => {
+        fired = true;
+        if (timer) clearTimeout(timer);
+        container.removeEventListener("scrollend", done);
+      };
+    },
+    [clearAllFlashes]
+  );
+
+  // Mark chapter as settled once its blocks are rendered (so subsequent jumps know it's same-chapter)
+  useEffect(() => {
+    if (!detail || detail.blocks.length === 0) return;
+    const isPendingJumpForThisChapter =
+      highlightedBlock &&
+      highlightedBlock.chapterId === chapterId &&
+      highlightedBlock.nonce !== lastHighlightedNonceRef.current;
+    if (!isPendingJumpForThisChapter) {
+      settledChapterIdRef.current = chapterId;
+    }
+  }, [chapterId, detail, highlightedBlock]);
 
   useEffect(() => {
     if (!highlightedBlock || highlightedBlock.chapterId !== chapterId) return;
@@ -479,79 +697,153 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     const el = blockRefs.current[highlightedBlock.blockId];
     if (!el) return;
 
+    const isCrossChapter = settledChapterIdRef.current !== chapterId;
+    settledChapterIdRef.current = chapterId;
     lastHighlightedNonceRef.current = highlightedBlock.nonce;
+    clearAllFlashes();
     setActiveBlockId(highlightedBlock.blockId);
 
     const quoteText = highlightedBlock.quoteText?.trim() ?? "";
     if (!quoteText) {
-      scrollToBlock(highlightedBlock.blockId);
+      setCrossChapterLanding(false);
+      scrollToBlock(highlightedBlock.blockId, { instant: isCrossChapter });
       return;
+    }
+
+    if (isCrossChapter) {
+      setCrossChapterLanding(true);
     }
 
     // Wait two frames so freshly mounted Markdown/KaTeX layout metrics have settled
     let cancelled = false;
     let raf2 = 0;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    let safetyRevealTimer: ReturnType<typeof setTimeout> | null = isCrossChapter
+      ? setTimeout(() => setCrossChapterLanding(false), 260)
+      : null;
+    let cleanupScrollListener: (() => void) | null = null;
+
+    const revealNow = () => {
+      if (safetyRevealTimer) {
+        clearTimeout(safetyRevealTimer);
+        safetyRevealTimer = null;
+      }
+      setCrossChapterLanding(false);
+    };
+
+    const cancelThis = () => {
+      cancelled = true;
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      if (settleTimer) clearTimeout(settleTimer);
+      revealNow();
+      cleanupScrollListener?.();
+    };
+
     const raf1 = window.requestAnimationFrame(() => {
       raf2 = window.requestAnimationFrame(() => {
         if (cancelled) return;
         const targetEl = blockRefs.current[highlightedBlock.blockId];
-        if (!targetEl) return;
-
-        const range = findQuoteRangeInElement(targetEl, quoteText);
-        if (!range) {
-          scrollToBlock(highlightedBlock.blockId);
+        if (!targetEl) {
+          revealNow();
           return;
         }
 
-        const blockRect = targetEl.getBoundingClientRect();
-        const rawRects: FlashRect[] = Array.from(range.getClientRects()).map((r) => ({
-          left: r.left - blockRect.left - 2,
-          top: r.top - blockRect.top - 1,
-          width: r.width + 4,
-          height: r.height + 2,
-        }));
-        const rects = mergeLineRects(rawRects);
+        const source = detail?.blocks.find((b) => b.id === highlightedBlock.blockId)?.content;
+        const offset = highlightedBlock.quoteOffset;
+        const occurrence =
+          source && offset != null && source.startsWith(quoteText, offset)
+            ? source.slice(0, offset).split(quoteText).length - 1
+            : undefined;
+        const range = findQuoteRangeInElement(targetEl, quoteText, occurrence);
+        if (!range) {
+          revealNow();
+          scrollToBlock(highlightedBlock.blockId, { instant: isCrossChapter });
+          return;
+        }
+
+        const startFlash = () => {
+          if (cancelled) return;
+          revealNow();
+          const freshEl = blockRefs.current[highlightedBlock.blockId];
+          if (!freshEl) return;
+          const freshRange = findQuoteRangeInElement(freshEl, quoteText, occurrence) ?? range;
+          const rects = collectQuoteRects(freshEl, freshRange);
+          if (rects.length > 0) {
+            setQuoteFlashOverlay({
+              blockId: highlightedBlock.blockId,
+              rects,
+              nonce: highlightedBlock.nonce,
+            });
+            if (quoteFlashTimerRef.current) clearTimeout(quoteFlashTimerRef.current);
+            quoteFlashTimerRef.current = setTimeout(() => {
+              setQuoteFlashOverlay((cur) =>
+                cur && cur.nonce === highlightedBlock.nonce ? null : cur
+              );
+            }, 2200);
+          } else {
+            scrollToBlock(highlightedBlock.blockId, { instant: true });
+          }
+        };
 
         const rangeRect = range.getBoundingClientRect();
         const container = scrollContainerRef.current;
         if (container && (rangeRect.width > 0 || rangeRect.height > 0)) {
           const containerRect = container.getBoundingClientRect();
-          const targetTop =
+          const targetTop = Math.max(
+            0,
             container.scrollTop +
-            (rangeRect.top - containerRect.top) -
-            Math.max(80, container.clientHeight * 0.36);
-          container.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
-        } else {
-          targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
+              (rangeRect.top - containerRect.top) -
+              Math.max(80, container.clientHeight * 0.36)
+          );
+          const dist = Math.abs(targetTop - container.scrollTop);
+          const useInstant = isCrossChapter || dist > container.clientHeight * 1.1;
 
-        if (rects.length > 0) {
-          setQuoteFlashOverlay({
-            blockId: highlightedBlock.blockId,
-            rects,
-            nonce: highlightedBlock.nonce,
-          });
-          if (quoteFlashTimerRef.current) clearTimeout(quoteFlashTimerRef.current);
-          quoteFlashTimerRef.current = setTimeout(() => {
-            setQuoteFlashOverlay((cur) =>
-              cur && cur.nonce === highlightedBlock.nonce ? null : cur
+          if (dist < 4) {
+            startFlash();
+          } else if (useInstant) {
+            // Direct instant landing without sweeping across the whole chapter
+            container.scrollTo({ top: targetTop, behavior: "instant" });
+            revealNow();
+            raf2 = window.requestAnimationFrame(startFlash);
+          } else {
+            // Short in-chapter distance: smooth scroll first, flash after settled
+            revealNow();
+            let fired = false;
+            const onSettled = () => {
+              if (fired || cancelled) return;
+              fired = true;
+              if (settleTimer) clearTimeout(settleTimer);
+              container.removeEventListener("scrollend", onSettled);
+              startFlash();
+            };
+            container.addEventListener("scrollend", onSettled, { once: true });
+            cleanupScrollListener = () =>
+              container.removeEventListener("scrollend", onSettled);
+            container.scrollTo({ top: targetTop, behavior: "smooth" });
+            settleTimer = setTimeout(
+              onSettled,
+              Math.min(550, Math.max(240, Math.round(dist * 0.32)))
             );
-          }, 3400);
+          }
         } else {
-          scrollToBlock(highlightedBlock.blockId);
+          targetEl.scrollIntoView({
+            behavior: isCrossChapter ? "instant" : "smooth",
+            block: "center",
+          });
+          revealNow();
+          settleTimer = setTimeout(startFlash, isCrossChapter ? 30 : 350);
         }
       });
     });
 
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [highlightedBlock, chapterId, detail?.blocks.length]);
+    cancelPendingJumpRef.current = cancelThis;
+    return cancelThis;
+  }, [highlightedBlock, chapterId, detail?.blocks.length, scrollToBlock, clearAllFlashes]);
 
   useEffect(() => {
     return () => {
+      cancelPendingJumpRef.current?.();
       if (quoteFlashTimerRef.current) clearTimeout(quoteFlashTimerRef.current);
     };
   }, []);
@@ -571,6 +863,8 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     setGenerateModalOpen(false);
     setGenError(null);
     setAuditMsg(null);
+    if (!detail) return;
+
     if (isTerminalCLIMode(settings)) {
       setCliGenerating(true);
       try {
@@ -594,8 +888,6 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
       return;
     }
 
-    if (!detail) return;
-    // Run chapter SSE generation in global courseStore so tab switching never interrupts or loses progress
     startChapterJob(detail, instruction, allowedBlockTypes);
   };
 
@@ -629,7 +921,14 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
       return;
     }
 
+    const targetChapterId = chapterId;
+    const targetCourseId = courseId;
+    regenAbortRef.current?.abort();
+    const controller = new AbortController();
+    regenAbortRef.current = controller;
     setRegenBlockId(blockId);
+    setChapterBlockRegening(targetChapterId, true);
+    refreshCourse(targetCourseId).catch(() => {});
     let currentBlocks = detail?.blocks ? [...detail.blocks] : [];
     setStreamingBlocks(currentBlocks);
     setStreamingBlockId(blockId);
@@ -664,31 +963,25 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
           } else if (evt.event === "error") {
             setGenError(String(data.message ?? "块重生成失败"));
           } else if (evt.event === "done") {
-            loadChapter(chapterId).catch(() => {});
-            refreshCourse(courseId).catch(() => {});
+            loadChapter(targetChapterId).catch(() => {});
+            refreshCourse(targetCourseId).catch(() => {});
           }
-        }
+        },
+        controller.signal
       );
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        loadChapter(targetChapterId).catch(() => {});
+        return;
+      }
       setGenError(String(err));
     } finally {
+      if (regenAbortRef.current === controller) regenAbortRef.current = null;
+      setChapterBlockRegening(targetChapterId, false);
       setRegenBlockId(null);
       setStreamingBlockId(null);
       setStreamingBlocks(null);
-    }
-  };
-
-  const handleChangeBlockType = async (block: ChapterBlock, nextType: BlockType) => {
-    if (nextType === block.block_type) return;
-    setGenError(null);
-    try {
-      await apiFetch(`/api/blocks/${encodeURIComponent(block.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ block_type: nextType }),
-      });
-      await Promise.all([loadChapter(chapterId), refreshCourse(courseId)]);
-    } catch (err) {
-      setGenError(String(err));
+      refreshCourse(targetCourseId).catch(() => {});
     }
   };
 
@@ -780,6 +1073,9 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
       return;
     }
 
+    insertAbortRef.current?.abort();
+    const controller = new AbortController();
+    insertAbortRef.current = controller;
     setInserting(true);
     setGenError(null);
     const targetAfter = afterOrd;
@@ -838,11 +1134,17 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
             loadChapter(chapterId).catch(() => {});
             refreshCourse(courseId).catch(() => {});
           }
-        }
+        },
+        controller.signal
       );
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        loadChapter(chapterId).catch(() => {});
+        return;
+      }
       setGenError(String(err));
     } finally {
+      if (insertAbortRef.current === controller) insertAbortRef.current = null;
       setInserting(false);
       setStreamingBlockId(null);
       setStreamingBlocks(null);
@@ -862,7 +1164,15 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     const rect = range.getBoundingClientRect();
     if (!rect.width && !rect.height) return;
 
-    const idx = block.content.indexOf(selectedText);
+    const root = blockRefs.current[block.id];
+    if (!root?.contains(range.startContainer)) return;
+    const before = range.cloneRange();
+    before.selectNodeContents(root);
+    before.setEnd(range.startContainer, range.startOffset);
+    const fragment = before.cloneContents();
+    fragment.querySelectorAll("[data-block-header], .katex-mathml").forEach(el => el.remove());
+    const count = (fragment.textContent ?? "").split(selectedText).length - 1;
+    const idx = occurrenceIndex(block.content, selectedText, count);
     const startOffset = idx >= 0 ? idx : 0;
     const endOffset = idx >= 0 ? idx + selectedText.length : selectedText.length;
     const prefix = idx > 0 ? block.content.slice(Math.max(0, idx - 24), idx) : "";
@@ -1052,20 +1362,31 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                 >
                   直接插入手动编辑
                 </button>
-                <button
-                  type="button"
-                  disabled={inserting}
-                  onClick={() => handleInsertBlock(afterOrd, "ai")}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-60"
-                  style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-                >
-                  {inserting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
+                {inserting ? (
+                  <button
+                    type="button"
+                    onClick={() => insertAbortRef.current?.abort()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+                    style={{
+                      background: "var(--org-accent-soft)",
+                      borderColor: "var(--org-accent-ring)",
+                      color: "var(--org-accent)",
+                    }}
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    取消生成
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleInsertBlock(afterOrd, "ai")}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                    style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                  >
                     <Sparkles className="w-3.5 h-3.5" />
-                  )}
-                  {inserting ? "生成中..." : "AI 生成并插入"}
-                </button>
+                    AI 生成并插入
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -1074,62 +1395,222 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     );
   };
 
+  const handleOpenQuestionsAction = () => {
+    if (activeQuizJob?.status === "running") {
+      setQuizModalOpen(true);
+      return;
+    }
+    if (chapterQuestionCount > 0) {
+      openTab({
+        id: `problems:chapter:${detail.id}`,
+        kind: "problems",
+        title: `Ch.${detail.chapter_number} 题库`,
+        courseId: detail.course_id,
+        chapterId: detail.id,
+      });
+      return;
+    }
+    if (!detail.blocks || detail.blocks.length === 0) {
+      void alertAction({
+        title: "请先生成本章文档",
+        description:
+          "生成练习题必须以本章已生成的正文文档作为参考依据。请先点击「开始生成本章」完成正文后再生成习题。",
+      });
+      return;
+    }
+    setQuizModalOpen(true);
+  };
+
   return (
     <div className="h-full relative overflow-hidden">
-      <div ref={scrollContainerRef} className="h-full overflow-y-auto px-10 py-6">
+      {/* Compact Sticky Top Bar (appears when chapter header scrolls out of view) */}
+      {showStickyHeader && (
+        <div
+          className="absolute top-0 inset-x-0 z-20 h-10 px-6 border-b flex items-center justify-between gap-4 backdrop-blur-md"
+          style={{
+            background: "color-mix(in srgb, var(--org-surface) 94%, transparent)",
+            borderColor: "var(--org-border)",
+          }}
+        >
+          <div
+            className="flex items-center gap-2 min-w-0 text-[13px]"
+            style={{ fontFamily: "var(--org-font-ui)" }}
+          >
+            <span className="shrink-0 font-medium" style={{ color: "var(--org-accent)" }}>
+              Chapter {detail.chapter_number}
+            </span>
+            <span className="shrink-0 opacity-40" style={{ color: "var(--org-muted)" }}>
+              ·
+            </span>
+            <span className="truncate font-medium" style={{ color: "var(--org-fg)" }}>
+              {detail.title}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleManualRefreshChapter}
+              disabled={refreshingDisk}
+              title="刷新"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshingDisk ? "animate-spin" : ""}`} />
+            </button>
+
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
+            <button
+              type="button"
+              onClick={handleOpenQuestionsAction}
+              title={
+                activeQuizJob?.status === "running"
+                  ? "查看生成进度"
+                  : chapterQuestionCount > 0
+                  ? `本章题库（${chapterQuestionCount}）`
+                  : "生成习题"
+              }
+              className="relative w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
+            >
+              {activeQuizJob?.status === "running" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ListChecks className="w-3.5 h-3.5" />
+              )}
+              {chapterQuestionCount > 0 && (
+                <span
+                  className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-mono font-semibold flex items-center justify-center"
+                  style={{
+                    background: "var(--org-accent)",
+                    color: "var(--org-accent-fg)",
+                  }}
+                >
+                  {chapterQuestionCount}
+                </span>
+              )}
+            </button>
+
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
+            <ExportMenuButton
+              variant="bare"
+              onExportMarkdown={() => {
+                const md = formatChapterMarkdown(detail);
+                triggerMarkdownDownload(`Ch${detail.chapter_number}-${detail.title}.md`, md);
+              }}
+              onExportPdf={() => {
+                const md = formatChapterMarkdown(detail);
+                triggerPdfPrint(`第 ${detail.chapter_number} 章 · ${detail.title}`, md);
+              }}
+            />
+
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditMode((v) => !v);
+                setEditingBlockId(null);
+                setInsertSlotAfterOrd(null);
+                setRegenPromptFor(null);
+              }}
+              title={editMode ? "退出编辑" : "编辑模式"}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
+            >
+              {editMode ? <Check className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+            </button>
+
+            {detail.blocks.length > 0 && !generating && (
+              <>
+                <span
+                  className="h-3.5 w-px shrink-0"
+                  style={{ background: "var(--org-border)" }}
+                />
+                <button
+                  type="button"
+                  onClick={handleClearChapterContent}
+                  disabled={clearingChapter}
+                  title="删除本章已生成文档（保留章节规划）"
+                  className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                  style={{ color: "var(--org-fg)" }}
+                >
+                  {clearingChapter ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </>
+            )}
+
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
+            {isBgChapterRunning ? (
+              <button
+                type="button"
+                onClick={() => cancelChapterJob(chapterId)}
+                title="取消生成"
+                className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                style={{ color: "var(--org-accent)" }}
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGenerateChapter}
+                disabled={generating}
+                title={blocksToRender.length > 0 ? "重新生成" : "生成本章"}
+                className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                style={{ color: "var(--org-accent)" }}
+              >
+                {generating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div
+        ref={scrollContainerRef}
+        className={`h-full overflow-y-auto px-10 py-6 transition-opacity duration-75 ${
+          crossChapterLanding ? "opacity-0" : "opacity-100"
+        }`}
+      >
         <div className="org-content-container space-y-5 pb-24">
           {/* Chapter Header with Minimalist Icon-Only Buttons (full-width title below so narrow panes never squish title) */}
-          <header className="border-b pb-4 space-y-2.5">
+          <header ref={headerRef} className="border-b pb-4 space-y-2.5">
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-mono" style={{ color: "var(--org-accent)" }}>
                   Chapter {detail.chapter_number}
                 </div>
 
-                {/* Strictly icon-only compact controls: Refresh · Questions · Edit Mode · Regenerate */}
-                <div className="flex items-center gap-2 shrink-0">
+                {/* Minimalist divider-separated icon strip matching sticky header */}
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={handleManualRefreshChapter}
                     disabled={refreshingDisk}
                     title="刷新"
-                    className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)] disabled:opacity-60"
-                    style={{
-                      background: "var(--org-surface)",
-                      borderColor: "var(--org-border)",
-                      color: "var(--org-fg)",
-                    }}
+                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                    style={{ color: "var(--org-fg)" }}
                   >
                     <RefreshCw className={`w-4 h-4 ${refreshingDisk ? "animate-spin" : ""}`} />
                   </button>
 
+                  <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
                   <button
                     type="button"
-                    onClick={() => {
-                      if (activeQuizJob?.status === "running") {
-                        setQuizModalOpen(true);
-                        return;
-                      }
-                      if (chapterQuestionCount > 0) {
-                        openTab({
-                          id: `problems:chapter:${detail.id}`,
-                          kind: "problems",
-                          title: `Ch.${detail.chapter_number} 题库`,
-                          courseId: detail.course_id,
-                          chapterId: detail.id,
-                        });
-                        return;
-                      }
-                      if (!detail.blocks || detail.blocks.length === 0) {
-                        void alertAction({
-                          title: "请先生成本章文档",
-                          description:
-                            "生成练习题必须以本章已生成的正文文档作为参考依据。请先点击「开始生成本章」完成正文后再生成习题。",
-                        });
-                        return;
-                      }
-                      setQuizModalOpen(true);
-                    }}
+                    onClick={handleOpenQuestionsAction}
                     title={
                       activeQuizJob?.status === "running"
                         ? "查看生成进度"
@@ -1137,27 +1618,17 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                         ? "本章题库"
                         : "生成习题"
                     }
-                    className="relative w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
-                    style={{
-                      background: "var(--org-surface)",
-                      borderColor:
-                        activeQuizJob?.status === "running"
-                          ? "var(--org-accent)"
-                          : "var(--org-border)",
-                      color: "var(--org-fg)",
-                    }}
+                    className="relative w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                    style={{ color: "var(--org-fg)" }}
                   >
                     {activeQuizJob?.status === "running" ? (
-                      <Loader2
-                        className="w-4 h-4 animate-spin"
-                        style={{ color: "var(--org-accent)" }}
-                      />
+                      <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <ListChecks className="w-4 h-4" />
                     )}
                     {chapterQuestionCount > 0 && (
                       <span
-                        className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono font-semibold flex items-center justify-center"
+                        className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-0.5 rounded-full text-[9px] font-mono font-semibold flex items-center justify-center"
                         style={{
                           background: "var(--org-accent)",
                           color: "var(--org-accent-fg)",
@@ -1168,7 +1639,10 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                     )}
                   </button>
 
+                  <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
                   <ExportMenuButton
+                    variant="bare"
                     onExportMarkdown={() => {
                       const md = formatChapterMarkdown(detail);
                       triggerMarkdownDownload(
@@ -1182,6 +1656,8 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                     }}
                   />
 
+                  <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
                   <button
                     type="button"
                     onClick={() => {
@@ -1191,54 +1667,66 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                       setRegenPromptFor(null);
                     }}
                     title={editMode ? "退出编辑" : "编辑模式"}
-                    className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-[var(--org-accent)]"
+                    className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
                     style={{
-                      background: editMode ? "var(--org-accent)" : "var(--org-surface)",
-                      borderColor: editMode ? "var(--org-accent)" : "var(--org-border)",
-                      color: editMode ? "var(--org-accent-fg)" : "var(--org-fg)",
+                      background: editMode ? "var(--org-accent-soft)" : undefined,
+                      color: editMode ? "var(--org-accent)" : "var(--org-fg)",
                     }}
                   >
                     {editMode ? <Check className="w-4 h-4" /> : <Pencil className="w-4 h-4" />}
                   </button>
 
                   {detail.blocks.length > 0 && !generating && (
+                    <>
+                      <span
+                        className="h-3.5 w-px shrink-0"
+                        style={{ background: "var(--org-border)" }}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleClearChapterContent}
+                        disabled={clearingChapter}
+                        title="删除本章已生成文档（保留章节规划）"
+                        className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                        style={{ color: "var(--org-fg)" }}
+                      >
+                        {clearingChapter ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-4 h-4" />
+                        )}
+                      </button>
+                    </>
+                  )}
+
+                  <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+
+                  {isBgChapterRunning ? (
                     <button
                       type="button"
-                      onClick={handleClearChapterContent}
-                      disabled={clearingChapter}
-                      title="删除本章已生成文档（保留章节规划）"
-                      className="w-9 h-9 rounded-xl border flex items-center justify-center cursor-pointer transition-all hover:border-red-400 hover:text-red-600 disabled:opacity-60"
-                      style={{
-                        background: "var(--org-surface)",
-                        borderColor: "var(--org-border)",
-                        color: "var(--org-muted)",
-                      }}
+                      onClick={() => cancelChapterJob(chapterId)}
+                      title="取消生成"
+                      className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                      style={{ color: "var(--org-accent)" }}
                     >
-                      {clearingChapter ? (
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleGenerateChapter}
+                      disabled={generating}
+                      title={blocksToRender.length > 0 ? "重新生成" : "生成本章"}
+                      className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                      style={{ color: "var(--org-accent)" }}
+                    >
+                      {generating ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
                       ) : (
-                        <Trash2 className="w-4 h-4" />
+                        <Sparkles className="w-4 h-4" />
                       )}
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={handleGenerateChapter}
-                    disabled={generating}
-                    title={blocksToRender.length > 0 ? "重新生成" : "生成本章"}
-                    className="w-9 h-9 rounded-xl flex items-center justify-center cursor-pointer transition-opacity disabled:opacity-60"
-                    style={{
-                      background: "var(--org-accent)",
-                      color: "var(--org-accent-fg)",
-                    }}
-                  >
-                    {generating ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-4 h-4" />
-                    )}
-                  </button>
                 </div>
               </div>
 
@@ -1296,6 +1784,17 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
               </div>
             )}
           </header>
+
+          {!generating && !isTerminalCLIMode(settings) && detail.blocks.some(b => !b.content.trim()) && (
+            <button
+              type="button"
+              className="text-sm font-medium cursor-pointer"
+              style={{ color: "var(--org-accent)" }}
+              onClick={() => startChapterJob(detail, "", undefined, true)}
+            >
+              继续生成未完成的内容块
+            </button>
+          )}
 
           {/* Empty State */}
           {blocksToRender.length === 0 && !generating && (
@@ -1431,38 +1930,39 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
 
                         {editMode && (
                           <>
-                            {/* 1. Change block type */}
-                            <select
-                              value={block.block_type}
-                              onChange={(e) =>
-                                handleChangeBlockType(block, e.target.value as BlockType)
-                              }
-                              title="改变块类型（文档 / 交互 / 代码）"
-                              className="px-2 py-1 rounded-lg border text-xs outline-none cursor-pointer"
-                              style={{ background: "var(--org-surface)" }}
-                            >
-                              <option value="markdown">文档</option>
-                              <option value="interactive">交互</option>
-                              <option value="code">代码</option>
-                            </select>
+                            {/* 1. Regenerate block (opens modal with instruction + format selector; turns into Cancel while regenerating) */}
+                            {isRegening ? (
+                              <button
+                                type="button"
+                                onClick={() => regenAbortRef.current?.abort()}
+                                title="取消重生成"
+                                className="p-1.5 rounded-lg border cursor-pointer transition-opacity hover:opacity-85"
+                                style={{
+                                  background: "var(--org-accent-soft)",
+                                  borderColor: "var(--org-accent-ring)",
+                                  color: "var(--org-accent)",
+                                }}
+                              >
+                                <Square className="w-3.5 h-3.5 fill-current" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRegenPromptFor(block.id);
+                                  setRegenTargetType(block.block_type);
+                                  setRegenInstruction("");
+                                }}
+                                disabled={generating}
+                                title="重新生成此块"
+                                className="p-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
+                                style={{ background: "var(--org-surface)" }}
+                              >
+                                <RotateCw className="w-3.5 h-3.5" />
+                              </button>
+                            )}
 
-                            {/* 2. Regenerate block */}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setRegenPromptFor((cur) => (cur === block.id ? null : block.id))
-                              }
-                              disabled={generating || isRegening}
-                              title="重新生成此块"
-                              className="p-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)]"
-                              style={{ background: "var(--org-surface)" }}
-                            >
-                              <RefreshCw
-                                className={`w-3.5 h-3.5 ${isRegening ? "animate-spin" : ""}`}
-                              />
-                            </button>
-
-                            {/* 3. Edit block content & metadata */}
+                            {/* 2. Edit block content & metadata */}
                             <button
                               type="button"
                               onClick={() =>
@@ -1496,41 +1996,6 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                         )}
                       </div>
                     </div>
-
-                    {/* Optional inline instruction bar for block regeneration (Edit Mode) */}
-                    {editMode && regenPromptFor === block.id && (
-                      <div
-                        className="flex items-center gap-2 px-4 py-2.5 border-b text-xs"
-                        style={{ background: "var(--org-bg)" }}
-                      >
-                        <input
-                          autoFocus
-                          value={regenInstruction}
-                          onChange={(e) => setRegenInstruction(e.target.value)}
-                          placeholder="输入重写方向..."
-                          className="flex-1 px-3 py-1.5 rounded-lg border text-sm outline-none focus:border-[var(--org-accent)]"
-                          style={{ background: "var(--org-surface)" }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleRegenerateBlock(block.id, regenInstruction, block.block_type)
-                          }
-                          className="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
-                          style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-                        >
-                          执行重生成
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRegenPromptFor(null)}
-                          className="p-1 cursor-pointer"
-                          style={{ color: "var(--org-muted)" }}
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
 
                     {/* Inline Block Editor (Edit Mode) */}
                     {editMode && isEditingThis && editBlockDraft ? (
@@ -1611,55 +2076,91 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                     ) : (
                       /* Normal Rendered Block Body */
                       <>
-                        {block.block_type === "markdown" && (
-                          <div className="px-6 py-5">
-                            <MarkdownRenderer
-                              content={
-                                block.content ||
-                                (generating ? "_等待前序块完成，即将串行生成..._" : "_空内容块_")
-                              }
-                              ideas={blockIdeas}
-                              onHoverIdea={(idea, rect) => {
-                                cancelClosePopover();
-                                setHoverPopover({
-                                  idea,
-                                  x: Math.min(rect.left, window.innerWidth - 340),
-                                  y: rect.bottom + 8,
-                                });
-                              }}
-                              onLeaveIdea={scheduleClosePopover}
-                            />
+                        {!block.content.trim() && !generating && !isRegening ? (
+                          <div
+                            className="px-6 py-5 flex flex-wrap items-center justify-between gap-4"
+                            style={{ background: "var(--org-surface-subtle)" }}
+                          >
+                            <div className="space-y-1 min-w-0 flex-1">
+                              <div className="text-xs font-medium" style={{ color: "var(--org-muted)" }}>
+                                该内容块已规划，尚未生成
+                              </div>
+                              {blockSummary && (
+                                <p className="text-xs leading-relaxed" style={{ color: "var(--org-muted)" }}>
+                                  {blockSummary}
+                                </p>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRegenerateBlock(block.id, "", block.block_type)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer shrink-0"
+                              style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                            >
+                              <Sparkles className="w-3.5 h-3.5" />
+                              生成此块
+                            </button>
                           </div>
-                        )}
-
-                        {block.block_type === "code" && (
-                          <ShikiCodeBlock
-                            code={block.content || (generating ? "# 等待生成中..." : "")}
-                            language={String(block.meta?.language ?? "python")}
-                            theme={activeCodeTheme}
-                            onSendToTerminal={(code) => sendToTerminal(`${code}\n`)}
-                          />
-                        )}
-
-                        {block.block_type === "interactive" && (
-                          <div className="bg-white overflow-hidden rounded-b-xl">
-                            {block.content ? (
-                              <AutoHeightIframe
-                                title={shortTitle}
-                                html={block.content}
-                                minHeight={260}
-                                maxHeight={3400}
-                                className="rounded-b-xl"
-                              />
-                            ) : (
-                              <div
-                                className="h-[320px] flex items-center justify-center text-xs"
-                                style={{ color: "var(--org-muted)" }}
-                              >
-                                {generating ? "正在生成纯 HTML5 交互块..." : "空白交互块"}
+                        ) : (
+                          <>
+                            {block.block_type === "markdown" && (
+                              <div className="px-6 py-5">
+                                <MarkdownRenderer
+                                  content={
+                                    block.content ||
+                                    (generating || isRegening
+                                      ? "_正在生成..._"
+                                      : "_空内容块_")
+                                  }
+                                  ideas={blockIdeas}
+                                  onHoverIdea={(idea, rect) => {
+                                    cancelClosePopover();
+                                    setHoverPopover({
+                                      idea,
+                                      x: Math.min(rect.left, window.innerWidth - 340),
+                                      y: rect.bottom + 8,
+                                    });
+                                  }}
+                                  onLeaveIdea={scheduleClosePopover}
+                                />
                               </div>
                             )}
-                          </div>
+
+                            {block.block_type === "code" && (
+                              <ShikiCodeBlock
+                                code={block.content || (generating || isRegening ? "# 等待生成中..." : "")}
+                                language={String(block.meta?.language ?? "python")}
+                                theme={activeCodeTheme}
+                                onSendToTerminal={(code) => sendToTerminal(`${code}\n`)}
+                              />
+                            )}
+
+                            {block.block_type === "interactive" && (
+                              <div
+                                className="overflow-hidden rounded-b-xl"
+                                style={{ background: "var(--org-surface)" }}
+                              >
+                                {block.content ? (
+                                  <AutoHeightIframe
+                                    title={shortTitle}
+                                    html={block.content}
+                                    minHeight={260}
+                                    maxHeight={3400}
+                                    className="rounded-b-xl"
+                                  />
+                                ) : (
+                                  <div
+                                    className="h-[240px] flex items-center justify-center text-xs"
+                                    style={{ color: "var(--org-muted)" }}
+                                  >
+                                    {generating || isRegening
+                                      ? "正在生成纯 HTML5 交互块..."
+                                      : "空白交互块"}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </>
                         )}
                       </>
                     )}
@@ -1671,52 +2172,6 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
               );
             })}
           </div>
-
-          {/* Course Ideas summary strip */}
-          {courseIdeas.length > 0 && (
-            <section
-              className="rounded-xl border p-4 space-y-2.5"
-              style={{ background: "var(--org-surface-subtle)" }}
-            >
-              <div className="text-xs font-semibold flex items-center gap-1.5">
-                <Lightbulb className="w-3.5 h-3.5" style={{ color: "var(--org-accent)" }} />
-                本课程想法与摘录 ({courseIdeas.length})
-              </div>
-              <div className="space-y-2">
-                {courseIdeas.slice(0, 8).map((idea) => (
-                  <div
-                    key={idea.id}
-                    className="p-3 rounded-lg border text-xs space-y-1"
-                    style={{ background: "var(--org-surface)" }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[10px]" style={{ color: "var(--org-muted)" }}>
-                        {idea.source_type === "document"
-                          ? "正文定位批注"
-                          : "AI 回复摘录（无对话定位）"}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => deleteIdea(courseId, idea.id)}
-                        className="opacity-50 hover:opacity-100 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                    {idea.quote_text && (
-                      <div
-                        className="pl-2 border-l-2 italic line-clamp-2"
-                        style={{ color: "var(--org-muted)" }}
-                      >
-                        {idea.quote_text}
-                      </div>
-                    )}
-                    <MarkdownRenderer content={idea.content_md} className="text-xs" />
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
         </div>
       </div>
 
@@ -1952,6 +2407,112 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
         onClose={() => setGenerateModalOpen(false)}
         onConfirm={handleConfirmGenerateChapter}
       />
+
+      {/* Single-Block Regeneration Modal (instruction + target format dropdown) */}
+      {(() => {
+        const targetBlock = regenPromptFor
+          ? blocksToRender.find((b) => b.id === regenPromptFor) ?? null
+          : null;
+        if (!targetBlock) return null;
+        const targetTitle =
+          targetBlock.short_title ||
+          String(targetBlock.meta?.short_title ?? targetBlock.meta?.title ?? "内容块");
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: "rgba(15, 23, 42, 0.36)", backdropFilter: "blur(3px)" }}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setRegenPromptFor(null);
+            }}
+          >
+            <div
+              className="w-full max-w-md rounded-2xl border shadow-2xl overflow-hidden"
+              style={{ background: "var(--org-surface)", borderColor: "var(--org-border)" }}
+            >
+              <div
+                className="px-5 py-3.5 border-b flex items-center justify-between gap-3"
+                style={{ background: "var(--org-bg)" }}
+              >
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold flex items-center gap-1.5">
+                    <RotateCw className="w-4 h-4 shrink-0" style={{ color: "var(--org-accent)" }} />
+                    重新生成内容块
+                  </h3>
+                  <p className="text-xs truncate mt-0.5" style={{ color: "var(--org-muted)" }}>
+                    {targetTitle}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRegenPromptFor(null)}
+                  className="p-1 rounded-lg cursor-pointer hover:bg-[var(--org-hover)]"
+                  style={{ color: "var(--org-muted)" }}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="px-5 py-4 space-y-4">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium" style={{ color: "var(--org-muted)" }}>
+                    对本次重生成的要求（可选）
+                  </span>
+                  <textarea
+                    autoFocus
+                    rows={3}
+                    value={regenInstruction}
+                    onChange={(e) => setRegenInstruction(e.target.value)}
+                    placeholder="例如：补充几何直觉、换一个三维非退化实例、精简篇幅..."
+                    className="w-full px-3 py-2 rounded-xl border text-sm leading-relaxed outline-none focus:border-[var(--org-accent)] resize-y"
+                    style={{ background: "var(--org-surface-subtle)" }}
+                  />
+                </label>
+
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium" style={{ color: "var(--org-muted)" }}>
+                    生成格式
+                  </span>
+                  <select
+                    value={regenTargetType}
+                    onChange={(e) => setRegenTargetType(e.target.value as BlockType)}
+                    className="px-3 py-1.5 rounded-lg border text-xs font-medium outline-none cursor-pointer focus:border-[var(--org-accent)]"
+                    style={{ background: "var(--org-surface-subtle)", color: "var(--org-fg)" }}
+                  >
+                    <option value="markdown">文档</option>
+                    <option value="interactive">交互</option>
+                    <option value="code">代码</option>
+                  </select>
+                </div>
+              </div>
+
+              <div
+                className="px-5 py-3 border-t flex items-center justify-end gap-2"
+                style={{ background: "var(--org-bg)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setRegenPromptFor(null)}
+                  className="px-3.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer hover:bg-[var(--org-hover)]"
+                  style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleRegenerateBlock(targetBlock.id, regenInstruction, regenTargetType)
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-medium cursor-pointer"
+                  style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  生成
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

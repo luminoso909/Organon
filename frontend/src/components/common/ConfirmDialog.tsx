@@ -37,10 +37,8 @@ export function ConfirmDialogHost() {
             <div
               className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
               style={{
-                background: current.danger
-                  ? "rgba(239, 68, 68, 0.12)"
-                  : "var(--org-accent-soft)",
-                color: current.danger ? "#DC2626" : "var(--org-accent)",
+                background: "var(--org-accent-soft)",
+                color: "var(--org-accent)",
               }}
             >
               <AlertTriangle className="w-4 h-4" />
@@ -82,8 +80,8 @@ export function ConfirmDialogHost() {
             onClick={() => respond(true)}
             className="px-4 py-2 rounded-xl text-sm font-medium cursor-pointer transition-opacity hover:opacity-90"
             style={{
-              background: current.danger ? "#DC2626" : "var(--org-accent)",
-              color: "#FFFFFF",
+              background: "var(--org-accent)",
+              color: "var(--org-accent-fg)",
             }}
           >
             {current.confirmLabel ?? "确认"}

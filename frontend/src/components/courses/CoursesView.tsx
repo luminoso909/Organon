@@ -165,37 +165,36 @@ export function CoursesView({
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onCreateCourseClick}
-              title="新建课程"
-              className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-90"
-              style={{
-                background: "var(--org-accent)",
-                color: "var(--org-accent-fg)",
-              }}
-            >
-              <Plus className="w-4 h-4" />
-            </button>
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={(e) => handleOpenFolder(e, "courses_root")}
               title="打开课程目录"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <FolderOpen className="w-4 h-4" />
             </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
             <button
               type="button"
               onClick={handleRefresh}
               disabled={refreshing}
               title="刷新同步本地目录"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
+            </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+            <button
+              type="button"
+              onClick={onCreateCourseClick}
+              title="新建课程"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-accent)" }}
+            >
+              <Plus className="w-4 h-4" />
             </button>
           </div>
         </div>

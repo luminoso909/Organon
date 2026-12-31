@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FolderOpen, NotebookPen, Search } from "lucide-react";
+import { FolderOpen, NotebookPen, RefreshCw, Search } from "lucide-react";
 import { AnnotationsPanel } from "@/components/annotations/AnnotationsPanel";
 import { useCourseStore } from "@/stores/courseStore";
 
@@ -9,6 +9,8 @@ export function NotesView() {
   const [search, setSearch] = useState("");
   const [courseFilterId, setCourseFilterId] = useState("__all__");
   const [count, setCount] = useState(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleOpenFolder = async () => {
@@ -18,6 +20,12 @@ export function NotesView() {
     } catch (err) {
       setError(String(err));
     }
+  };
+
+  const handleRefresh = () => {
+    setRefreshing(true);
+    setRefreshNonce((n) => n + 1);
+    setTimeout(() => setRefreshing(false), 350);
   };
 
   return (
@@ -36,15 +44,26 @@ export function NotesView() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={handleOpenFolder}
               title="打开笔记目录（notes）"
-              className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors hover:border-[var(--org-accent)]"
-              style={{ background: "var(--org-surface)" }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+              style={{ color: "var(--org-fg)" }}
             >
               <FolderOpen className="w-4 h-4" />
+            </button>
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={refreshing}
+              title="刷新笔记与批注"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+              style={{ color: "var(--org-fg)" }}
+            >
+              <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`} />
             </button>
           </div>
         </div>
@@ -91,6 +110,7 @@ export function NotesView() {
 
         {/* Cross-Project Unified Anchor Annotations Aggregation */}
         <AnnotationsPanel
+          key={refreshNonce}
           mode="page"
           searchQuery={search}
           courseFilterId={courseFilterId}

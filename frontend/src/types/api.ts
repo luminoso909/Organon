@@ -183,6 +183,8 @@ export interface SettingsResponse {
   provider_status: ProviderRuntimeStatus[];
   vec_available: boolean;
   mineru_available?: boolean;
+  legacy_data_dir?: string | null;
+  requires_restart?: boolean;
 }
 
 export interface AboutResponse {
@@ -434,6 +436,9 @@ export interface PracticeAIFeedback {
   missing_points?: string[];
   strengths?: string[];
   weaknesses?: string[];
+  truncated?: boolean;
+  truncation_notice?: string;
+  stale?: boolean;
   updated_at: string;
 }
 

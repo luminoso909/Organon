@@ -42,6 +42,28 @@ export function FocusCapsule() {
     return () => window.clearInterval(id);
   }, [running, tick]);
 
+  useEffect(() => {
+    const el = rootRef.current;
+    const parent = el?.offsetParent;
+    if (!el || !parent) return;
+    const observer = new ResizeObserver(() => {
+      // Keep the orb on its current edge and slide the expanded controls inside the pane.
+      const dx = Math.max(0, EDGE_MARGIN - el.offsetLeft)
+        - Math.max(0, el.offsetLeft + el.offsetWidth + EDGE_MARGIN - parent.clientWidth);
+      el.style.transform = `translateX(${dx}px)`;
+      const limit = (offset: number, size: number) =>
+        Math.min(offset, Math.max(0, size - el.offsetHeight - EDGE_MARGIN));
+      setPos(p => ({
+        ...p,
+        offsetX: limit(p.offsetX, parent.clientWidth),
+        offsetBottom: limit(p.offsetBottom, parent.clientHeight),
+      }));
+    });
+    observer.observe(parent);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [capsuleVisible, pos.anchorX, pos.offsetX]);
+
   if (!capsuleVisible) return null;
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -123,6 +145,7 @@ export function FocusCapsule() {
       onMouseLeave={() => setHovered(false)}
       onPointerDown={handlePointerDown}
       style={{
+        maxWidth: `calc(100% - ${2 * EDGE_MARGIN}px)`,
         bottom: pos.offsetBottom,
         left: pos.anchorX === "left" ? pos.offsetX : undefined,
         right: pos.anchorX === "right" ? pos.offsetX : undefined,
@@ -178,7 +201,7 @@ export function FocusCapsule() {
             </span>
           )}
 
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={toggleRunning}

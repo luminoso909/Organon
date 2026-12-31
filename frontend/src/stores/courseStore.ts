@@ -55,6 +55,7 @@ export interface QuizJobState {
 
 export type OpenResourceType =
   | "course"
+  | "chapter"
   | "kb"
   | "question"
   | "data_root"
@@ -73,26 +74,32 @@ interface CourseState {
   kbCategories: KBCategory[];
   questions: QuestionUnitItem[];
   selectedQuestionId: string | null;
+  questionJump: string | null;
   outlineJobsByCourse: Record<string, OutlineJobState>;
   chapterJobsById: Record<string, ChapterJobState>;
+  blockRegenChapters: Record<string, boolean>;
   quizJobsByChapter: Record<string, QuizJobState>;
   chaptersById: Record<string, ChapterDetail>;
   ideasByCourse: Record<string, IdeaAnnotation[]>;
   loadingCourses: boolean;
 
   setSelectedQuestionId: (questionId: string | null) => void;
+  setChapterBlockRegening: (chapterId: string, active: boolean) => void;
   upsertQuestionLocal: (question: QuestionUnitItem) => void;
   startOutlineJob: (
     courseId: string,
     courseTitle: string,
     params: { instruction: string; enable_web_search: boolean; existing_content?: "preserve" | "reset" }
   ) => void;
+  cancelOutlineJob: (courseId: string) => void;
   dismissOutlineJob: (courseId: string) => void;
   startChapterJob: (
     chapter: ChapterDetail,
     instruction?: string,
-    allowedBlockTypes?: BlockType[]
+    allowedBlockTypes?: BlockType[],
+    resume?: boolean
   ) => void;
+  cancelChapterJob: (chapterId: string) => void;
   dismissChapterJob: (chapterId: string) => void;
   startChapterQuizJob: (
     chapter: ChapterDetail,
@@ -104,6 +111,7 @@ interface CourseState {
       replace_round_number?: number;
     }
   ) => void;
+  cancelQuizJob: (chapterId: string) => void;
   setQuizJobMinimized: (chapterId: string, minimized: boolean) => void;
   dismissQuizJob: (chapterId: string) => void;
   refreshChapterFromDisk: (chapterId: string) => Promise<{
@@ -140,7 +148,8 @@ interface CourseState {
       instruction?: string;
       difficulty?: QuestionDifficulty;
       question_type?: QuestionType;
-    }
+    },
+    signal?: AbortSignal
   ) => Promise<QuestionUnitItem>;
   exportQuestionsMarkdown: (params: {
     scope: "single" | "selected" | "round" | "chapter" | "all";
@@ -202,6 +211,15 @@ interface CourseState {
   deleteIdea: (courseId: string, ideaId: string) => Promise<void>;
 }
 
+const outlineControllers = new Map<string, AbortController>();
+const chapterControllers = new Map<string, AbortController>();
+const quizControllers = new Map<string, AbortController>();
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return err instanceof Error && err.name === "AbortError";
+}
+
 export const useCourseStore = create<CourseState>((set, get) => ({
   courses: [],
   activeCourseId: null,
@@ -209,22 +227,39 @@ export const useCourseStore = create<CourseState>((set, get) => ({
   kbCategories: [],
   questions: [],
   selectedQuestionId: null,
+  questionJump: null,
   outlineJobsByCourse: {},
   chapterJobsById: {},
+  blockRegenChapters: {},
   quizJobsByChapter: {},
   chaptersById: {},
   ideasByCourse: {},
   loadingCourses: false,
 
   setSelectedQuestionId: (questionId) => set({ selectedQuestionId: questionId }),
+  setChapterBlockRegening: (chapterId, active) =>
+    set((s) => {
+      const next = { ...s.blockRegenChapters };
+      if (active) next[chapterId] = true;
+      else delete next[chapterId];
+      return { blockRegenChapters: next };
+    }),
   upsertQuestionLocal: (question) =>
-    set((s) => ({
-      questions: s.questions.some((q) => q.id === question.id)
-        ? s.questions.map((q) => (q.id === question.id ? question : q))
-        : [question, ...s.questions],
-    })),
+    set((s) => {
+      const current = s.questions.find((q) => q.id === question.id);
+      if (current && current.updated_at > question.updated_at) return s;
+      return {
+        questions: current
+          ? s.questions.map((q) => (q.id === question.id ? question : q))
+          : [question, ...s.questions],
+      };
+    }),
 
   startOutlineJob: (courseId, courseTitle, params) => {
+    outlineControllers.get(courseId)?.abort();
+    const controller = new AbortController();
+    outlineControllers.set(courseId, controller);
+
     const initial: OutlineJobState = {
       courseId,
       courseTitle,
@@ -237,6 +272,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
     }));
 
     const patchJob = (patch: Partial<OutlineJobState>) => {
+      if (controller.signal.aborted) return;
       set((s) => {
         const cur = s.outlineJobsByCourse[courseId];
         if (!cur) return s;
@@ -254,12 +290,14 @@ export const useCourseStore = create<CourseState>((set, get) => ({
         if (evt.event === "status") {
           patchJob({ statusMsg: String(data.message ?? "") });
         } else if (evt.event === "error") {
+          outlineControllers.delete(courseId);
           patchJob({
             status: "error",
             error: String(data.message ?? "生成大纲失败"),
             statusMsg: "",
           });
         } else if (evt.event === "done") {
+          outlineControllers.delete(courseId);
           patchJob({
             status: "done",
             statusMsg: "大纲规划已完成并保存",
@@ -275,14 +313,29 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           }
           get().refreshCourse(courseId).catch(() => {});
         }
-      }
+      },
+      controller.signal
     ).catch((err) => {
+      outlineControllers.delete(courseId);
+      if (isAbortError(err, controller.signal)) return;
       patchJob({
         status: "error",
         error: String(err),
         statusMsg: "",
       });
     });
+  },
+
+  cancelOutlineJob: (courseId) => {
+    const ctrl = outlineControllers.get(courseId);
+    outlineControllers.delete(courseId);
+    ctrl?.abort();
+    set((s) => {
+      const next = { ...s.outlineJobsByCourse };
+      delete next[courseId];
+      return { outlineJobsByCourse: next };
+    });
+    get().refreshCourse(courseId).catch(() => {});
   },
 
   dismissOutlineJob: (courseId) =>
@@ -292,29 +345,39 @@ export const useCourseStore = create<CourseState>((set, get) => ({
       return { outlineJobsByCourse: next };
     }),
 
-  startChapterJob: (chapter, instruction = "", allowedBlockTypes) => {
+  startChapterJob: (chapter, instruction = "", allowedBlockTypes, resume = false) => {
     const chId = chapter.id;
     const courseId = chapter.course_id;
     if (get().chapterJobsById[chId]?.status === "running") return;
+    chapterControllers.get(chId)?.abort();
+    const controller = new AbortController();
+    chapterControllers.set(chId, controller);
+
+    const existingBlocks = resume ? [...(chapter.blocks ?? [])] : [];
+    const existingDone = existingBlocks.filter((b) => Boolean(b.content?.trim())).length;
+
     const initial: ChapterJobState = {
       chapterId: chId,
       courseId,
       chapterNumber: chapter.chapter_number,
       chapterTitle: chapter.title,
       status: "running",
-      statusMsg: "正在规划本章块级目录...",
+      statusMsg: resume ? "正在继续生成剩余内容块..." : "正在规划本章块级目录...",
       auditMsg: null,
       error: null,
-      streamingBlocks: [],
+      streamingBlocks: existingBlocks,
       streamingBlockId: null,
-      doneBlocks: 0,
-      totalBlocks: 0,
+      doneBlocks: existingDone,
+      totalBlocks: existingBlocks.length,
     };
     set((s) => ({
       chapterJobsById: { ...s.chapterJobsById, [chId]: initial },
     }));
+    // Refresh course workspace so the sidebar status dot immediately reflects generating state
+    get().refreshCourse(courseId).catch(() => {});
 
     const patchJob = (patch: Partial<ChapterJobState>) => {
+      if (controller.signal.aborted) return;
       set((s) => {
         const cur = s.chapterJobsById[chId];
         if (!cur) return s;
@@ -324,7 +387,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
       });
     };
 
-    let working: ChapterBlock[] = [];
+    let working: ChapterBlock[] = [...existingBlocks];
     let deltaTimer: ReturnType<typeof setTimeout> | null = null;
     const flushWorking = () => {
       deltaTimer = null;
@@ -340,6 +403,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
       `/api/chapters/${encodeURIComponent(chId)}/generate`,
       {
         instruction,
+        resume,
         ...(allowedBlockTypes && allowedBlockTypes.length > 0
           ? { allowed_block_types: allowedBlockTypes }
           : {}),
@@ -350,6 +414,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           patchJob({ statusMsg: String(data.message ?? "") });
         } else if (evt.event === "plan") {
           const planned = (data.blocks as Array<Record<string, unknown>>) ?? [];
+          const isResumed = Boolean(data.resumed);
           working = planned.map((p, idx) => ({
             id: String(p.id),
             chapter_id: chId,
@@ -357,8 +422,8 @@ export const useCourseStore = create<CourseState>((set, get) => ({
             block_type: (p.block_type as BlockType) ?? "markdown",
             short_title: String(p.short_title ?? `内容块 ${idx + 1}`),
             summary: String(p.summary ?? ""),
-            content: "",
-            meta: {
+            content: typeof p.content === "string" ? p.content : "",
+            meta: (p.meta as Record<string, unknown>) ?? {
               title: String(p.short_title ?? `内容块 ${idx + 1}`),
               short_title: String(p.short_title ?? `内容块 ${idx + 1}`),
               summary: String(p.summary ?? ""),
@@ -366,11 +431,14 @@ export const useCourseStore = create<CourseState>((set, get) => ({
             },
             updated_at: new Date().toISOString(),
           }));
+          const doneCount = working.filter((b) => Boolean(b.content?.trim())).length;
           patchJob({
             streamingBlocks: [...working],
             totalBlocks: working.length,
-            doneBlocks: 0,
-            statusMsg: `已规划 ${working.length} 个内容块，开始严格串行生成...`,
+            doneBlocks: doneCount,
+            statusMsg: isResumed
+              ? `继续生成剩余 ${working.length - doneCount} 个内容块...`
+              : `已规划 ${working.length} 个内容块，开始严格串行生成...`,
           });
         } else if (evt.event === "block_start") {
           const bid = String(data.id);
@@ -423,6 +491,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
                 : "全文格式与渲染完整性检查通过",
           });
         } else if (evt.event === "error") {
+          chapterControllers.delete(chId);
           if (deltaTimer) {
             clearTimeout(deltaTimer);
             deltaTimer = null;
@@ -436,6 +505,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           // Reload any blocks that were already persisted to disk/SQLite before the failure
           get().loadChapter(chId).catch(() => {});
         } else if (evt.event === "done") {
+          chapterControllers.delete(chId);
           if (deltaTimer) {
             clearTimeout(deltaTimer);
             deltaTimer = null;
@@ -449,12 +519,15 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           });
           Promise.all([get().loadChapter(chId), get().refreshCourse(courseId)]).catch(() => {});
         }
-      }
+      },
+      controller.signal
     ).catch((err) => {
+      chapterControllers.delete(chId);
       if (deltaTimer) {
         clearTimeout(deltaTimer);
         deltaTimer = null;
       }
+      if (isAbortError(err, controller.signal)) return;
       patchJob({
         status: "error",
         error: String(err),
@@ -463,6 +536,35 @@ export const useCourseStore = create<CourseState>((set, get) => ({
       });
       get().loadChapter(chId).catch(() => {});
     });
+  },
+
+  cancelChapterJob: (chapterId) => {
+    const courseId = get().chapterJobsById[chapterId]?.courseId;
+    const ctrl = chapterControllers.get(chapterId);
+    chapterControllers.delete(chapterId);
+    ctrl?.abort();
+    set((s) => {
+      const nextJobs = { ...s.chapterJobsById };
+      delete nextJobs[chapterId];
+      // Immediately clear pulsing 'generating' status in sidebar optimistically
+      const nextCourses = s.courses.map((c) => {
+        if (courseId && c.id !== courseId) return c;
+        return {
+          ...c,
+          chapters: c.chapters.map((ch) =>
+            ch.id === chapterId && ch.status === "generating"
+              ? { ...ch, status: "planned" as const }
+              : ch
+          ),
+        };
+      });
+      return { chapterJobsById: nextJobs, courses: nextCourses };
+    });
+    // Wait briefly for backend finally-block to restore chapter status in SQLite, then sync
+    setTimeout(() => {
+      get().loadChapter(chapterId).catch(() => {});
+      if (courseId) get().refreshCourse(courseId).catch(() => {});
+    }, 280);
   },
 
   dismissChapterJob: (chapterId) =>
@@ -475,6 +577,10 @@ export const useCourseStore = create<CourseState>((set, get) => ({
   startChapterQuizJob: (chapter, params) => {
     const chId = chapter.id;
     if (get().quizJobsByChapter[chId]?.status === "running") return;
+    quizControllers.get(chId)?.abort();
+    const controller = new AbortController();
+    quizControllers.set(chId, controller);
+
     const initialJob: QuizJobState = {
       chapterId: chId,
       courseId: chapter.course_id,
@@ -496,6 +602,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
     }));
 
     const patchJob = (patch: Partial<QuizJobState>) => {
+      if (controller.signal.aborted) return;
       set((s) => {
         const cur = s.quizJobsByChapter[chId];
         if (!cur) return s;
@@ -519,6 +626,7 @@ export const useCourseStore = create<CourseState>((set, get) => ({
             roundNumber: Number(data.round_number ?? 1),
           });
         } else if (evt.event === "question_saved") {
+          if (controller.signal.aborted) return;
           const idx = Number(data.index ?? 0);
           const total = Number(data.total ?? params.count);
           const q = data.question as QuestionUnitItem | undefined;
@@ -542,12 +650,14 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           fixedCount = Number(data.fixed ?? 0);
           patchJob({ fixedCount });
         } else if (evt.event === "error") {
+          quizControllers.delete(chId);
           patchJob({
             status: "error",
             error: String(data.message ?? "生成习题失败"),
             statusMsg: "",
           });
         } else if (evt.event === "done") {
+          quizControllers.delete(chId);
           patchJob({
             status: "done",
             roundNumber: Number(data.round_number ?? 1),
@@ -559,14 +669,29 @@ export const useCourseStore = create<CourseState>((set, get) => ({
           });
           get().loadQuestions().catch(() => {});
         }
-      }
+      },
+      controller.signal
     ).catch((err) => {
+      quizControllers.delete(chId);
+      if (isAbortError(err, controller.signal)) return;
       patchJob({
         status: "error",
         error: String(err),
         statusMsg: "",
       });
     });
+  },
+
+  cancelQuizJob: (chapterId) => {
+    const ctrl = quizControllers.get(chapterId);
+    quizControllers.delete(chapterId);
+    ctrl?.abort();
+    set((s) => {
+      const next = { ...s.quizJobsByChapter };
+      delete next[chapterId];
+      return { quizJobsByChapter: next };
+    });
+    get().loadQuestions().catch(() => {});
   },
 
   setQuizJobMinimized: (chapterId, minimized) =>
@@ -657,12 +782,13 @@ export const useCourseStore = create<CourseState>((set, get) => ({
     return updated;
   },
 
-  regenerateQuestion: async (questionId, params = {}) => {
+  regenerateQuestion: async (questionId, params = {}, signal) => {
     const updated = await apiFetch<QuestionUnitItem>(
       `/api/questions/${encodeURIComponent(questionId)}/regenerate`,
       {
         method: "POST",
         body: JSON.stringify(params),
+        signal,
       }
     );
     set((s) => ({

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import shutil
@@ -162,7 +163,7 @@ class CLITerminalService:
         if not cat_ids:
             return "（当前课程未挂载知识库类别，请基于严谨的学科教材标准编写）"
         if settings.rag.auto_refresh_before_generation:
-            self.kb.sync_for_generation()
+            await asyncio.to_thread(self.kb.sync_for_generation)
         hits = await self.kb.search(
             query=query,
             embedding_cfg=settings.models.embedding,
@@ -241,7 +242,10 @@ class CLITerminalService:
 
         course_diff = course.get("difficulty", "intermediate")
         ch_num = int(detail["chapter_number"])
-        from organon.services.chapter_service import normalize_allowed_block_types
+        from organon.services.chapter_service import (
+            INTERACTIVE_THEME_CONTRACT,
+            normalize_allowed_block_types,
+        )
 
         raw_allowed = opts.get("allowed_block_types")
         allowed_types = normalize_allowed_block_types(
@@ -264,8 +268,11 @@ class CLITerminalService:
                 "   - `interactive`（每章至多 1 个）：纯自包含 HTML5 文档"
                 "（`<!doctype html>` 到 `</html>`，零外部 CDN，禁止夹杂 Markdown 说明），"
                 "交互形态贴合学科（理工可用参数/几何实验，人文可用叙事弧线/脉络对比/概念图谱），"
-                "并同步写入\n"
-                f"     `{html_dir}/ch{ch_num:02d}_<block_id>.html`。"
+                "必须严格遵守下方 Organon 主题变量规范（使用 `--org-surface`、`--org-fg`、"
+                "`--org-accent`、`--org-palette-1..4`、`--org-font-reading` 等变量，"
+                "禁止硬编码杂色），并同步写入\n"
+                f"     `{html_dir}/ch{ch_num:02d}_<block_id>.html`。\n"
+                f"{INTERACTIVE_THEME_CONTRACT}"
             )
         allowed_summary = "、".join(f"`{t}`" for t in allowed_types)
         rules_text = "\n".join(type_rules)
@@ -320,7 +327,10 @@ class CLITerminalService:
         target_type = str(opts.get("block_type") or target_blk["block_type"])
         instruction = str(opts.get("instruction", "")).strip()
 
+        from organon.services.chapter_service import INTERACTIVE_THEME_CONTRACT
+
         html_target = ch_dir / "html" / f"ch{detail['chapter_number']:02d}_{block_id}.html"
+        theme_hint = f"\n{INTERACTIVE_THEME_CONTRACT}\n" if target_type == "interactive" else ""
         md = f"""# Organon 终端 CLI 任务：局部重写单个内容块
 
 - 章节：第 {detail["chapter_number"]} 章《{detail["title"]}》
@@ -332,7 +342,7 @@ class CLITerminalService:
 ## 执行要求
 1. 读取 `{ch_json}`，结合前序块上下文，仅重写 `id == "{block_id}"` 的内容块。
 2. 严格遵守类型格式隔离：若为 `interactive`，输出纯 HTML5 文档并同步写入
-   `{html_target}`，保持中文 `short_title` 与 `summary`。
+   `{html_target}`，保持中文 `short_title` 与 `summary`。{theme_hint}
 3. 写回 `{ch_json}`，Organon 将自动热刷新该章节视图。
 """
         return md, f"已派发单块重写任务（{target_blk['short_title']}）至右侧终端"
@@ -357,7 +367,10 @@ class CLITerminalService:
         prompt = str(opts.get("prompt", "")).strip()
         new_id = uuid.uuid4().hex[:12]
 
+        from organon.services.chapter_service import INTERACTIVE_THEME_CONTRACT
+
         html_target = ch_dir / "html" / f"ch{detail['chapter_number']:02d}_{new_id}.html"
+        theme_hint = f"\n{INTERACTIVE_THEME_CONTRACT}\n" if btype == "interactive" else ""
         md = f"""# Organon 终端 CLI 任务：在章节中插入新内容块
 
 - 章节：第 {detail["chapter_number"]} 章《{detail["title"]}》
@@ -370,7 +383,8 @@ class CLITerminalService:
 
 ## 执行要求
 1. 读取 `{ch_json}`，确保新块与前后块记号连贯。
-2. 严格按 `{btype}` 格式编写内容（`interactive` 则同时将纯 HTML5 写入 `{html_target}`）。
+2. 严格按 `{btype}` 格式编写内容（`interactive` 则同时将纯 HTML5 写入
+   `{html_target}`）。{theme_hint}
 3. 将新块插入索引 `{insert_pos}` 并更新 `ord`，写回 `{ch_json}`，Organon 将自动热刷新。
 """
         return md, f"已派发插入新块任务（第 {insert_pos + 1} 位 · {btype}）至右侧终端"

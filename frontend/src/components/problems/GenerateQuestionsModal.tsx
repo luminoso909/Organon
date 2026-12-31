@@ -6,6 +6,7 @@ import {
   Loader2,
   Minimize2,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -118,6 +119,7 @@ export function GenerateQuestionsModal({
     questions,
     quizJobsByChapter,
     startChapterQuizJob,
+    cancelQuizJob,
     setQuizJobMinimized,
     dismissQuizJob,
     deleteChapterRound,
@@ -715,24 +717,40 @@ export function GenerateQuestionsModal({
                 关闭
               </button>
             )}
-            <button
-              type="button"
-              disabled={busy || selectedTypes.length === 0}
-              onClick={handleGenerate}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium cursor-pointer disabled:opacity-50"
-              style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-            >
-              {busy ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="w-3.5 h-3.5" />
-              )}
-              {busy
-                ? "后台生成并审校中..."
-                : replaceRoundNumber != null
-                ? `重生成第 ${replaceRoundNumber} 轮（${count} 题）`
-                : `生成 ${count} 道精选习题`}
-            </button>
+            {isRunning ? (
+              <button
+                type="button"
+                onClick={() => cancelQuizJob(chapter.id)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+                style={{
+                  background: "var(--org-accent-soft)",
+                  borderColor: "var(--org-accent-ring)",
+                  color: "var(--org-accent)",
+                }}
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                取消生成
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy || selectedTypes.length === 0}
+                onClick={handleGenerate}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium cursor-pointer disabled:opacity-50"
+                style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+              >
+                {busy ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {busy
+                  ? "派发终端中..."
+                  : replaceRoundNumber != null
+                  ? `重生成第 ${replaceRoundNumber} 轮（${count} 题）`
+                  : `生成 ${count} 道精选习题`}
+              </button>
+            )}
           </div>
         </div>
       </div>

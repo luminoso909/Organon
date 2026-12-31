@@ -23,6 +23,7 @@ interface PaletteItem {
   group: string;
   title: string;
   subtitle?: string;
+  keywords?: string;
   icon: typeof Search;
   onSelect: () => void;
 }
@@ -37,7 +38,6 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
   const courses = useCourseStore((s) => s.courses);
   const kbDocs = useCourseStore((s) => s.kbDocs);
   const questions = useCourseStore((s) => s.questions);
-  const setSelectedQuestionId = useCourseStore((s) => s.setSelectedQuestionId);
 
   const openTab = useWorkspaceStore((s) => s.openTab);
   const focusBlock = useWorkspaceStore((s) => s.focusBlock);
@@ -55,13 +55,15 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
     if (!open) return;
     setQuery("");
     setActiveIdx(0);
-    window.setTimeout(() => inputRef.current?.focus(), 20);
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20);
     apiFetch<UnifiedAnnotationItem[]>("/api/ideas")
       .then((list) => setAnnotations(list))
       .catch(() => {});
+    return () => window.clearTimeout(focusTimer);
   }, [open]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
+    if (!open) return [];
     const list: PaletteItem[] = [
       {
         id: "act:focus",
@@ -158,7 +160,7 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
       }
     }
 
-    for (const q of questions.slice(0, 80)) {
+    for (const q of questions) {
       list.push({
         id: `question:${q.id}`,
         group: q.status === "wrong" ? "错题" : "练习题",
@@ -166,13 +168,13 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
         subtitle: q.status === "wrong" ? "错题 · 点击跳转" : `难度 ${q.difficulty}`,
         icon: ListChecks,
         onSelect: () => {
-          setSelectedQuestionId(q.id);
+          useCourseStore.setState({ questionJump: q.id, selectedQuestionId: q.id });
           openTab({ id: "problems", kind: "problems", title: "练习题库" });
         },
       });
     }
 
-    for (const doc of kbDocs.slice(0, 60)) {
+    for (const doc of kbDocs) {
       list.push({
         id: `kbdoc:${doc.id}`,
         group: "知识库文档",
@@ -189,16 +191,17 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
       });
     }
 
-    for (const a of annotations.slice(0, 50)) {
+    for (const a of annotations) {
       list.push({
         id: `anno:${a.id}`,
         group: "批注",
         title: a.quote_text || a.content_md || "批注",
+        keywords: a.content_md,
         subtitle: `${a.course_title}${a.chapter_title ? ` · ${a.chapter_title}` : ""}`,
         icon: NotebookPen,
         onSelect: () => {
           if (a.chapter_id && a.block_id) {
-            focusBlock(a.chapter_id, a.block_id, a.chapter_title, a.course_id, a.quote_text);
+            focusBlock(a.chapter_id, a.block_id, a.chapter_title, a.course_id, a.quote_text, a.anchor?.start_offset);
           } else {
             openTab({ id: "notes", kind: "notes", title: "笔记" });
           }
@@ -216,8 +219,8 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
     toggleFocus,
     revealRightDockPanel,
     openTab,
+    open,
     onSelectCourse,
-    setSelectedQuestionId,
     focusBlock,
   ]);
 
@@ -229,6 +232,7 @@ export function CommandPalette({ open, onClose, onSelectCourse }: CommandPalette
         (it) =>
           it.title.toLowerCase().includes(q) ||
           (it.subtitle ?? "").toLowerCase().includes(q) ||
+          (it.keywords ?? "").toLowerCase().includes(q) ||
           it.group.toLowerCase().includes(q)
       )
       .slice(0, 24);

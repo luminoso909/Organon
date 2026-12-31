@@ -479,7 +479,17 @@ def detect_mineru_available(command: str = "mineru") -> bool:
     return _resolve_binary_in_shell(cmd) is not None
 
 
-def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
+def selected_workspace(db: Database) -> GeneralSettings | None:
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key='selected_workspace'"
+        ).fetchone()
+    return GeneralSettings.model_validate_json(row[0]) if row else None
+
+
+def apply_general_paths_to_app(
+    app: object, general: GeneralSettings, *, prepare_only: bool = False
+) -> None:
     """Hot-apply user-configured storage paths to running services."""
     state = getattr(app, "state", None)
     if state is None:
@@ -498,6 +508,9 @@ def apply_general_paths_to_app(app: object, general: GeneralSettings) -> None:
     ):
         if value.strip():
             Path(value).expanduser().resolve().mkdir(parents=True, exist_ok=True)
+    if prepare_only:
+        (Path(general.data_root) / "profile").mkdir(parents=True, exist_ok=True)
+        return
     if general.data_root.strip():
         root = Path(general.data_root).expanduser().resolve()
         cfg.data_dir = root
@@ -584,6 +597,19 @@ async def health(request: Request) -> dict[str, object]:
     }
 
 
+def _detect_legacy_data_dir(active_db_path: Path) -> str | None:
+    """Detect legacy v1.1.0 ~/projects/data/organon.db when running from a different data root."""
+    try:
+        legacy_dir = (Path.home() / "projects" / "data").resolve()
+        legacy_db = legacy_dir / "organon.db"
+        active_dir = active_db_path.resolve().parent
+        if legacy_db.is_file() and legacy_dir != active_dir:
+            return str(legacy_dir)
+    except OSError:
+        return None
+    return None
+
+
 @router.get("/settings", response_model=SettingsResponse)
 async def get_settings(request: Request) -> SettingsResponse:
     db: Database = request.app.state.db
@@ -596,12 +622,16 @@ async def get_settings(request: Request) -> SettingsResponse:
         if auto_found and not settings.models.registered_cli_agents:
             settings.models.registered_cli_agents = auto_found
             save_settings(db, settings)
+    if request.app.state.pending_workspace:
+        settings.general = request.app.state.pending_workspace
     return SettingsResponse(
         settings=settings,
         cli_agents=detect_cli_agents(),
         provider_status=build_provider_status(settings),
         vec_available=db.vec_available,
         mineru_available=detect_mineru_available(settings.rag.mineru_command),
+        legacy_data_dir=_detect_legacy_data_dir(db.db_path),
+        requires_restart=Path(settings.general.data_root).resolve() != db.db_path.parent,
     )
 
 
@@ -769,8 +799,19 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
             ),
             onboarding_completed=payload.general.onboarding_completed,
         )
+        # Guard: archives_dir must never sit inside courses_dir or questions_dir
+        arch_p = Path(updated.general.archives_dir).resolve()
+        for forbidden in (
+            Path(updated.general.courses_dir).resolve(),
+            Path(updated.general.questions_dir).resolve(),
+        ):
+            if arch_p == forbidden or arch_p.is_relative_to(forbidden):
+                raise HTTPException(
+                    400, "归档目录不能位于课程目录或题库目录内部，请选择独立路径"
+                )
         try:
-            apply_general_paths_to_app(request.app, updated.general)
+            switching = resolved_root != db.db_path.parent
+            apply_general_paths_to_app(request.app, updated.general, prepare_only=switching)
         except OSError as exc:
             raise HTTPException(400, f"无法使用存储目录：{exc}") from exc
     if payload.models is not None:
@@ -783,7 +824,17 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
         if secrets != existing:
             _write_secrets(db, secrets)
     try:
+        selection = updated.general
+        if payload.general is not None and switching:
+            updated.general = current.general
         save_settings(db, updated)
+        if payload.general is not None:
+            with request.app.state.launch_db.session() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings(key,value_json) "
+                    "VALUES ('selected_workspace', ?)", (selection.model_dump_json(),),
+                )
+            request.app.state.pending_workspace = selection if switching else None
     except Exception:
         if payload.general is not None:
             apply_general_paths_to_app(request.app, current.general)
@@ -792,11 +843,17 @@ async def patch_settings(payload: SettingsPatchRequest, request: Request) -> Set
     if watcher_mgr is not None:
         await watcher_mgr.restart_if_paths_changed()
     reloaded = load_settings(db, default_general=default_gen)
+    requires_restart = request.app.state.pending_workspace is not None
+    if requires_restart:
+        reloaded.general = request.app.state.pending_workspace
     return SettingsResponse(
         settings=reloaded,
         cli_agents=detect_cli_agents(),
         provider_status=build_provider_status(reloaded),
         vec_available=db.vec_available,
+        mineru_available=detect_mineru_available(reloaded.rag.mineru_command),
+        legacy_data_dir=_detect_legacy_data_dir(db.db_path),
+        requires_restart=requires_restart,
     )
 
 
@@ -848,6 +905,8 @@ async def upload_profile_avatar(
         cli_agents=detect_cli_agents(),
         provider_status=build_provider_status(reloaded),
         vec_available=db.vec_available,
+        mineru_available=detect_mineru_available(reloaded.rag.mineru_command),
+        legacy_data_dir=_detect_legacy_data_dir(db.db_path),
     )
 
 
@@ -881,6 +940,8 @@ async def delete_profile_avatar(request: Request) -> SettingsResponse:
         cli_agents=detect_cli_agents(),
         provider_status=build_provider_status(reloaded),
         vec_available=db.vec_available,
+        mineru_available=detect_mineru_available(reloaded.rag.mineru_command),
+        legacy_data_dir=_detect_legacy_data_dir(db.db_path),
     )
 
 

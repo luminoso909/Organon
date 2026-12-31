@@ -37,6 +37,7 @@ interface FocusState {
   running: boolean;
   seconds: number;
   elapsedSeconds: number;
+  startedAt: number;
   capsuleVisible: boolean;
   boundCourseId: string | null;
   boundCourseTitle: string;
@@ -53,7 +54,8 @@ interface FocusState {
   bindCourse: (courseId: string | null, courseTitle: string) => void;
 }
 
-export const useFocusStore = create<FocusState>((set) => ({
+export const useFocusStore = create<FocusState>((set, get) => ({
+  startedAt: 0,
   mode: "pomodoro25",
   running: false,
   seconds: MODE_DEFAULT_SECONDS.pomodoro25,
@@ -70,14 +72,18 @@ export const useFocusStore = create<FocusState>((set) => ({
       seconds: MODE_DEFAULT_SECONDS[mode],
       elapsedSeconds: 0,
     }),
-  toggleRunning: () =>
-    set((s) => ({
-      running: !s.running,
-      capsuleVisible: true,
-    })),
-  start: () => set({ running: true, capsuleVisible: true }),
-  pause: () => set({ running: false }),
-  stop: () =>
+  toggleRunning: () => get().running ? get().pause() : get().start(),
+  start: () => set((s) => ({
+    startedAt: s.running ? s.startedAt : Date.now() - s.elapsedSeconds * 1000,
+    running: true,
+    capsuleVisible: true,
+  })),
+  pause: () => {
+    get().tick();
+    set({ running: false });
+  },
+  stop: () => {
+    get().tick();
     set((s) => {
       const nextSessions =
         s.elapsedSeconds > 0
@@ -99,7 +105,8 @@ export const useFocusStore = create<FocusState>((set) => ({
         elapsedSeconds: 0,
         completedSessions: nextSessions,
       };
-    }),
+    });
+  },
   reset: () =>
     set((s) => ({
       running: false,
@@ -109,17 +116,17 @@ export const useFocusStore = create<FocusState>((set) => ({
   tick: () =>
     set((s) => {
       if (!s.running) return s;
-      const nextElapsed = s.elapsedSeconds + 1;
+      const nextElapsed = Math.max(s.elapsedSeconds, Math.floor((Date.now() - s.startedAt) / 1000));
       if (s.mode === "stopwatch") {
-        return { seconds: s.seconds + 1, elapsedSeconds: nextElapsed };
+        return { seconds: nextElapsed, elapsedSeconds: nextElapsed };
       }
-      if (s.seconds <= 1) {
+      if (nextElapsed >= MODE_DEFAULT_SECONDS[s.mode]) {
         const record: FocusSessionRecord = {
           id: `focus-${Date.now().toString(36)}`,
           courseId: s.boundCourseId,
           courseTitle: s.boundCourseTitle,
           mode: s.mode,
-          durationSeconds: nextElapsed,
+          durationSeconds: MODE_DEFAULT_SECONDS[s.mode],
           finishedAt: new Date().toISOString(),
         };
         return {
@@ -129,7 +136,7 @@ export const useFocusStore = create<FocusState>((set) => ({
           completedSessions: [record, ...s.completedSessions].slice(0, 50),
         };
       }
-      return { seconds: s.seconds - 1, elapsedSeconds: nextElapsed };
+      return { seconds: MODE_DEFAULT_SECONDS[s.mode] - nextElapsed, elapsedSeconds: nextElapsed };
     }),
   setCapsuleVisible: (visible) => set({ capsuleVisible: visible }),
   bindCourse: (courseId, courseTitle) =>

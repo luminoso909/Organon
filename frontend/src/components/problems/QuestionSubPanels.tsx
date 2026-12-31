@@ -322,7 +322,7 @@ export function QuestionInteractivePanel({
   question,
   fillHeight = false,
 }: QuestionPanelCommonProps) {
-  return <QuestionPracticeBox question={question} fillHeight={fillHeight} />;
+  return <QuestionPracticeBox key={question?.id} question={question} fillHeight={fillHeight} />;
 }
 
 /** Live-synced wrapper for RightDock or standalone Main Tab */

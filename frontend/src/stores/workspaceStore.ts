@@ -559,8 +559,9 @@ interface WorkspaceState {
   activePrimaryTabId: string | null;
   draggingTab: DraggingTabState | null;
 
-  // Settings navigation memory
+  // Settings navigation memory & floating modal window
   activeSettingsSection: SettingsSection;
+  settingsModalOpen: boolean;
   settingsScrollTopBySection: Record<SettingsSection, number>;
 
   // Cross-panel interaction signals
@@ -568,6 +569,7 @@ interface WorkspaceState {
     chapterId: string;
     blockId: string;
     quoteText?: string;
+    quoteOffset?: number;
     nonce: number;
   } | null;
   pendingChatRefs: ChatReference[];
@@ -621,6 +623,8 @@ interface WorkspaceState {
   updateTabTitle: (tabId: string, title: string) => void;
 
   setActiveSettingsSection: (section: SettingsSection) => void;
+  openSettingsModal: (section?: SettingsSection) => void;
+  closeSettingsModal: () => void;
   setSettingsScrollTop: (section: SettingsSection, scrollTop: number) => void;
 
   focusBlock: (
@@ -628,7 +632,8 @@ interface WorkspaceState {
     blockId: string,
     chapterTitle?: string,
     courseId?: string,
-    quoteText?: string
+    quoteText?: string,
+    quoteOffset?: number
   ) => void;
   addChatReference: (ref: ChatReference) => void;
   removeChatReference: (refId: string) => void;
@@ -668,6 +673,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   draggingTab: null,
 
   activeSettingsSection: loadInitialSettingsSection(),
+  settingsModalOpen: false,
   settingsScrollTopBySection: {
     general: 0,
     appearance: 0,
@@ -903,13 +909,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })),
 
   openTab: (tab, targetPaneId) => {
+    if (tab.kind === "settings") {
+      set({ settingsModalOpen: true });
+      return;
+    }
     const { layoutRoot, focusedPaneId } = get();
     let destLeaf: LeafPaneNode | null = null;
 
     if (targetPaneId) {
       destLeaf = findLeaf(layoutRoot, targetPaneId);
     }
-    if (!destLeaf && (tab.kind === "settings" || tab.kind === "welcome")) {
+    if (!destLeaf && tab.kind === "welcome") {
       destLeaf = findLeafWithTab(layoutRoot, tab.id);
     }
     if (!destLeaf) {
@@ -1220,6 +1230,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ activeSettingsSection: section });
   },
 
+  openSettingsModal: (section) => {
+    if (section) {
+      try {
+        window.localStorage.setItem(SETTINGS_SECTION_STORAGE_KEY, section);
+      } catch {
+        // Ignore
+      }
+      set({ activeSettingsSection: section, settingsModalOpen: true });
+    } else {
+      set({ settingsModalOpen: true });
+    }
+  },
+
+  closeSettingsModal: () => set({ settingsModalOpen: false }),
+
   setSettingsScrollTop: (section, scrollTop) =>
     set((s) => ({
       settingsScrollTopBySection: {
@@ -1228,7 +1253,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       },
     })),
 
-  focusBlock: (chapterId, blockId, chapterTitle, courseId, quoteText) => {
+  focusBlock: (chapterId, blockId, chapterTitle, courseId, quoteText, quoteOffset) => {
     const tabId = `chapter:${chapterId}`;
     const existingLeaf = findLeafWithTab(get().layoutRoot, tabId);
     const existingTab = existingLeaf?.tabs.find((t) => t.id === tabId);
@@ -1243,7 +1268,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       existingLeaf?.id
     );
     set({
-      highlightedBlock: { chapterId, blockId, quoteText, nonce: Date.now() },
+      highlightedBlock: { chapterId, blockId, quoteText, quoteOffset, nonce: Date.now() },
     });
   },
 

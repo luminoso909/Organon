@@ -25,8 +25,10 @@ import {
   ActiveQuestionIdeaPanel,
   ActiveQuestionInteractivePanel,
 } from "@/components/problems/QuestionSubPanels";
+import { SettingsView } from "@/components/settings/SettingsView";
 import { LeftSidebar } from "@/components/sidebar/LeftSidebar";
 import { TerminalPanel } from "@/components/terminal/TerminalPanel";
+import { applyThemeToDocument } from "@/lib/themeEngine";
 import { useOrganonEvents } from "@/lib/useOrganonEvents";
 import { useCourseStore } from "@/stores/courseStore";
 import { useFocusStore } from "@/stores/focusStore";
@@ -67,7 +69,18 @@ export function App() {
   const leftCollapsed = useWorkspaceStore((s) => s.leftCollapsed);
   const leftWidth = useWorkspaceStore((s) => s.leftWidth);
   const toggleLeft = useWorkspaceStore((s) => s.toggleLeft);
+  const settingsModalOpen = useWorkspaceStore((s) => s.settingsModalOpen);
+  const closeSettingsModal = useWorkspaceStore((s) => s.closeSettingsModal);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (!settingsModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeSettingsModal();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsModalOpen, closeSettingsModal]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [selectedTagFilter, setSelectedTagFilter] = useState<string | null>(null);
   const [overviewNotice, setOverviewNotice] = useState<{ ok: boolean; text: string } | null>(
@@ -129,11 +142,23 @@ export function App() {
     }
   }, [activePrimaryTabId, loadLibrary]);
 
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const sync = () => {
+      const { appearance } = useSettingsStore.getState().settings;
+      if (appearance.mode === "system") {
+        useSettingsStore.setState({ effectiveMode: applyThemeToDocument(appearance) });
+      }
+    };
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
+
   // Global desktop/web keyboard shortcuts
   useEffect(() => {
     const isEditableTarget = (target: EventTarget | null): boolean => {
-      const el = target as HTMLElement | null;
-      if (!el) return false;
+      if (!(target instanceof HTMLElement)) return false;
+      const el = target;
       const tag = el.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
       if (el.isContentEditable) return true;
@@ -142,6 +167,7 @@ export function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || isEditableTarget(e.target)) return;
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
@@ -164,7 +190,7 @@ export function App() {
           return;
         }
         // Cmd/Ctrl + B: Toggle left sidebar
-        if (!e.shiftKey && key === "b" && !isEditableTarget(e.target)) {
+        if (!e.shiftKey && key === "b") {
           e.preventDefault();
           useWorkspaceStore.getState().toggleLeft();
           return;
@@ -176,7 +202,7 @@ export function App() {
           return;
         }
         // Cmd/Ctrl + J or Cmd/Ctrl + \: Toggle right dock
-        if (!e.shiftKey && (key === "j" || e.key === "\\") && !isEditableTarget(e.target)) {
+        if (!e.shiftKey && (key === "j" || e.key === "\\")) {
           e.preventDefault();
           useWorkspaceStore.getState().toggleRight();
           return;
@@ -188,7 +214,7 @@ export function App() {
           return;
         }
         // Cmd/Ctrl + 1..6: Quick switch top-level views
-        if (!e.shiftKey && !isEditableTarget(e.target)) {
+        if (!e.shiftKey) {
           if (e.key === "1") {
             e.preventDefault();
             useWorkspaceStore.getState().openTab({ id: "courses", kind: "courses", title: "课程" });
@@ -234,7 +260,7 @@ export function App() {
       }
 
       // Alt + [ / ]: Previous / next tab (works reliably in browsers too)
-      if (e.altKey && !mod && !isEditableTarget(e.target)) {
+      if (e.altKey && !mod) {
         if (e.key === "[") {
           e.preventDefault();
           useWorkspaceStore.getState().cycleTab(-1);
@@ -364,7 +390,7 @@ export function App() {
     }
 
     if (tab.kind === "library-doc" && tab.libraryItemId) {
-      return <DocumentViewerTab docId={tab.libraryItemId} source="library" />;
+      return <DocumentViewerTab key={tab.id} docId={tab.libraryItemId} source="library" />;
     }
 
     if (tab.kind === "kb") {
@@ -379,7 +405,7 @@ export function App() {
     }
 
     if (tab.kind === "kb-doc" && tab.docId) {
-      return <DocumentViewerTab docId={tab.docId} />;
+      return <DocumentViewerTab key={tab.id} docId={tab.docId} />;
     }
 
     if (tab.kind === "notes") {
@@ -391,12 +417,18 @@ export function App() {
     }
 
     if (tab.kind === "course-outline" && tab.courseId) {
-      return <CourseOutlineView courseId={tab.courseId} />;
+      return <CourseOutlineView key={tab.courseId} courseId={tab.courseId} />;
     }
 
     if (tab.kind === "chapter" && tab.chapterId) {
       const resolvedCourseId = tab.courseId ?? activeCourseId ?? "";
-      return <ChapterView courseId={resolvedCourseId} chapterId={tab.chapterId} />;
+      return (
+        <ChapterView
+          key={tab.chapterId}
+          courseId={resolvedCourseId}
+          chapterId={tab.chapterId}
+        />
+      );
     }
 
     if (tab.kind === "problems") {
@@ -907,6 +939,28 @@ export function App() {
         onClose={() => setPaletteOpen(false)}
         onSelectCourse={handleSelectCourse}
       />
+
+      {settingsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "rgba(15, 23, 42, 0.36)", backdropFilter: "blur(4px)" }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) closeSettingsModal();
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="设置"
+            className="w-[min(960px,92vw)] h-[min(740px,84vh)] rounded-2xl border shadow-2xl overflow-hidden"
+            style={{ background: "var(--org-surface)", borderColor: "var(--org-border)" }}
+          >
+            <ErrorBoundary fallbackTitle="设置窗口异常">
+              <SettingsView onClose={closeSettingsModal} />
+            </ErrorBoundary>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialogHost />
     </>

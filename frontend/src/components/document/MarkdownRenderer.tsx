@@ -16,6 +16,9 @@ interface MarkdownRendererProps {
 }
 
 interface MarkdownCtxValue {
+  source: string;
+  offset?: number;
+  end?: number;
   ideas: IdeaAnnotation[];
   onHoverIdeaRef: React.MutableRefObject<((idea: IdeaAnnotation, rect: DOMRect) => void) | undefined>;
   onLeaveIdeaRef: React.MutableRefObject<(() => void) | undefined>;
@@ -128,28 +131,30 @@ function highlightIdeasOnly(
   const quotes = ideas.filter((i) => i.quote_text && i.quote_text.trim().length >= 2);
   if (!quotes.length) return text;
 
-  let segments: (string | { idea: IdeaAnnotation; text: string })[] = [text];
-  for (const idea of quotes) {
+  const segments: (string | { idea: IdeaAnnotation; text: string })[] = [];
+  const hits = quotes.map(idea => {
     const needle = idea.quote_text.trim();
-    const nextSegments: typeof segments = [];
-    for (const seg of segments) {
-      if (typeof seg !== "string") {
-        nextSegments.push(seg);
-        continue;
-      }
-      const idx = seg.indexOf(needle);
-      if (idx === -1) {
-        nextSegments.push(seg);
-      } else {
-        if (idx > 0) nextSegments.push(seg.slice(0, idx));
-        nextSegments.push({ idea, text: needle });
-        if (idx + needle.length < seg.length) {
-          nextSegments.push(seg.slice(idx + needle.length));
-        }
+    const start = idea.anchor?.start_offset;
+    const anchored = start != null && ctx.source.startsWith(needle, start);
+    let idx = text.indexOf(needle);
+    if (anchored && ctx.offset != null) {
+      if (start < ctx.offset || start >= (ctx.end ?? ctx.source.length)) idx = -1;
+      else {
+        // Entities and escapes change rendered lengths. Match by occurrence within this node.
+        const before = ctx.source.slice(ctx.offset, start).split(needle).length - 1;
+        for (let n = 0; n < before && idx >= 0; n++) idx = text.indexOf(needle, idx + needle.length);
       }
     }
-    segments = nextSegments;
+    return { idea, needle, idx };
+  }).sort((a, b) => a.idx - b.idx);
+  let cursor = 0;
+  for (const { idea, needle, idx } of hits) {
+    if (idx < cursor || !text.startsWith(needle, idx)) continue;
+    if (idx > cursor) segments.push(text.slice(cursor, idx));
+    segments.push({ idea, text: needle });
+    cursor = idx + needle.length;
   }
+  if (cursor < text.length) segments.push(text.slice(cursor));
 
   if (segments.length === 1 && typeof segments[0] === "string") return text;
 
@@ -222,11 +227,13 @@ function highlightTextNode(
 
 function processChildren(
   children: React.ReactNode,
-  ctx: MarkdownCtxValue | null
+  ctx: MarkdownCtxValue | null,
+  nodes: { position?: { start: { offset?: number }; end: { offset?: number } } }[] = []
 ): React.ReactNode {
-  return React.Children.map(children, (child) => {
-    if (typeof child === "string") {
-      return highlightTextNode(child, ctx);
+  return React.Children.map(children, (child, index) => {
+    if (typeof child === "string" && ctx) {
+      const pos = nodes[index]?.position;
+      return highlightTextNode(child, { ...ctx, offset: pos?.start.offset, end: pos?.end.offset });
     }
     return child;
   });
@@ -237,10 +244,11 @@ function processChildren(
 function makeStableTag(Tag: "p" | "li" | "blockquote" | "td" | "strong" | "em") {
   return function StableMarkdownTag({
     children,
+    node,
     ...props
-  }: React.HTMLAttributes<HTMLElement>) {
+  }: React.HTMLAttributes<HTMLElement> & { node?: { children: Parameters<typeof processChildren>[2] } }) {
     const ctx = useContext(MarkdownCtx);
-    const processed = processChildren(children, ctx);
+    const processed = processChildren(children, ctx, node?.children);
     return React.createElement(Tag, props, processed);
   };
 }
@@ -277,11 +285,12 @@ function MarkdownRendererInner({
   const ctxValue = useMemo<MarkdownCtxValue>(
     () => ({
       ideas,
+      source: content,
       onHoverIdeaRef,
       onLeaveIdeaRef,
       onClickRefRef,
     }),
-    [ideas]
+    [ideas, content]
   );
 
   const normalizedContent = useMemo(

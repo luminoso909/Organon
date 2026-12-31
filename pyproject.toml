@@ -20,6 +20,7 @@ dependencies = [
     "watchfiles>=1.0.0",
     "python-multipart>=0.0.20",
     "mobi>=0.4.1",
+    "pillow>=11",
 ]
 
 [project.optional-dependencies]

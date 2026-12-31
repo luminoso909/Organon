@@ -5,7 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { AlertTriangle, RefreshCw, SlidersHorizontal, X } from "lucide-react";
 import { apiFetch, openLocalSocket } from "@/api/client";
 import { deriveXtermTheme, FONT_THEME_STACKS } from "@/lib/themeEngine";
-import { showTerminalBusyAlert } from "@/stores/confirmStore";
+import { confirmAction, showTerminalBusyAlert } from "@/stores/confirmStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 
@@ -206,6 +206,49 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
     }
   }, [appearance]);
 
+  // Guard browser-level page reload / close only while a terminal process is running
+  useEffect(() => {
+    if (!terminalBusy) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [terminalBusy]);
+
+  const handleRefreshTerminal = async () => {
+    let busy = terminalBusy;
+    let proc = terminalProcess;
+    if (!busy) {
+      try {
+        const status = await apiFetch<{ connected: boolean; busy: boolean; process: string }>(
+          "/api/terminal/status"
+        );
+        setTerminalStatus(status);
+        busy = status.busy;
+        proc = status.process;
+      } catch {
+        // Fall back to local state if status endpoint fails
+      }
+    }
+    if (!busy) {
+      setReconnectNonce((n) => n + 1);
+      return;
+    }
+    const procLabel = proc ? `（${proc}）` : "";
+    const ok = await confirmAction({
+      title: "确认刷新终端？",
+      description: `当前终端有进程正在运行${procLabel}，刷新将中断该进程并重新连接终端。是否确认刷新？`,
+      confirmLabel: "确认刷新",
+      cancelLabel: "取消",
+      danger: true,
+    });
+    if (ok) {
+      setReconnectNonce((n) => n + 1);
+    }
+  };
+
   const sendQuickShortcut = async (shortcut: TerminalShortcut) => {
     if (terminalBusy) {
       showBusyWarning(terminalProcess);
@@ -297,15 +340,12 @@ export function TerminalPanel({ activeCourseId }: TerminalPanelProps) {
           ))}
           <button
             type="button"
-            onClick={() => {
-              if (terminalBusy) {
-                showBusyWarning(terminalProcess);
-                void showTerminalBusyAlert(terminalProcess);
-                return;
-              }
-              setReconnectNonce((n) => n + 1);
-            }}
-            title="重启终端"
+            onClick={() => void handleRefreshTerminal()}
+            title={
+              terminalBusy
+                ? `当前正在运行（${terminalProcess || "进程"}），点击将询问是否确认刷新终端`
+                : "刷新并重启终端"
+            }
             className="org-icon-btn w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer"
             style={{ background: "var(--org-surface)" }}
           >

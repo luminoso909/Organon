@@ -26,5 +26,31 @@ export default defineConfig({
   build: {
     outDir: "../backend/organon/static",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("/node_modules/katex/")) return "vendor-katex";
+          if (id.includes("@xterm")) return "vendor-xterm";
+          if (id.includes("shiki") && !id.includes("/langs/")) return "vendor-shiki";
+          if (
+            id.includes("react-markdown") ||
+            id.includes("remark-") ||
+            id.includes("rehype-") ||
+            id.includes("mdast") ||
+            id.includes("hast") ||
+            id.includes("micromark") ||
+            id.includes("unified")
+          ) {
+            return "vendor-markdown";
+          }
+          if (id.includes("lucide-react")) return "vendor-icons";
+          if (id.includes("react-dom") || id.includes("/react/") || id.includes("zustand")) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

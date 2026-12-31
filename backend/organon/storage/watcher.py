@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 def sync_chapter_file_to_db(
     db: Database, chapter_path: Path, course_fs: CourseFS | None = None,
-    *, expected_id: str | None = None,
+    *, expected_id: str | None = None, restoring: bool = False,
 ) -> str | None:
     """Sync an edited chapter JSON file back into SQLite chapter_blocks & chapter HTML."""
     data = read_json(chapter_path)
@@ -37,7 +37,8 @@ def sync_chapter_file_to_db(
     if not isinstance(data.get("title", ""), str):
         return None
     blocks_data = data["blocks"]
-    if not isinstance(blocks_data, list) or not blocks_data:
+    draft = restoring and data.get("status") == "planned"
+    if not isinstance(blocks_data, list) or (not draft and not blocks_data):
         return None
     seen = set()
     for blk in blocks_data:
@@ -48,7 +49,7 @@ def sync_chapter_file_to_db(
             not isinstance(bid, str) or not bid.strip() or bid in seen
             or blk.get("chapter_id", chapter_id) != chapter_id
             or blk.get("block_type") not in ("markdown", "code", "interactive")
-            or not isinstance(blk.get("content"), str) or not blk["content"].strip()
+            or not isinstance(blk.get("content"), str) or (not draft and not blk["content"].strip())
             or not isinstance(blk.get("meta", {}), dict)
         ):
             return None

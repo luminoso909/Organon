@@ -1,4 +1,10 @@
-import React, { useEffect, useId, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  collectInteractiveThemePayload,
+  injectInteractiveThemeBridge,
+  INTERACTIVE_THEME_SYNC_MSG,
+} from "@/lib/themeEngine";
+import { useSettingsStore } from "@/stores/settingsStore";
 
 interface AutoHeightIframeProps {
   title: string;
@@ -120,12 +126,38 @@ function AutoHeightIframeInner({
   className = "",
 }: AutoHeightIframeProps) {
   const frameId = useId();
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState<number>(Math.max(minHeight, 420));
+  const appearance = useSettingsStore((s) => s.settings.appearance);
 
-  const enhancedSrcDoc = useMemo(
-    () => injectAutoHeightBridge(html, frameId, maxHeight),
-    [html, frameId, maxHeight]
+  const themePayload = useMemo(
+    () => collectInteractiveThemePayload(appearance),
+    [appearance]
   );
+  const initialThemeRef = useRef(themePayload);
+  initialThemeRef.current = themePayload;
+
+  // Inject initial theme snapshot + auto-height bridge ONLY when html changes
+  // so switching themes updates CSS variables live without reloading widget state.
+  const enhancedSrcDoc = useMemo(() => {
+    const withTheme = injectInteractiveThemeBridge(html, initialThemeRef.current);
+    return injectAutoHeightBridge(withTheme, frameId, maxHeight);
+  }, [html, frameId, maxHeight]);
+
+  const postThemeToIframe = useCallback(() => {
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: INTERACTIVE_THEME_SYNC_MSG, ...themePayload },
+        "*"
+      );
+    } catch {
+      // ignore cross-frame errors
+    }
+  }, [themePayload]);
+
+  useEffect(() => {
+    postThemeToIframe();
+  }, [postThemeToIframe]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
@@ -143,12 +175,14 @@ function AutoHeightIframeInner({
 
   return (
     <div
-      className={`w-full bg-white overflow-hidden transition-[height] duration-150 ${className}`}
-      style={{ height }}
+      className={`w-full overflow-hidden transition-[height] duration-150 ${className}`}
+      style={{ height, background: "var(--org-surface)" }}
     >
       <iframe
+        ref={iframeRef}
         title={title}
         srcDoc={enhancedSrcDoc}
+        onLoad={postThemeToIframe}
         sandbox="allow-scripts"
         className="w-full h-full border-0 block"
       />

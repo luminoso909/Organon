@@ -120,11 +120,13 @@ interface SettingsState {
   providerStatus: ProviderRuntimeStatus[];
   vecAvailable: boolean;
   mineruAvailable: boolean;
+  legacyDataDir: string | null;
+  requiresRestart: boolean;
   about: AboutResponse | null;
   saving: boolean;
   loadSettings: () => Promise<void>;
   loadAbout: () => Promise<void>;
-  updateGeneral: (general: GeneralSettings) => Promise<void>;
+  updateGeneral: (general: GeneralSettings) => Promise<SettingsResponse>;
   updateProfile: (profile: ProfileSettings) => Promise<void>;
   uploadAvatar: (file: File) => Promise<void>;
   deleteAvatar: () => Promise<void>;
@@ -155,6 +157,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   providerStatus: [],
   vecAvailable: false,
   mineruAvailable: false,
+  legacyDataDir: null,
+  requiresRestart: false,
   about: null,
   saving: false,
 
@@ -171,6 +175,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         providerStatus: resp.provider_status,
         vecAvailable: resp.vec_available,
         mineruAvailable: Boolean(resp.mineru_available),
+        legacyDataDir: resp.legacy_data_dir ?? null,
+        requiresRestart: Boolean(resp.requires_restart),
       });
     } catch (err) {
       set({ loaded: false, loadError: String(err) });
@@ -199,7 +205,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         providerStatus: resp.provider_status,
         vecAvailable: resp.vec_available,
         mineruAvailable: Boolean(resp.mineru_available),
+        legacyDataDir: resp.legacy_data_dir ?? null,
+        requiresRestart: Boolean(resp.requires_restart),
       });
+      return resp;
     } finally {
       set({ saving: false });
     }
