@@ -69,8 +69,13 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
   const [viewMode, setViewMode] = useState<"pdf" | "markdown">("markdown");
   const [tocOpen, setTocOpen] = useState(true);
   const [activePage, setActivePage] = useState<number>(1);
+  const [activeTocIdx, setActiveTocIdx] = useState<number | null>(null);
   const [pdfPageAnchor, setPdfPageAnchor] = useState<number | null>(null);
   const pageRefs = useRef<Record<number, HTMLElement | null>>({});
+  const markdownScrollRef = useRef<HTMLDivElement | null>(null);
+  const markdownScrollTopRef = useRef<number>(0);
+  const lastPdfSyncedPageRef = useRef<number>(1);
+  const pdfVisitedRef = useRef<boolean>(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -88,7 +93,11 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
         setViewMode(isPdf ? "pdf" : "markdown");
         setTocOpen(data.toc.length > 0 && !isPdf);
         setActivePage(1);
+        setActiveTocIdx(null);
         setPdfPageAnchor(null);
+        markdownScrollTopRef.current = 0;
+        lastPdfSyncedPageRef.current = 1;
+        pdfVisitedRef.current = isPdf;
       })
       .catch((err) => {
         if (!cancelled) setError(String(err));
@@ -147,17 +156,90 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
     return (doc?.parser_type || "DOC").toUpperCase();
   }, [doc?.file_ext, doc?.parser_type]);
 
-  const handleJumpToPage = (pageNum: number) => {
-    setActivePage(pageNum);
-    if (viewMode === "pdf") {
-      setPdfPageAnchor(pageNum);
+  const scrollToMarkdownPage = (pageNum: number, forceInstant = false) => {
+    const el = pageRefs.current[pageNum];
+    const container = markdownScrollRef.current;
+    if (!el) return;
+    if (forceInstant || !container) {
+      el.scrollIntoView({ behavior: "instant", block: "start" });
       return;
     }
-    const el = pageRefs.current[pageNum];
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    const dist = Math.abs(el.getBoundingClientRect().top - container.getBoundingClientRect().top);
+    const behavior: ScrollBehavior = dist > container.clientHeight * 1.2 ? "instant" : "smooth";
+    el.scrollIntoView({ behavior, block: "start" });
+  };
+
+  const handleJumpToPage = (pageNum: number, tocIdx?: number) => {
+    setActivePage(pageNum);
+    setActiveTocIdx(tocIdx ?? null);
+    if (viewMode === "pdf") {
+      setPdfPageAnchor(pageNum);
+      lastPdfSyncedPageRef.current = pageNum;
+      return;
+    }
+    scrollToMarkdownPage(pageNum);
+  };
+
+  const handleSwitchViewMode = (nextMode: "pdf" | "markdown") => {
+    if (nextMode === viewMode) return;
+    if (viewMode === "markdown" && markdownScrollRef.current) {
+      markdownScrollTopRef.current = markdownScrollRef.current.scrollTop;
+    }
+    if (nextMode === "pdf") {
+      pdfVisitedRef.current = true;
+      // Sync PDF page only if user moved to a different page in parsed text
+      if (activePage !== lastPdfSyncedPageRef.current) {
+        setPdfPageAnchor(activePage);
+        lastPdfSyncedPageRef.current = activePage;
+      }
+      setViewMode("pdf");
+      return;
+    }
+    setViewMode("markdown");
+    requestAnimationFrame(() => {
+      if (activePage > 1 && pageRefs.current[activePage]) {
+        scrollToMarkdownPage(activePage, true);
+      } else if (markdownScrollRef.current && markdownScrollTopRef.current > 0) {
+        markdownScrollRef.current.scrollTop = markdownScrollTopRef.current;
+      }
+    });
+  };
+
+  const handleMarkdownScroll = () => {
+    const container = markdownScrollRef.current;
+    if (!container || sections.length <= 1) return;
+    markdownScrollTopRef.current = container.scrollTop;
+    const containerTop = container.getBoundingClientRect().top + 48;
+    let current = sections[0].pageNumber;
+    for (const sec of sections) {
+      const el = pageRefs.current[sec.pageNumber];
+      if (!el) continue;
+      if (el.getBoundingClientRect().top <= containerTop) {
+        current = sec.pageNumber;
+      } else {
+        break;
+      }
+    }
+    if (current !== activePage) {
+      setActivePage(current);
+      setActiveTocIdx(null);
     }
   };
+
+  const resolvedActiveTocIdx = useMemo(() => {
+    if (activeTocIdx !== null && activeTocIdx >= 0 && activeTocIdx < displayToc.length) {
+      return activeTocIdx;
+    }
+    // Highlight only a single best-matching TOC entry (avoid multi-highlight when entries share a page)
+    const exactIdx = displayToc.findIndex((item) => item.page === activePage);
+    if (exactIdx !== -1) return exactIdx;
+    let fallback = -1;
+    for (let i = 0; i < displayToc.length; i++) {
+      if (displayToc[i].page <= activePage) fallback = i;
+      else break;
+    }
+    return fallback;
+  }, [activeTocIdx, displayToc, activePage]);
 
   if (loading) {
     return (
@@ -244,7 +326,7 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
             >
               <button
                 type="button"
-                onClick={() => setViewMode("pdf")}
+                onClick={() => handleSwitchViewMode("pdf")}
                 className="px-2.5 py-1 rounded-lg cursor-pointer transition-colors font-medium"
                 style={{
                   background: viewMode === "pdf" ? "var(--org-accent-soft)" : "transparent",
@@ -255,7 +337,7 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
               </button>
               <button
                 type="button"
-                onClick={() => setViewMode("markdown")}
+                onClick={() => handleSwitchViewMode("markdown")}
                 className="px-2.5 py-1 rounded-lg cursor-pointer transition-colors font-medium"
                 style={{
                   background: viewMode === "markdown" ? "var(--org-accent-soft)" : "transparent",
@@ -323,12 +405,12 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-0.5">
               {displayToc.map((item, idx) => {
-                const isActive = activePage === item.page;
+                const isActive = resolvedActiveTocIdx === idx;
                 return (
                   <button
                     key={`${item.page}-${idx}`}
                     type="button"
-                    onClick={() => handleJumpToPage(item.page)}
+                    onClick={() => handleJumpToPage(item.page, idx)}
                     style={{
                       paddingLeft: `${Math.min(3, Math.max(0, item.level - 1)) * 12 + 8}px`,
                       background: isActive ? "var(--org-accent-soft)" : "transparent",
@@ -350,48 +432,56 @@ export function DocumentViewerTab({ docId, source = "kb" }: DocumentViewerTabPro
           </aside>
         )}
 
-        <div className="flex-1 min-w-0 min-h-0 overflow-hidden">
-          {viewMode === "pdf" && pdfSrc ? (
+        <div className="flex-1 min-w-0 min-h-0 overflow-hidden relative">
+          {/* Keep raw PDF iframe mounted once visited so switching modes preserves exact PDF page/zoom */}
+          {isPdfCapable && pdfSrc && (viewMode === "pdf" || pdfVisitedRef.current) && (
             <iframe
               key={pdfSrc}
               src={pdfSrc}
               title={doc.title}
-              className="w-full h-full border-0 bg-white"
+              className={viewMode === "pdf" ? "w-full h-full border-0 bg-white" : "hidden"}
             />
-          ) : sections.length === 0 ? (
-            <div
-              className="h-full flex flex-col items-center justify-center gap-2 text-sm px-6 text-center"
-              style={{ color: "var(--org-muted)" }}
-            >
-              <FileText className="w-8 h-8 opacity-40" />
-              <p>该文档暂无可显示的解析文本。</p>
-            </div>
-          ) : (
-            <div className="h-full overflow-y-auto px-8 py-6">
-              <div className="org-content-container space-y-6">
-                {sections.map((sec) => (
-                  <section
-                    key={sec.pageNumber}
-                    ref={(el) => {
-                      pageRefs.current[sec.pageNumber] = el;
-                    }}
-                    className="rounded-xl border px-6 py-5 space-y-3"
-                    style={{ background: "var(--org-surface)" }}
-                  >
-                    {sections.length > 1 && (
-                      <div
-                        className="text-[11px] font-mono pb-2 border-b"
-                        style={{ color: "var(--org-muted)" }}
-                      >
-                        {doc.file_ext === ".pdf" ? `第 ${sec.pageNumber} 页` : `第 ${sec.pageNumber} 节`}
-                      </div>
-                    )}
-                    <MarkdownRenderer content={sec.markdown} />
-                  </section>
-                ))}
-              </div>
-            </div>
           )}
+
+          {viewMode === "markdown" &&
+            (sections.length === 0 ? (
+              <div
+                className="h-full flex flex-col items-center justify-center gap-2 text-sm px-6 text-center"
+                style={{ color: "var(--org-muted)" }}
+              >
+                <FileText className="w-8 h-8 opacity-40" />
+                <p>该文档暂无可显示的解析文本。</p>
+              </div>
+            ) : (
+              <div
+                ref={markdownScrollRef}
+                onScroll={handleMarkdownScroll}
+                className="h-full overflow-y-auto px-8 py-6"
+              >
+                <div className="org-content-container space-y-6">
+                  {sections.map((sec) => (
+                    <section
+                      key={sec.pageNumber}
+                      ref={(el) => {
+                        pageRefs.current[sec.pageNumber] = el;
+                      }}
+                      className="rounded-xl border px-6 py-5 space-y-3"
+                      style={{ background: "var(--org-surface)" }}
+                    >
+                      {sections.length > 1 && (
+                        <div
+                          className="text-[11px] font-mono pb-2 border-b"
+                          style={{ color: "var(--org-muted)" }}
+                        >
+                          {doc.file_ext === ".pdf" ? `第 ${sec.pageNumber} 页` : `第 ${sec.pageNumber} 节`}
+                        </div>
+                      )}
+                      <MarkdownRenderer content={sec.markdown} />
+                    </section>
+                  ))}
+                </div>
+              </div>
+            ))}
         </div>
       </div>
     </div>

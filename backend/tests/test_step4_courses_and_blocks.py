@@ -177,7 +177,8 @@ async def test_course_outline_and_block_streaming_persistence(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_archive_resume_and_clear(tmp_path):
+@pytest.mark.parametrize("crash", [False, True])
+async def test_archive_resume_and_clear(tmp_path, crash):
     app = create_app(tmp_path, enable_watcher=False)
     state = app.state
     client = TestClient(app)
@@ -204,12 +205,21 @@ async def test_archive_resume_and_clear(tmp_path):
     atomic_write_json(path, changed)
     assert client.post(f"/api/courses/{cid}/archive").status_code == 400
     assert read_json(path) == changed
+    atomic_write_json(path, dict(json.loads(original), chapters=[]))
+    assert client.post(f"/api/courses/{cid}/archive").status_code == 400
+    assert read_json(path)["chapters"] == []
     path.write_bytes(original)
     stream = svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM())
     async for name, _ in stream:
         if name == "block_saved":
             break
+    # Simulate startup recovery before the generator runs its normal cleanup.
+    chapter_path = state.course_fs.find_chapter_file(course["slug"], ch)
+    assert read_json(chapter_path)["status"] == "generating"
+    if crash:
+        svc.recover_interrupted_generations()
     await stream.aclose()
+    assert read_json(chapter_path)["status"] == "planned"
     blocks = roundtrip()
     assert blocks[0]["content"] and not blocks[1]["content"]
     async for _ in svc.generate_chapter_stream(ch, settings, llm_override=FakeLLM(), resume=True):

@@ -2258,26 +2258,54 @@ export function ProblemsView({
             className="rounded-2xl border border-dashed p-10 text-center max-w-md space-y-3"
             style={{ background: "var(--org-surface-subtle)" }}
           >
-            <div className="text-sm font-semibold">
-              {isChapterScoped && scopedQuestions.length === 0
-                ? "本章暂无练习题"
-                : "当前筛选下暂无练习题"}
-            </div>
-            <p className="text-xs leading-relaxed" style={{ color: "var(--org-muted)" }}>
-              {isChapterScoped
-                ? "点击右上角图标即可为本章节新生成一轮精选习题。"
-                : "请打开任意课程章节，或切换到「按课程章节」视图进入对应章节生成习题。"}
-            </p>
-            {isChapterScoped && chapterDetail && (
-              <button
-                type="button"
-                onClick={openNewRoundModal}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium cursor-pointer"
-                style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                新生成一轮题目
-              </button>
+            {scopedQuestions.length > 0 ? (
+              <>
+                <div className="text-sm font-semibold">当前筛选条件下暂无匹配题目</div>
+                <p className="text-xs leading-relaxed" style={{ color: "var(--org-muted)" }}>
+                  当前范围内共有 {scopedQuestions.length} 道练习题，但没有符合当前筛选条件的题目。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isChapterScoped) {
+                      setCourseFilter("__all__");
+                      setChapterFilter("__all__");
+                    }
+                    setRoundFilter("__all__");
+                    setDiffFilter("__all__");
+                    setTypeFilter("__all__");
+                    setStatusFilter("__all__");
+                    setFlaggedOnly(false);
+                    setKeyword("");
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium cursor-pointer"
+                  style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                >
+                  清除筛选
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="text-sm font-semibold">
+                  {isChapterScoped ? "本章暂无练习题" : "暂无练习题"}
+                </div>
+                <p className="text-xs leading-relaxed" style={{ color: "var(--org-muted)" }}>
+                  {isChapterScoped
+                    ? "点击下方按钮即可为本章节新生成一轮精选习题。"
+                    : "请打开任意课程章节，或切换到「按课程章节」视图进入对应章节生成习题。"}
+                </p>
+                {isChapterScoped && chapterDetail && (
+                  <button
+                    type="button"
+                    onClick={openNewRoundModal}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium cursor-pointer"
+                    style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    新生成一轮题目
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2348,7 +2376,7 @@ export function ProblemsView({
                 )}
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 {hasAnySelected && (
                   <>
                     <button
@@ -2356,32 +2384,32 @@ export function ProblemsView({
                       disabled={exporting}
                       onClick={() => handleExport("selected")}
                       title={`导出已勾选的 ${selectedIds.size} 道题目`}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer hover:border-[var(--org-accent)]"
-                      style={{ background: "var(--org-surface)", color: "var(--org-accent)" }}
+                      className="w-6 h-6 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] disabled:opacity-50"
+                      style={{ color: "var(--org-fg)" }}
                     >
-                      <Download className="w-3 h-3" />
-                      导出
+                      <Download className="w-3.5 h-3.5" />
                     </button>
+                    <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
                     <button
                       type="button"
                       onClick={handleDeleteSelected}
                       title={`删除已勾选的 ${selectedIds.size} 道题目`}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-red-300 text-red-600 text-[11px] font-medium cursor-pointer hover:bg-red-50/70"
-                      style={{ background: "var(--org-surface)" }}
+                      className="w-6 h-6 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
+                      style={{ color: "var(--org-fg)" }}
                     >
-                      <Trash2 className="w-3 h-3" />
-                      删除
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
+                    <span className="h-3.5 w-px shrink-0" style={{ background: "var(--org-border)" }} />
                   </>
                 )}
                 <button
                   type="button"
                   onClick={toggleListCollapsed}
                   title="收起题目列表"
-                  className="org-icon-btn w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer"
+                  className="w-6 h-6 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)]"
                   style={{ color: "var(--org-muted)" }}
                 >
-                  <PanelLeftClose className="w-4 h-4" />
+                  <PanelLeftClose className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>

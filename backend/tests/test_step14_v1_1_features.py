@@ -179,7 +179,8 @@ def test_clear_chapter_content_resets_to_planned(tmp_path: Path) -> None:
                 INSERT INTO chapter_blocks(
                     id, chapter_id, ord, block_type, content, meta_json, updated_at
                 )
-                VALUES ('blk_c1', 'ch_clear', 0, 'markdown', '已生成的正文内容', '{}', '2026-12-30')
+                VALUES ('blk_c1', 'ch_clear', 0, 'interactive', '<html></html>',
+                        '{"html_filename":"ch02_demo.html"}', '2026-12-30')
                 """
             )
 
@@ -189,6 +190,8 @@ def test_clear_chapter_content_resets_to_planned(tmp_path: Path) -> None:
         (ch_dir / "chapter.json").write_text('{"id": "ch_clear"}', encoding="utf-8")
         (ch_dir / "html" / "ch02_demo.html").write_text("<html></html>", encoding="utf-8")
 
+        personal = ch_dir / "html" / "ch02_personal.html"
+        personal.write_text("private")
         notes = ch_dir / "my-notes.md"
         notes.write_text("keep")
         resp = client.delete("/api/chapters/ch_clear/content")
@@ -201,7 +204,8 @@ def test_clear_chapter_content_resets_to_planned(tmp_path: Path) -> None:
         assert ch["blocks"] == []
         assert ch["title"] == "成长与回归"
         assert ch["summary_md"] == "本章规划概述保留"
-        assert not (ch_dir / "html").exists()
+        assert not (ch_dir / "html" / "ch02_demo.html").exists()
+        assert personal.read_text() == "private"
         assert (ch_dir / "chapter.json").exists()
         reinit = json.loads((ch_dir / "chapter.json").read_text(encoding="utf-8"))
         assert reinit["status"] == "planned"

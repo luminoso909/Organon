@@ -180,11 +180,20 @@ def _pack_f32(vec: list[float]) -> bytes:
     return struct.pack(f"{len(vec)}f", *vec)
 
 
-def _build_fts_query(raw_query: str) -> str:
+def _build_fts_query(raw_query: str, *, require_all: bool = False) -> str:
     """Convert arbitrary user text (English/Chinese/math) into a safe FTS5 MATCH expression."""
     tokens = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", raw_query)
     if not tokens:
         return ""
+    if require_all:
+        seen_strict: set[str] = set()
+        strict_parts: list[str] = []
+        for tok in tokens:
+            quoted = f'"{tok}"'
+            if quoted not in seen_strict:
+                seen_strict.add(quoted)
+                strict_parts.append(quoted)
+        return " AND ".join(strict_parts[:10])
     parts: list[str] = []
     for tok in tokens:
         if len(tok) > 1 and re.match(r"^[\u4e00-\u9fff]+$", tok):
@@ -380,7 +389,9 @@ class KBService:
         self._sync_doc_meta(doc_id)
         return self.get_document(doc_id)
 
-    def _sync_doc_meta(self, doc_id: str, source: Path | None = None) -> None:
+    def _sync_doc_meta(
+        self, doc_id: str, source: Path | None = None, *, created: bool = False
+    ) -> None:
         """Persist lightweight meta.json inside cache folder so title/category survive migration."""
         doc = self.get_document(doc_id)
         if doc is None:
@@ -400,7 +411,7 @@ class KBService:
                     "title": doc["title"],
                     "category_id": doc.get("category_id"),
                     "category_name": doc.get("category_name") or "",
-                    "managed_cache": previous.get("managed_cache") is True,
+                    "managed_cache": created or previous.get("managed_cache") is True,
                     "original_filename": (
                         source.name if source else previous.get("original_filename", "")
                     ),
@@ -707,7 +718,6 @@ class KBService:
         if doc is None:
             return False
         target_dir = self.cache_folder(doc_id)
-        target_dir.mkdir(parents=True, exist_ok=True)
         parser = default_parser_registry.get("pymupdf")
         try:
             parsed = parser.parse(source_file, str(doc.get("title") or source_file.stem))
@@ -717,6 +727,11 @@ class KBService:
         if not chunks:
             return False
         toc_dicts = [asdict(item) for item in parsed.toc]
+        try:
+            target_dir.mkdir(parents=True)
+            created = True
+        except FileExistsError:
+            created = False
         atomic_write_text(target_dir / "parsed.md", parsed.markdown)
         atomic_write_json(target_dir / "toc.json", toc_dicts)
         try:
@@ -771,7 +786,7 @@ class KBService:
                     )
         except Exception:
             return False
-        self._sync_doc_meta(doc_id, source_file)
+        self._sync_doc_meta(doc_id, source_file, created=created)
         return True
 
     def _import_disk_file_sync(
@@ -1157,11 +1172,25 @@ class KBService:
         fts_ranks: dict[str, int] = {}
         vec_ranks: dict[str, int] = {}
 
-        # 1. FTS5 search
-        fts_expr = _build_fts_query(query)
+        # 1. FTS5 search: prefer strict AND match for multi-token queries so common single words
+        #    (e.g. "learning" in "reinforcement learning") do not pull in unrelated documents.
+        fts_strict_expr = _build_fts_query(query, require_all=True)
+        fts_expr = _build_fts_query(query, require_all=False)
         placeholders = ",".join("?" for _ in allowed_doc_ids)
         with self.db.session() as conn:
-            if fts_expr:
+            if fts_strict_expr and " AND " in fts_strict_expr:
+                sql = (
+                    f"SELECT chunk_id FROM doc_chunks_fts "
+                    f"WHERE doc_chunks_fts MATCH ? AND doc_id IN ({placeholders}) "
+                    f"ORDER BY bm25(doc_chunks_fts) LIMIT ?"
+                )
+                rows = conn.execute(
+                    sql, [fts_strict_expr, *allowed_doc_ids, candidate_limit]
+                ).fetchall()
+                for rank, r in enumerate(rows, start=1):
+                    fts_ranks[r["chunk_id"]] = rank
+
+            if not fts_ranks and fts_expr:
                 sql = (
                     f"SELECT chunk_id FROM doc_chunks_fts "
                     f"WHERE doc_chunks_fts MATCH ? AND doc_id IN ({placeholders}) "
@@ -1181,7 +1210,7 @@ class KBService:
                 for rank, r in enumerate(rows, start=1):
                     fts_ranks[r["chunk_id"]] = rank
 
-        # 2. sqlite-vec dense retrieval
+        # 2. sqlite-vec dense retrieval (with distance ceiling to filter out irrelevant noise)
         if self.db.vec_available:
             with self.db.session() as conn:
                 meta = conn.execute("SELECT value FROM vec_meta WHERE key = 'dim'").fetchone()
@@ -1190,6 +1219,12 @@ class KBService:
                 embedder = embedder_override or build_embedder(embedding_cfg)
                 q_vecs = await embedder.embed([query])
                 if q_vecs and len(q_vecs[0]) == vec_dim:
+                    # For real neural embeddings (dim >= 64, unit-normalized), L2 distance
+                    # <= 1.22 corresponds to cos_sim >= 0.25. Apply a stricter ceiling when
+                    # FTS found nothing so nonsense queries don't return unrelated neighbors.
+                    max_vec_dist: float | None = (
+                        (1.22 if fts_ranks else 1.12) if vec_dim >= 64 else None
+                    )
                     with self.db.session() as conn:
                         raw_hits = conn.execute(
                             "SELECT chunk_id, distance FROM doc_chunks_vec "
@@ -1198,8 +1233,17 @@ class KBService:
                             "ORDER BY distance",
                             (_pack_f32(q_vecs[0]), candidate_limit, *allowed_doc_ids),
                         ).fetchall()
-                        for rank, hit in enumerate(raw_hits, start=1):
-                            vec_ranks[hit["chunk_id"]] = rank
+                        rank_idx = 0
+                        for hit in raw_hits:
+                            dist = float(hit["distance"])
+                            if (
+                                max_vec_dist is not None
+                                and dist > max_vec_dist
+                                and hit["chunk_id"] not in fts_ranks
+                            ):
+                                continue
+                            rank_idx += 1
+                            vec_ranks[hit["chunk_id"]] = rank_idx
 
         # 3. Reciprocal Rank Fusion (k = 60)
         rrf_k = 60.0
@@ -1261,11 +1305,16 @@ class KBService:
 
             selected: list[tuple[str, float, str]] = []
             seen_cids: set[str] = set()
-            # Stage A: guarantee top-1 hit from each matched document first
+            # Stage A: guarantee top-1 hit from each relevant matched document first
+            # (skip low-scoring tail docs so unrelated books are not promoted above strong hits)
+            top_score = pool_items[0][1] if pool_items else 0.0
+            min_diversity_score = top_score * 0.65
             for did in doc_order:
                 if len(selected) >= effective_top_k:
                     break
                 best = per_doc[did][0]
+                if best[1] < min_diversity_score:
+                    continue
                 selected.append(best)
                 seen_cids.add(best[0])
             # Stage B: fill remaining quota by global RRF score

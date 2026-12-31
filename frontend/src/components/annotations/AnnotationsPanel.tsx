@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowUpRight,
+  Loader2,
   Pencil,
   RefreshCw,
   Save,
@@ -42,6 +43,7 @@ interface AnnotationsPanelProps {
   searchQuery?: string;
   courseFilterId?: string;
   onCountChange?: (count: number) => void;
+  onClearSearch?: () => void;
 }
 
 export function AnnotationsPanel({
@@ -49,6 +51,7 @@ export function AnnotationsPanel({
   searchQuery = "",
   courseFilterId = "__all__",
   onCountChange,
+  onClearSearch,
 }: AnnotationsPanelProps) {
   const activeCourseId = useCourseStore((s) => s.activeCourseId);
   const ideasByCourse = useCourseStore((s) => s.ideasByCourse);
@@ -57,7 +60,8 @@ export function AnnotationsPanel({
   const focusBlock = useWorkspaceStore((s) => s.focusBlock);
 
   const [items, setItems] = useState<UnifiedAnnotationItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [scope, setScope] = useState<"current" | "all">(
     mode === "dock" && activeCourseId ? "current" : "all"
   );
@@ -75,6 +79,7 @@ export function AnnotationsPanel({
       // Ignore transient load errors
     } finally {
       setLoading(false);
+      setHasLoaded(true);
     }
   }, [onCountChange]);
 
@@ -177,7 +182,7 @@ export function AnnotationsPanel({
           )}
           {mode === "page" && (
             <span className="text-xs font-medium" style={{ color: "var(--org-muted)" }}>
-              共 {filtered.length} 条批注节点
+              {!hasLoaded ? "正在加载批注..." : `共 ${filtered.length} 条批注节点`}
             </span>
           )}
         </div>
@@ -202,15 +207,56 @@ export function AnnotationsPanel({
           mode === "dock" ? "p-3 space-y-2.5" : "space-y-3"
         }`}
       >
-        {filtered.length === 0 ? (
+        {!hasLoaded ? (
           <div
-            className="rounded-2xl border border-dashed px-5 py-10 text-center text-xs space-y-1.5"
+            className="rounded-2xl border border-dashed px-5 py-10 flex items-center justify-center gap-2 text-xs"
             style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
           >
-            <div className="font-medium" style={{ color: "var(--org-fg)" }}>
-              暂无批注节点
-            </div>
-            <div>在讲义正文划词记想法，或在伴读中摘录内容后，将实时沉淀至此。</div>
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>正在加载批注...</span>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div
+            className="rounded-2xl border border-dashed px-5 py-10 text-center text-xs space-y-2"
+            style={{ background: "var(--org-surface)", color: "var(--org-muted)" }}
+          >
+            {items.length > 0 &&
+            (Boolean(searchQuery.trim()) ||
+              (mode === "page" && courseFilterId !== "__all__") ||
+              (mode === "dock" && scope === "current" && Boolean(activeCourseId))) ? (
+              <>
+                <div className="font-medium" style={{ color: "var(--org-fg)" }}>
+                  未找到匹配的批注
+                </div>
+                <div>当前搜索或筛选条件下没有匹配记录。</div>
+                {mode === "page" && onClearSearch ? (
+                  <button
+                    type="button"
+                    onClick={onClearSearch}
+                    className="inline-flex items-center px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
+                    style={{ background: "var(--org-surface-subtle)", color: "var(--org-fg)" }}
+                  >
+                    清除搜索
+                  </button>
+                ) : mode === "dock" && scope === "current" ? (
+                  <button
+                    type="button"
+                    onClick={() => setScope("all")}
+                    className="inline-flex items-center px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
+                    style={{ background: "var(--org-surface-subtle)", color: "var(--org-fg)" }}
+                  >
+                    查看全部项目批注
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <div className="font-medium" style={{ color: "var(--org-fg)" }}>
+                  暂无批注节点
+                </div>
+                <div>在讲义正文划词记想法，或在伴读中摘录内容后，将实时沉淀至此。</div>
+              </>
+            )}
           </div>
         ) : (
           filtered.map((item) => {

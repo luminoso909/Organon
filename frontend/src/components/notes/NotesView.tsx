@@ -8,7 +8,7 @@ export function NotesView() {
   const openLocalFolder = useCourseStore((s) => s.openLocalFolder);
   const [search, setSearch] = useState("");
   const [courseFilterId, setCourseFilterId] = useState("__all__");
-  const [count, setCount] = useState(0);
+  const [count, setCount] = useState<number | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -40,7 +40,7 @@ export function NotesView() {
               className="text-xs font-mono px-2 py-0.5 rounded-full"
               style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
             >
-              {count}
+              {count === null ? "…" : count}
             </span>
           </div>
 
@@ -115,6 +115,10 @@ export function NotesView() {
           searchQuery={search}
           courseFilterId={courseFilterId}
           onCountChange={setCount}
+          onClearSearch={() => {
+            setSearch("");
+            setCourseFilterId("__all__");
+          }}
         />
       </div>
     </div>

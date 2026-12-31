@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Check,
   Code2,
   Copy,
@@ -11,7 +12,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCw,
+  RotateCcw,
   Save,
   Sparkles,
   Square,
@@ -323,6 +324,9 @@ const editModeByChapter = new Map<string, boolean>();
 
 export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
   const detail = useCourseStore((s) => s.chaptersById[chapterId] ?? null);
+  const courseTitle = useCourseStore(
+    (s) => s.courses.find((c) => c.id === courseId)?.title ?? "课程大纲"
+  );
   const courseIdeas = useCourseStore((s) => s.ideasByCourse[courseId] ?? EMPTY_IDEAS_LIST);
   const chapterJob = useCourseStore((s) => s.chapterJobsById[chapterId] ?? null);
   const activeQuizJob = useCourseStore((s) => s.quizJobsByChapter[chapterId] ?? null);
@@ -1421,6 +1425,15 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
     setQuizModalOpen(true);
   };
 
+  const handleBackToOutline = () => {
+    openTab({
+      id: `outline:${courseId}`,
+      kind: "course-outline",
+      title: courseTitle,
+      courseId,
+    });
+  };
+
   return (
     <div className="h-full relative overflow-hidden">
       {/* Compact Sticky Top Bar (appears when chapter header scrolls out of view) */}
@@ -1436,6 +1449,15 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
             className="flex items-center gap-2 min-w-0 text-[13px]"
             style={{ fontFamily: "var(--org-font-ui)" }}
           >
+            <button
+              type="button"
+              onClick={handleBackToOutline}
+              title={`返回「${courseTitle}」总规划`}
+              className="w-7 h-7 -ml-1.5 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] shrink-0"
+              style={{ color: "var(--org-fg)" }}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
             <span className="shrink-0 font-medium" style={{ color: "var(--org-accent)" }}>
               Chapter {detail.chapter_number}
             </span>
@@ -1589,8 +1611,19 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
           <header ref={headerRef} className="border-b pb-4 space-y-2.5">
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-mono" style={{ color: "var(--org-accent)" }}>
-                  Chapter {detail.chapter_number}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleBackToOutline}
+                    title={`返回「${courseTitle}」总规划`}
+                    className="w-7 h-7 -ml-1.5 rounded-md flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--org-hover)] shrink-0"
+                    style={{ color: "var(--org-fg)" }}
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <div className="text-xs font-mono" style={{ color: "var(--org-accent)" }}>
+                    Chapter {detail.chapter_number}
+                  </div>
                 </div>
 
                 {/* Minimalist divider-separated icon strip matching sticky header */}
@@ -1958,7 +1991,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
                                 className="p-1.5 rounded-lg border cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
                                 style={{ background: "var(--org-surface)" }}
                               >
-                                <RotateCw className="w-3.5 h-3.5" />
+                                <RotateCcw className="w-3.5 h-3.5" />
                               </button>
                             )}
 
@@ -2435,7 +2468,7 @@ export function ChapterView({ courseId, chapterId }: ChapterViewProps) {
               >
                 <div className="min-w-0">
                   <h3 className="text-sm font-semibold flex items-center gap-1.5">
-                    <RotateCw className="w-4 h-4 shrink-0" style={{ color: "var(--org-accent)" }} />
+                    <RotateCcw className="w-4 h-4 shrink-0" style={{ color: "var(--org-accent)" }} />
                     重新生成内容块
                   </h3>
                   <p className="text-xs truncate mt-0.5" style={{ color: "var(--org-muted)" }}>

@@ -379,6 +379,11 @@ def _score(value: Any) -> int:
     return round(value)
 
 
+class PracticeConflict(Exception):
+    def __init__(self):
+        super().__init__("其他窗口已更新作答，本次未覆盖，请核对后再提交。")
+
+
 class QuestionService:
     def __init__(
         self,
@@ -643,7 +648,7 @@ class QuestionService:
             LEFT JOIN courses c ON c.id = q.course_id
             LEFT JOIN chapters ch ON ch.id = q.chapter_id
             {where}
-            ORDER BY q.chapter_number ASC, q.round_number ASC, q.updated_at ASC, q.id ASC
+            ORDER BY q.chapter_number ASC, q.round_number ASC, q.rowid ASC, q.id ASC
         """
         with self.db.session() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
@@ -1979,11 +1984,16 @@ class QuestionService:
         choice_selected: list[str] | None = None,
         choice_checked: bool | None = None,
         choice_sub_index: int | None = None,
+        expected_answer: str | None = None,
+        expected_selected: list[str] | None = None,
     ) -> dict[str, Any] | None:
         def save(item: dict[str, Any]) -> None:
             meta = item["extra_meta"]
             practice = meta.setdefault("practice", {})
-            if user_answer is not None and user_answer != practice.get("user_answer"):
+            saved = practice.get("user_answer", "")
+            if user_answer is not None and user_answer != saved:
+                if expected_answer is not None and expected_answer != saved:
+                    raise PracticeConflict()
                 practice["user_answer"] = user_answer
                 practice.pop("ai_feedback", None)
             if choice_selected is None and choice_checked is None:
@@ -1996,6 +2006,10 @@ class QuestionService:
                 raise ValueError(f"无效的小问索引：{idx}（本题共 {len(subs)} 道小题）")
             target = subs[idx]
             entry = practice.setdefault("choice_sub_answers", {}).setdefault(str(idx), {})
+            if expected_selected is not None:
+                fallback = practice.get("choice_selected", []) if idx == 0 else []
+                if expected_selected != entry.get("selected", fallback):
+                    raise PracticeConflict()
             if choice_selected is not None:
                 selected = sorted({key.strip().upper() for key in choice_selected})
                 allowed = {opt["key"] for opt in target["options"]}
@@ -2071,6 +2085,7 @@ class QuestionService:
         settings: AppSettings,
         *,
         user_answer: str = "",
+        expected_answer: str | None = None,
         llm_override: BaseLLMProvider | None = None,
     ) -> dict[str, Any] | None:
         """Evaluate user's answer using the dedicated Practice Model (`role="practice"`)."""
@@ -2084,6 +2099,8 @@ class QuestionService:
         extra_meta = dict(q.get("extra_meta") or {})
         practice = dict(extra_meta.get("practice") or {})
         initial_saved_answer = practice.get("user_answer")
+        if expected_answer is not None and expected_answer != (initial_saved_answer or ""):
+            raise PracticeConflict()
         answer_text = user_answer.strip()
 
         stem_md = next((b["content"] for b in q["blocks"] if b.get("type") == "stem"), "")
@@ -2275,6 +2292,8 @@ class QuestionService:
                 if img["filename"] in newly_ocred_by_file:
                     img["ocr_latex"] = newly_ocred_by_file[img["filename"]]
             if latest.get("user_answer") not in (initial_saved_answer, user_answer):
+                if expected_answer is not None:
+                    raise PracticeConflict()
                 feedback["stale"] = True
             else:
                 latest["user_answer"] = user_answer
@@ -2291,6 +2310,7 @@ class QuestionService:
         *,
         explanation: str = "",
         reset: bool = False,
+        expected_revision: str | None = None,
         llm_override: BaseLLMProvider | None = None,
     ) -> dict[str, Any] | None:
         """Run one round of Feynman questioning (2~5 turns) using `role="practice"`."""
@@ -2299,9 +2319,17 @@ class QuestionService:
             return None
         extra_meta = dict(q.get("extra_meta") or {})
         practice = dict(extra_meta.get("practice") or {})
+
+        def check_revision(state: dict[str, Any]) -> None:
+            if expected_revision is not None and state.get("updated_at", "") != expected_revision:
+                raise PracticeConflict()
+
+        check_revision(practice)
         if reset:
             def clear(item: dict[str, Any]) -> None:
-                item["extra_meta"].setdefault("practice", {})["feynman_turns"] = []
+                latest = item["extra_meta"].setdefault("practice", {})
+                check_revision(latest)
+                latest["feynman_turns"] = []
             return self._save_extra_meta(question_id, clear)
 
         text = explanation.strip()
@@ -2372,6 +2400,7 @@ class QuestionService:
 
         def append_turn(item: dict[str, Any]) -> None:
             latest = item["extra_meta"].setdefault("practice", {})
+            check_revision(latest)
             if latest.get("feynman_turns", []) != turns or _review_input(item) != _review_input(q):
                 raise ValueError("题目或讲解轮次已变化，请重新提交")
             latest["feynman_turns"] = [*turns, new_turn]

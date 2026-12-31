@@ -34,7 +34,7 @@ from organon.services.cli_terminal_service import CLITerminalService
 from organon.services.course_service import CourseService
 from organon.services.idea_service import IdeaService
 from organon.services.library_service import LibraryService
-from organon.services.question_service import QuestionService
+from organon.services.question_service import PracticeConflict, QuestionService
 from organon.storage.course_fs import CourseFS, ResourceDirectoryMissingError
 from organon.storage.watcher import WatcherManager
 from organon.ws import events as events_ws
@@ -129,8 +129,9 @@ def create_app(data_dir: Path | None = None, enable_watcher: bool = True) -> Fas
     settings_router.apply_general_paths_to_app(app, persisted.general)
     chapter_service.recover_interrupted_generations()
 
+    @app.exception_handler(PracticeConflict)
     @app.exception_handler(ChapterBusyError)
-    async def handle_busy(_request: Request, exc: ChapterBusyError) -> JSONResponse:
+    async def handle_conflict(_request: Request, exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(ResourceDirectoryMissingError)

@@ -8,7 +8,11 @@ import shutil
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from datetime import UTC, datetime
+from os import stat_result
+from pathlib import Path
+from stat import S_ISDIR
 from typing import Any
 
 from organon.db.connection import Database
@@ -34,6 +38,20 @@ DIFFICULTY_LABELS: dict[str, str] = {
     "intermediate": "进阶（系统原理、核心推导与工程实践）",
     "research": "研究（严格证明、边界反例与前沿论文深度）",
 }
+
+
+class ArchiveChangedError(ValueError):
+    """Live data changed before archive cleanup could begin."""
+
+
+def _unchanged(path: Path, saved: stat_result) -> bool:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size
+    ) == (saved.st_dev, saved.st_ino, saved.st_mtime_ns, saved.st_size)
 
 
 class CourseService:
@@ -318,7 +336,8 @@ class CourseService:
         ).fetchall()
 
     def delete_course(
-        self, course_id: str, *, expected_version: list[sqlite3.Row] | None = None
+        self, course_id: str, *, expected_version: list[sqlite3.Row] | None = None,
+        archived: dict[Path, stat_result] | None = None,
     ) -> bool:
         course = self.get_course(course_id)
         if course is None:
@@ -327,11 +346,37 @@ class CourseService:
             conn.execute("BEGIN IMMEDIATE")
             if expected_version is not None:
                 if self.archive_version(conn, course_id) != expected_version:
-                    raise ValueError("归档期间课程内容发生变化，已保留原数据，请重试")
+                    raise ArchiveChangedError("归档期间课程内容发生变化，已保留原数据，请重试")
+            if archived and any(not _unchanged(p, st) for p, st in archived.items()):
+                raise ArchiveChangedError("归档期间文件发生变化，已保留原数据，请重试")
             ids = [r[0] for r in conn.execute(
                 "SELECT id FROM question_units WHERE course_id=?", (course_id,)
             )]
             conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
+        if archived is not None:
+            # Never recursively remove a live workspace after archiving.
+            for path in sorted(archived, key=lambda p: len(p.parts), reverse=True):
+                saved = archived[path]
+                if S_ISDIR(saved.st_mode):
+                    with suppress(OSError):  # Non-empty directories contain late additions.
+                        path.rmdir()
+                elif _unchanged(path, saved):
+                    # Detach before the final check. Never unlink a newly replaced live path.
+                    detached = path.with_name(f".archive-{uuid.uuid4().hex}")
+                    try:
+                        path.rename(detached)
+                    except FileNotFoundError:
+                        continue
+                    if not _unchanged(detached, saved):
+                        try:
+                            path.hardlink_to(detached)
+                        except OSError:
+                            # A newer file may already occupy the original name.
+                            recovered = f"recovered-{uuid.uuid4().hex}{path.suffix}"
+                            detached.rename(path.with_name(recovered))
+                            continue
+                    detached.unlink()
+            return True
         if self.remove_question_files:
             for qid in ids:
                 self.remove_question_files(qid, course["slug"])

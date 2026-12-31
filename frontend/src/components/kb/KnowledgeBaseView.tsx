@@ -75,6 +75,7 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
   const [scopeCatIds, setScopeCatIds] = useState<string[]>([]);
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<KBSearchHit[]>([]);
+  const [lastSearchedQuery, setLastSearchedQuery] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -101,6 +102,7 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
 
   useEffect(() => {
     setHits([]);
+    setLastSearchedQuery(null);
   }, [filterCatId]);
 
   useEffect(() => {
@@ -336,21 +338,29 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim()) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
     setSearching(true);
     try {
       const res = await apiFetch<{ hits: KBSearchHit[] }>("/api/kb/search", {
         method: "POST",
         body: JSON.stringify({
-          query: query.trim(),
+          query: trimmed,
           category_ids: scopeCatIds.length > 0 ? scopeCatIds : null,
           top_k: 8,
         }),
       });
       setHits(res.hits);
+      setLastSearchedQuery(trimmed);
     } finally {
       setSearching(false);
     }
+  };
+
+  const handleClearSearch = () => {
+    setQuery("");
+    setHits([]);
+    setLastSearchedQuery(null);
   };
 
   const toggleScopeCat = (id: string) => {
@@ -768,8 +778,40 @@ export function KnowledgeBaseView({ onDocumentsChanged }: KnowledgeBaseViewProps
             </button>
           </form>
 
+          {lastSearchedQuery && !searching && hits.length === 0 && (
+            <div
+              className="rounded-lg border border-dashed px-4 py-5 flex flex-wrap items-center justify-between gap-3 text-xs"
+              style={{ background: "var(--org-surface-subtle)", color: "var(--org-muted)" }}
+            >
+              <span>
+                未找到与「<strong style={{ color: "var(--org-fg)" }}>{lastSearchedQuery}</strong>」相关的知识库片段。
+              </span>
+              <button
+                type="button"
+                onClick={handleClearSearch}
+                className="px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)]"
+                style={{ background: "var(--org-surface)", color: "var(--org-fg)" }}
+              >
+                清除检索
+              </button>
+            </div>
+          )}
+
           {hits.length > 0 && (
             <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--org-muted)" }}>
+                <span>
+                  共检索到 <strong style={{ color: "var(--org-fg)" }}>{hits.length}</strong> 条相关片段
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  className="text-xs cursor-pointer hover:underline"
+                  style={{ color: "var(--org-accent)" }}
+                >
+                  清除结果
+                </button>
+              </div>
               {hits.map((h) => (
                 <div
                   key={h.chunk_id}

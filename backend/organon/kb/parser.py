@@ -294,9 +294,14 @@ class PyMuPDFParser(BaseDocumentParser):
 
             pages: list[ParsedPage] = []
             href_to_page: dict[str, int] = {}
+            spine_index_to_page: dict[int, int] = {}
+            href_to_spine_idx: dict[str, int] = {}
             heuristic_toc: list[TOCItem] = []
 
-            for href in spine_hrefs:
+            for spine_idx, href in enumerate(spine_hrefs):
+                norm_href = posixpath.normpath(href)
+                href_to_spine_idx[norm_href] = spine_idx
+                href_to_spine_idx.setdefault(posixpath.basename(norm_href), spine_idx)
                 raw_html = read_zip_text(href)
                 if not raw_html.strip():
                     continue
@@ -304,8 +309,9 @@ class PyMuPDFParser(BaseDocumentParser):
                 if not md.strip():
                     continue
                 page_no = len(pages) + 1
-                href_to_page[href] = page_no
-                href_to_page[posixpath.basename(href)] = page_no
+                href_to_page[norm_href] = page_no
+                href_to_page[posixpath.basename(norm_href)] = page_no
+                spine_index_to_page[spine_idx] = page_no
                 pages.append(ParsedPage(page_number=page_no, markdown=md))
                 for ln in md.splitlines():
                     m = re.match(r"^(#{1,3})\s+(.+)$", ln.strip())
@@ -318,6 +324,32 @@ class PyMuPDFParser(BaseDocumentParser):
 
             if not pages:
                 raise ValueError("EPUB 中未提取到有效文本内容")
+
+            def resolve_toc_page(base_dir: str, raw_src: str) -> int | None:
+                from urllib.parse import unquote
+
+                clean_src = unquote(raw_src.split("#", 1)[0]).strip()
+                if not clean_src:
+                    return None
+                resolved = posixpath.normpath(posixpath.join(base_dir, clean_src))
+                base = posixpath.basename(clean_src)
+                if resolved in href_to_page:
+                    return href_to_page[resolved]
+                if base in href_to_page:
+                    return href_to_page[base]
+                # Image-only or empty spine item (e.g. cover / backcover): map to nearest
+                # preceding text page, or nearest following text page if before first text page.
+                s_idx = href_to_spine_idx.get(resolved)
+                if s_idx is None:
+                    s_idx = href_to_spine_idx.get(base)
+                if s_idx is not None:
+                    for probe in range(s_idx - 1, -1, -1):
+                        if probe in spine_index_to_page:
+                            return spine_index_to_page[probe]
+                    for probe in range(s_idx + 1, len(spine_hrefs)):
+                        if probe in spine_index_to_page:
+                            return spine_index_to_page[probe]
+                return None
 
             # Parse NCX TOC if available
             toc: list[TOCItem] = []
@@ -338,17 +370,17 @@ class PyMuPDFParser(BaseDocumentParser):
                                         if st == "navLabel":
                                             label = "".join(sub.itertext()).strip()
                                         elif st == "content":
-                                            src = sub.attrib.get("src", "").split("#", 1)[0]
+                                            src = sub.attrib.get("src", "")
                                     if label:
-                                        resolved = posixpath.normpath(posixpath.join(ncx_dir, src))
-                                        page_num = (
-                                            href_to_page.get(resolved)
-                                            or href_to_page.get(posixpath.basename(src))
-                                            or 1
-                                        )
-                                        toc.append(
-                                            TOCItem(level=min(level, 4), title=label, page=page_num)
-                                        )
+                                        page_num = resolve_toc_page(ncx_dir, src)
+                                        if page_num is not None:
+                                            toc.append(
+                                                TOCItem(
+                                                    level=min(level, 4),
+                                                    title=label,
+                                                    page=page_num,
+                                                )
+                                            )
                                     walk_nav(child, level + 1)
 
                         for elem in ncx_root.iter():
@@ -367,17 +399,13 @@ class PyMuPDFParser(BaseDocumentParser):
                     nav_html,
                     flags=re.IGNORECASE,
                 ):
-                    src = m.group(1).split("#", 1)[0]
+                    src = m.group(1)
                     label = re.sub(r"<[^>]+>", "", html.unescape(m.group(2))).strip()
                     if not label:
                         continue
-                    resolved = posixpath.normpath(posixpath.join(nav_dir, src))
-                    page_num = (
-                        href_to_page.get(resolved)
-                        or href_to_page.get(posixpath.basename(src))
-                        or 1
-                    )
-                    toc.append(TOCItem(level=1, title=label, page=page_num))
+                    page_num = resolve_toc_page(nav_dir, src)
+                    if page_num is not None:
+                        toc.append(TOCItem(level=1, title=label, page=page_num))
 
             final_toc = toc[:160] if toc else heuristic_toc[:120]
             full_md = "\n\n".join(

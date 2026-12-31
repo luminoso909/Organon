@@ -15,7 +15,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { apiFetch } from "@/api/client";
+import { ApiError, apiFetch } from "@/api/client";
 import { AutoHeightIframe } from "@/components/common/AutoHeightIframe";
 import { MarkdownRenderer } from "@/components/document/MarkdownRenderer";
 import { DOCK_DRAG_MIME } from "@/components/layout/RightDock";
@@ -28,6 +28,9 @@ import type {
   QuestionPracticeState,
   QuestionUnitItem,
 } from "@/types/api";
+
+// Keep writes ordered even when switching questions remounts the editor.
+const choiceSaves = new Map<string, Promise<string[] | null>>();
 
 interface QuestionPracticeBoxProps {
   question: QuestionUnitItem | null;
@@ -73,7 +76,10 @@ export function QuestionPracticeBox({
   }, [choiceData]);
 
   const [subIdx, setSubIdx] = useState(0);
-  const [answerDraft, setAnswerDraft] = useState(practice.user_answer ?? "");
+  const savedAnswer = practice.user_answer ?? "";
+  const [answerDraft, setAnswerDraft] = useState(savedAnswer);
+  const [draftBase, setDraftBase] = useState(savedAnswer);
+  const conflicted = draftBase !== savedAnswer && answerDraft !== savedAnswer;
   const [feynmanDraft, setFeynmanDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
@@ -81,7 +87,6 @@ export function QuestionPracticeBox({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const saveSeqRef = useRef<number>(0);
 
   const regenToken = String(question?.extra_meta?.regenerated_at ?? "");
@@ -90,11 +95,28 @@ export function QuestionPracticeBox({
     const p = (question?.extra_meta?.practice ?? {}) as QuestionPracticeState;
     setSubIdx(0);
     setAnswerDraft(p.user_answer ?? "");
+    setDraftBase(p.user_answer ?? "");
     setFeynmanDraft("");
     setNotice(null);
     setError(null);
     saveSeqRef.current += 1;
   }, [question?.id, regenToken]);
+
+  // Follow remote updates only while the editor has no unsaved changes.
+  useEffect(() => {
+    if (answerDraft === draftBase || answerDraft === savedAnswer) {
+      setDraftBase(savedAnswer);
+      setAnswerDraft(savedAnswer);
+    }
+  }, [savedAnswer, answerDraft, draftBase]);
+
+  const reportFailure = (err: unknown) => {
+    setNotice(null);
+    setError(String(err));
+    if (err instanceof ApiError && err.status === 409) {
+      void useCourseStore.getState().loadQuestions().catch(() => {});
+    }
+  };
 
   const safeSubIdx = subQuestions.length > 0 ? Math.min(subIdx, subQuestions.length - 1) : 0;
   const curSub = subQuestions[safeSubIdx] ?? null;
@@ -149,13 +171,14 @@ export function QuestionPracticeBox({
         `/api/questions/${encodeURIComponent(qid)}/practice/save`,
         {
           method: "POST",
-          body: JSON.stringify({ user_answer: answerDraft }),
+          body: JSON.stringify({ user_answer: answerDraft, expected_answer: draftBase }),
         }
       );
       upsertQuestionLocal(updated);
+      setDraftBase(answerDraft);
       if (seq === saveSeqRef.current) setNotice("已保存");
     } catch (err) {
-      setError(String(err));
+      reportFailure(err);
     } finally {
       setSaving(false);
     }
@@ -173,15 +196,16 @@ export function QuestionPracticeBox({
         `/api/questions/${encodeURIComponent(qid)}/practice/evaluate`,
         {
           method: "POST",
-          body: JSON.stringify({ user_answer: answerDraft }),
+          body: JSON.stringify({ user_answer: answerDraft, expected_answer: draftBase }),
         }
       );
       upsertQuestionLocal(updated);
+      setDraftBase(answerDraft);
       if (seq === saveSeqRef.current && qtype === "essay") {
         setNotice("已生成评阅并展开解答");
       }
     } catch (err) {
-      setError(String(err));
+      reportFailure(err);
     } finally {
       setEvaluating(false);
     }
@@ -191,29 +215,34 @@ export function QuestionPracticeBox({
     if (!question) return;
     const qid = question.id;
     const targetSubIdx = safeSubIdx;
-    const seq = ++saveSeqRef.current;
     setError(null);
-    // Serialize choice sub-question saves so rapid clicks never race or overwrite newer state
-    saveQueueRef.current = saveQueueRef.current
-      .catch(() => {})
-      .then(async () => {
-        try {
-          const updated = await apiFetch<QuestionUnitItem>(
-            `/api/questions/${encodeURIComponent(qid)}/practice/save`,
-            {
-              method: "POST",
-              body: JSON.stringify({
-                choice_selected: selected,
-                choice_checked: checked,
-                choice_sub_index: targetSubIdx,
-              }),
-            }
-          );
-          upsertQuestionLocal(updated);
-        } catch (err) {
-          if (seq === saveSeqRef.current) setError(String(err));
-        }
-      });
+    const key = JSON.stringify([qid, targetSubIdx]);
+    const previous = choiceSaves.get(key) ?? Promise.resolve(curSubSaved.selected);
+    const save: Promise<string[] | null> = previous.then(async (expected) => {
+      try {
+        if (!expected) return null;
+        const updated = await apiFetch<QuestionUnitItem>(
+          `/api/questions/${encodeURIComponent(qid)}/practice/save`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              expected_selected: expected,
+              choice_selected: selected,
+              choice_checked: checked,
+              choice_sub_index: targetSubIdx,
+            }),
+          }
+        );
+        upsertQuestionLocal(updated);
+        return selected;
+      } catch (err) {
+        reportFailure(err);
+        return null;
+      } finally {
+        if (choiceSaves.get(key) === save) choiceSaves.delete(key);
+      }
+    });
+    choiceSaves.set(key, save);
   };
 
   const handleChoiceSelect = (key: string) => {
@@ -262,7 +291,7 @@ export function QuestionPracticeBox({
       upsertQuestionLocal(updated);
       setNotice("图片已保存");
     } catch (err) {
-      setError(String(err));
+      reportFailure(err);
     } finally {
       setUploadingImg(false);
     }
@@ -280,7 +309,7 @@ export function QuestionPracticeBox({
       );
       upsertQuestionLocal(updated);
     } catch (err) {
-      setError(String(err));
+      reportFailure(err);
     }
   };
 
@@ -294,13 +323,15 @@ export function QuestionPracticeBox({
         `/api/questions/${encodeURIComponent(question.id)}/practice/feynman`,
         {
           method: "POST",
-          body: JSON.stringify({ explanation: reset ? "" : feynmanDraft, reset }),
+          body: JSON.stringify({
+            explanation: reset ? "" : feynmanDraft, reset, expected_revision: practice.updated_at ?? "",
+          }),
         }
       );
       upsertQuestionLocal(updated);
-      setFeynmanDraft((draft) => draft === feynmanDraft ? "" : draft);
+      if (!reset) setFeynmanDraft((draft) => draft === feynmanDraft ? "" : draft);
     } catch (err) {
-      setError(String(err));
+      reportFailure(err);
     } finally {
       setEvaluating(false);
     }
@@ -719,6 +750,12 @@ export function QuestionPracticeBox({
               </div>
             )}
 
+            {feynmanCompleted && feynmanDraft && (
+              <label className="block text-xs">
+                本轮已完成，以下草稿尚未提交。可复制或重置后继续编辑。
+                <textarea readOnly rows={4} value={feynmanDraft} className="mt-2 w-full text-sm" />
+              </label>
+            )}
             {!feynmanCompleted && (
               <div className="space-y-2">
                 <textarea
@@ -756,6 +793,16 @@ export function QuestionPracticeBox({
         ) : (
           /* Unified Text / Calculation / Short Answer / Essay / Code / Proof / Synthesis Box */
           <div className="space-y-3">
+            {conflicted && (
+              <div role="alert" className="space-y-2 text-xs">
+                <p>另一窗口已修改答案。你的草稿已保留，最新答案如下。</p>
+                <div className="whitespace-pre-wrap break-words">{savedAnswer || "（空）"}</div>
+                <div className="flex gap-3 underline">
+                  <button onClick={() => { setAnswerDraft(savedAnswer); setError(null); }}>采用最新答案</button>
+                  <button onClick={() => { setDraftBase(savedAnswer); setError(null); }}>保留草稿，稍后保存</button>
+                </div>
+              </div>
+            )}
             <textarea
               rows={qtype === "calculation" ? 3 : qtype === "essay" || qtype === "code" ? 6 : 4}
               value={answerDraft}
@@ -844,7 +891,7 @@ export function QuestionPracticeBox({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || conflicted}
                   onClick={handleSaveDraft}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer hover:border-[var(--org-accent)] disabled:opacity-50"
                   style={{ background: "var(--org-surface)" }}
@@ -860,7 +907,7 @@ export function QuestionPracticeBox({
                 {qtype !== "code" && (
                   <button
                     type="button"
-                    disabled={evaluating || (!answerDraft.trim() && proofImages.length === 0)}
+                    disabled={conflicted || evaluating || (!answerDraft.trim() && proofImages.length === 0)}
                     onClick={handleEvaluate}
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-45"
                     style={{ background: "var(--org-accent)", color: "var(--org-accent-fg)" }}

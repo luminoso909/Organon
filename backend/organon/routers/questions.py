@@ -44,6 +44,8 @@ class GenerateQuestionsRequest(BaseModel):
 
 
 class PracticeSaveRequest(BaseModel):
+    expected_answer: str | None = None
+    expected_selected: list[str] | None = None
     user_answer: str | None = None
     choice_selected: list[str] | None = None
     choice_checked: bool | None = None
@@ -51,10 +53,12 @@ class PracticeSaveRequest(BaseModel):
 
 
 class PracticeEvaluateRequest(BaseModel):
+    expected_answer: str | None = None
     user_answer: str = ""
 
 
 class FeynmanTurnRequest(BaseModel):
+    expected_revision: str | None = None
     explanation: str = ""
     reset: bool = False
 
@@ -276,10 +280,7 @@ async def save_practice_answer(
     try:
         updated = svc.save_practice_state(
             question_id,
-            user_answer=payload.user_answer,
-            choice_selected=payload.choice_selected,
-            choice_checked=payload.choice_checked,
-            choice_sub_index=payload.choice_sub_index,
+            **payload.model_dump(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -296,7 +297,7 @@ async def evaluate_practice_answer(
     settings = load_settings(request.app.state.db)
     try:
         updated = await svc.evaluate_practice_answer(
-            question_id, settings=settings, user_answer=payload.user_answer
+            question_id, settings=settings, **payload.model_dump()
         )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -315,8 +316,7 @@ async def submit_feynman_turn(
         updated = await svc.submit_feynman_turn(
             question_id,
             settings=settings,
-            explanation=payload.explanation,
-            reset=payload.reset,
+            **payload.model_dump(),
         )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

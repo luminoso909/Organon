@@ -164,18 +164,6 @@ class CourseFS:
                 return path
         return None
 
-    def delete_chapter_artifacts(
-        self, slug: str, chapter_number: int, chapter_id: str
-    ) -> None:
-        """Clear generated HTML only. write_chapter replaces the chapter snapshot."""
-        html_dir = self.chapter_dir(slug, chapter_number, chapter_id) / "html"
-        if html_dir.is_dir() and not html_dir.is_symlink():
-            for path in html_dir.glob(f"ch{chapter_number:02d}_*.html"):
-                if path.is_file():
-                    path.unlink(missing_ok=True)
-            if not any(html_dir.iterdir()):
-                html_dir.rmdir()
-
     def write_chapter(self, slug: str, chapter_payload: dict[str, Any]) -> Path:
         chapter_id = str(chapter_payload["id"])
         chapter_number = int(chapter_payload.get("chapter_number", 0))
@@ -272,7 +260,10 @@ class CourseFS:
         self, slug: str, filename: str, *, chapter_id: str, chapter_number: int
     ) -> None:
         folder = self.chapter_dir(slug, chapter_number, chapter_id) / "html"
-        (folder / _safe_html_filename(filename)).unlink(missing_ok=True)
+        if not folder.is_symlink():
+            (folder / _safe_html_filename(filename)).unlink(missing_ok=True)
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
 
     def list_html_files(self, slug: str) -> list[str]:
         found: set[str] = set()

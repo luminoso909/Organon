@@ -1,5 +1,11 @@
 /** Lightweight REST + SSE client for Organon backend. */
 
+export class ApiError extends Error {
+  constructor(public status: number, detail: string) {
+    super(`HTTP ${status}: ${detail}`);
+  }
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
@@ -14,7 +20,7 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore parse failure
     }
-    throw new Error(`HTTP ${resp.status}: ${detail}`);
+    throw new ApiError(resp.status, detail);
   }
   return (await resp.json()) as T;
 }

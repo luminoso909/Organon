@@ -21,7 +21,7 @@ from organon.providers.llm import (
     resolve_llm_provider,
 )
 from organon.services.course_service import CourseService
-from organon.storage.course_fs import CourseFS, read_json
+from organon.storage.course_fs import CourseFS, atomic_write_json, read_json
 
 
 def sanitize_code_content(raw: str) -> str:
@@ -292,9 +292,11 @@ class ChapterService:
                 try:
                     path = self.course_fs.find_chapter_file(row["slug"], row["id"])
                     snapshot = read_json(path) if path else None
-                    if (isinstance(snapshot, dict) and snapshot.get("id") == row["id"]
-                            and snapshot.get("status") == "ready" and snapshot.get("blocks")):
-                        status = "ready"
+                    if path and isinstance(snapshot, dict) and snapshot.get("id") == row["id"]:
+                        if snapshot.get("status") == "ready" and snapshot.get("blocks"):
+                            status = "ready"
+                        elif snapshot.get("status") == "generating":
+                            atomic_write_json(path, {**snapshot, "status": "planned"})
                 except (OSError, ValueError):
                     pass
                 conn.execute("UPDATE chapters SET status=? WHERE id=?", (status, row["id"]))
@@ -544,9 +546,6 @@ class ChapterService:
                     chapter_number=detail["chapter_number"],
                 )
 
-        self.course_fs.delete_chapter_artifacts(
-            course["slug"], int(detail["chapter_number"]), chapter_id
-        )
         self.sync_chapter_disk(chapter_id)
         self.course_service.sync_course_disk(course["id"])
         return self.get_chapter_detail(chapter_id)

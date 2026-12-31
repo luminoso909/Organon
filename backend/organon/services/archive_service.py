@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from organon.db.connection import Database
-from organon.services.course_service import CourseService
+from organon.services.course_service import ArchiveChangedError, CourseService
 from organon.services.idea_service import IdeaService
 from organon.services.question_service import QuestionService
-from organon.storage.course_fs import CourseFS, ascii_question_folder, read_json
+from organon.storage.course_fs import CourseFS, ascii_question_folder, atomic_write_json, read_json
 from organon.storage.watcher import sync_chapter_file_to_db, sync_course_file_to_db
 
 MANIFEST_NAME = "archive_manifest.json"
@@ -185,14 +185,13 @@ def archive_course_to_zip(
         disk_course.get(k) != course.get(k) for k in fields if k in disk_course
     ):
         raise ValueError("课程信息有未同步的修改，请先刷新后再归档")
-    known = {ch["id"]: ch for ch in course["chapters"]}
     outline = disk_course.get("chapters", [])
-    chapter_fields = ("chapter_number", "title", "summary_md")
-    if not isinstance(outline, list) or any(
-        not isinstance(ch, dict) or not isinstance(ch.get("id"), str)
-        or ch["id"] not in known or any(
-            ch[k] != known[ch["id"]][k] for k in chapter_fields if k in ch
-        ) for ch in outline
+    chapters = course.get("chapters") or []
+    fields = ("id", "chapter_number", "title", "summary_md")
+    if not isinstance(outline, list) or len(outline) != len(chapters) or any(
+        not isinstance(ch, dict) or not ch.get("id")
+        or any(ch[k] != saved[k] for k in fields if k in ch)
+        for ch, saved in zip(outline, chapters, strict=True)
     ):
         raise ValueError("章节规划有未同步的修改，请先刷新后再归档")
     snapshots = {}
@@ -228,7 +227,9 @@ def archive_course_to_zip(
         for fp in qdir.rglob("*"):
             if fp.is_symlink():
                 raise ValueError("题目包含链接文件，已中止归档")
-            if fp.is_file() and fp != disk:
+            if fp.is_dir():
+                tracked[fp] = fp.stat()
+            elif fp.is_file() and fp != disk:
                 files[fp] = fp.stat()
 
     resolved_archives.mkdir(parents=True, exist_ok=True)
@@ -238,7 +239,6 @@ def archive_course_to_zip(
     zip_path = resolved_archives / zip_name
     tmp_path = resolved_archives / f".{zip_name}.tmp"
 
-    chapters = course.get("chapters") or []
     block_ids = {}
     chapter_files = {}
     missing_chapters = {}
@@ -309,6 +309,8 @@ def archive_course_to_zip(
                 detail = question_service.chapter_service.get_chapter_detail(cid)
                 if not detail or not isinstance(snapshot, dict) or snapshot.get("id") != cid:
                     raise ValueError("章节快照无效，已保留原数据")
+                if snapshot.get("status", "ready") != detail["status"]:
+                    raise ValueError("章节状态尚未同步，已中止归档")
                 if [
                     (blk["id"], blk["content"]) for blk in snapshot.get("blocks", [])
                 ] != [(blk["id"], blk["content"]) for blk in detail["blocks"]]:
@@ -321,9 +323,7 @@ def archive_course_to_zip(
                 raise ValueError("归档压缩包缺少必要课程元数据，已保留原数据")
             _verify_questions(zf, manifest)
         tracked.update(files)
-        if zip_path.exists() or any(
-            fp.stat().st_mtime_ns != stat.st_mtime_ns for fp, stat in tracked.items()
-        ):
+        if zip_path.exists():
             raise ValueError("课程文件发生变化或归档已存在，请重试")
         tmp_path.replace(zip_path)
     except Exception:
@@ -331,7 +331,12 @@ def archive_course_to_zip(
         raise
 
     # Only delete active course & question data after archive ZIP is verified on disk
-    course_service.delete_course(course_id, expected_version=version)
+    try:
+        course_service.delete_course(course_id, expected_version=version, archived=tracked)
+    except ArchiveChangedError:
+        # The pre-delete conflict checks left the active course intact.
+        zip_path.unlink(missing_ok=True)
+        raise
 
     return {
         "filename": zip_name,
@@ -494,6 +499,10 @@ def restore_archived_course(
                     if r_ch in seen_ch or not ch_file.is_file():
                         continue
                     seen_ch.add(r_ch)
+                    # Older interrupted archives kept the in-progress status on disk.
+                    snapshot = read_json(ch_file)
+                    if isinstance(snapshot, dict) and snapshot.get("status") == "generating":
+                        atomic_write_json(ch_file, {**snapshot, "status": "planned"})
                     if sync_chapter_file_to_db(
                         db, ch_file, course_fs=course_fs, restoring=True
                     ) is None:
@@ -517,11 +526,14 @@ def restore_archived_course(
             ideas_path = target_course_dir / "ideas" / "ideas.json"
             if ideas_path.is_file():
                 raw_ideas = read_json(ideas_path)
-                if isinstance(raw_ideas, list):
+                if not isinstance(raw_ideas, list) or any(
+                    not isinstance(i, dict) or not i.get("id")
+                    or not isinstance(i.get("content_md"), str) for i in raw_ideas
+                ):
+                    raise ValueError("归档批注缺少正文或 ID，已保留归档")
+                if raw_ideas:
                     with db.session() as conn:
                         for item in raw_ideas:
-                            if not isinstance(item, dict) or not item.get("id"):
-                                continue
                             conn.execute(
                                 """
                                 INSERT INTO idea_annotations(

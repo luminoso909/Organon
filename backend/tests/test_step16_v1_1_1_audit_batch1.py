@@ -249,6 +249,7 @@ def test_archive_audit_p0_01_02_05_and_p1_06_07(tmp_path: Path) -> None:
             },
         )
 
+        app.state.course_service.sync_course_disk(cid)
         # Add a DB-only question (disk file not yet written) -> P0-01 syncs before archive
         _seed_question(app, cid, "q_arch_1", "calculation", "求极限", "答案：1")
 
@@ -637,6 +638,44 @@ def test_practice_upload_and_save_merge(tmp_path, monkeypatch):
     assert res.status_code == 400 and svc.get_question("proof")
 
 
+def test_archive_late_file_keeps_course(tmp_path, monkeypatch):
+    app = create_app(tmp_path, enable_watcher=False)
+    svc = app.state.course_service
+    course = svc.create_course("late")
+    path = Path(course["local_path"]) / "late.md"
+    delete = svc.delete_course
+
+    def late_write(*args, **kwargs):
+        path.write_text("new")
+        return delete(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "delete_course", late_write)
+    result = TestClient(app).post(f"/api/courses/{course['id']}/archive")
+    assert result.status_code == 400
+    assert path.read_text() == "new" and svc.get_course(course["id"])
+    assert not list(app.state.config.archives_dir.glob("*.zip"))
+
+
+def test_archive_preserves_replaced_file_during_cleanup(tmp_path, monkeypatch):
+    app = create_app(tmp_path, enable_watcher=False)
+    course = app.state.course_service.create_course("cleanup")
+    path = Path(course["local_path"]) / "notes.md"
+    path.write_text("old")
+    rename = Path.rename
+
+    def late_edit(self, target):
+        if self == path:
+            path.write_text("new content")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", late_edit)
+    res = TestClient(app).post(f"/api/courses/{course['id']}/archive")
+    assert res.is_success
+    assert path.read_text() == "new content"
+    with zipfile.ZipFile(res.json()["path"]) as zf:
+        assert zf.read("course/notes.md") == b"old"
+
+
 def test_archive_external_edit_and_restore_scope(tmp_path):
     app = create_app(tmp_path, enable_watcher=False)
     client = TestClient(app)
@@ -693,6 +732,16 @@ def test_archive_unsynced_overview_and_missing_ideas(tmp_path):
                 dst.writestr(key, src.read(key))
     assert client.post("/api/courses/archives/bad.zip/restore").status_code == 400
     assert (folder / "bad.zip").exists()
+    with zipfile.ZipFile(folder / name) as src, zipfile.ZipFile(folder / "empty.zip", "w") as dst:
+        for key in src.namelist():
+            data = src.read(key)
+            if key.endswith("ideas.json"):
+                ideas = json.loads(data)
+                del ideas[0]["content_md"]
+                data = json.dumps(ideas)
+            dst.writestr(key, data)
+    assert client.post("/api/courses/archives/empty.zip/restore").status_code == 400
+    assert (folder / "empty.zip").exists()
     assert client.post(f"/api/courses/archives/{name}/restore").is_success
 
 
@@ -730,6 +779,39 @@ def test_stale_kb_recovery(tmp_path):
     kb.refresh_from_disk()
     assert kb.resolve_doc_ids_for_categories([cat]) == [doc]
     assert "recovered" in kb.get_document_content(doc)["markdown"]
+    cache = kb.cache_folder(doc)
+    assert kb.delete_document(doc)
+    assert not cache.exists()
+
+
+def test_practice_stale_window_cannot_overwrite(tmp_path):
+    app = create_app(tmp_path, enable_watcher=False)
+    cid = app.state.course_service.create_course("windows")["id"]
+    _seed_question(app, cid, "q1", "choice", "A. X\nB. Y", "答案：B")
+    _seed_question(app, cid, "q2", "calculation", "1+1", "2")
+    _seed_question(app, cid, "q3", "feynman", "解释", "略")
+    client = TestClient(app)
+    url = "/api/questions/q1/practice/save"
+    base = {"expected_selected": [], "choice_checked": True}
+    assert client.post(url, json=dict(base, choice_selected=["B"])).is_success
+    assert client.post(url, json=dict(base, choice_selected=["A"])).status_code == 409
+    svc = app.state.question_service
+    assert svc.get_question("q1")["extra_meta"]["practice"]["choice_selected"] == ["B"]
+
+    url = "/api/questions/q2/practice/"
+    assert client.post(url + "save", json={"user_answer": "new"}).is_success
+    stale = {"expected_answer": "", "user_answer": "old"}
+    for action in ("save", "evaluate"):
+        assert client.post(url + action, json=stale).status_code == 409
+    assert svc.get_question("q2")["extra_meta"]["practice"]["user_answer"] == "new"
+    stale["expected_answer"] = "new"
+    assert client.post(url + "save", json=stale).is_success
+
+    url = "/api/questions/q3/practice/feynman"
+    assert client.post(url, json={"reset": True}).is_success
+    for reset in (True, False):
+        res = client.post(url, json={"reset": reset, "expected_revision": ""})
+        assert res.status_code == 409
 
 
 async def test_feedback_order_and_validation(tmp_path):
