@@ -15,6 +15,7 @@ backend/organon/static/
 # Organon local runtime data & private notes / audit / planning docs
 data/
 dist/
+build/
 ORGANON_NOTES.md
 *AUDIT*.md
 *audit*.md

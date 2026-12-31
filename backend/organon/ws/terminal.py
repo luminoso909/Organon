@@ -4,21 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-import fcntl
 import json
 import os
 import platform
-import pty
 import shlex
 import shutil
 import signal
 import struct
 import subprocess
-import termios
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+    import pty
+    import termios
+
+    _HAS_POSIX_PTY = True
+except ImportError:  # Windows does not provide POSIX pty/termios/fcntl
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    _HAS_POSIX_PTY = False
 
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -183,6 +192,8 @@ class ActiveTerminalSession:
 
 
 def _set_winsize(fd: int, rows: int, cols: int) -> None:
+    if not _HAS_POSIX_PTY:
+        return
     winsize = struct.pack("HHHH", max(4, rows), max(20, cols), 0, 0)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
 
@@ -514,6 +525,19 @@ async def ws_terminal(
     course_id: str | None = Query(default=None),
 ) -> None:
     if not await websocket.app.state.ws_tickets.accept(websocket, "terminal"):
+        return
+
+    if not _HAS_POSIX_PTY:
+        await websocket.send_json(
+            {
+                "type": "output",
+                "data": (
+                    "\r\n[Organon] 当前平台（Windows）暂不支持内置 POSIX PTY 终端，"
+                    "请使用 Direct API 或本机系统终端运行 CLI 工具。\r\n"
+                ),
+            }
+        )
+        await websocket.close(code=1000)
         return
 
     cfg = websocket.app.state.config

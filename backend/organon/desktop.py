@@ -46,8 +46,9 @@ def inherit_login_shell_path() -> str:
 
     existing = os.environ.get("PATH", "")
     if existing:
-        parts.extend(p for p in existing.split(":") if p)
-    parts.extend(_DEFAULT_EXTRA_PATHS)
+        parts.extend(p for p in existing.split(os.pathsep) if p)
+    if sys.platform == "darwin":
+        parts.extend(_DEFAULT_EXTRA_PATHS)
 
     deduped: list[str] = []
     seen: set[str] = set()
@@ -55,7 +56,7 @@ def inherit_login_shell_path() -> str:
         if p and p not in seen:
             seen.add(p)
             deduped.append(p)
-    merged = ":".join(deduped)
+    merged = os.pathsep.join(deduped)
     os.environ["PATH"] = merged
     return merged
 

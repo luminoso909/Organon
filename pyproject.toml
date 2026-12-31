@@ -32,6 +32,10 @@ dev = [
 desktop = [
     "pywebview>=6.2.1",
 ]
+packaging = [
+    "pywebview>=6.2.1",
+    "pyinstaller>=6.11.0",
+]
 
 [project.scripts]
 organon = "organon.main:run"

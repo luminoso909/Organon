@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 
 def _default_data_root() -> Path:
     return Path.home() / ".organon" / "data"
+
+
+def _resolve_static_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        bundled = Path(meipass) / "organon" / "static"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent / "static"
 
 
 @dataclass
@@ -47,7 +57,7 @@ class AppConfig:
             notes_dir=resolved_data / "notes",
             private_dir=resolved_data / "private",
             archives_dir=resolved_data / "archives",
-            static_dir=Path(__file__).resolve().parent / "static",
+            static_dir=_resolve_static_dir(),
             host=os.environ.get("ORGANON_HOST", "127.0.0.1"),
             port=int(os.environ.get("ORGANON_PORT", "8765")),
         )
