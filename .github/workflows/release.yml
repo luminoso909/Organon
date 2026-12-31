@@ -1,0 +1,146 @@
+name: Build Desktop Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 1.1.1)"
+        required: false
+        default: "1.1.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform_label: macOS
+          - os: windows-latest
+            platform_label: Windows
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend static assets
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12 and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --python 3.12 --extra packaging
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ github.event.inputs.version }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build standalone desktop package
+        run: uv run python scripts/build_standalone.py --version "${{ steps.meta.outputs.version }}"
+
+      - name: Smoke-test Windows standalone executable
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $PWD "dist\Organon\Organon.exe"
+          $cfg = Join-Path $PWD "dist\Organon\Organon.exe.config"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          if (-not (Test-Path $cfg)) { throw "Missing $cfg (required for pythonnet)" }
+          $cfgText = Get-Content $cfg -Raw
+          if ($cfgText -notmatch 'loadFromRemoteSources\s+enabled="true"') {
+            throw "Organon.exe.config is missing loadFromRemoteSources enabled=true"
+          }
+
+          $tmpData = Join-Path $env:RUNNER_TEMP "organon-smoke-data"
+          New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
+          $env:ORGANON_DATA_DIR = $tmpData
+          $env:ORGANON_HOST = "127.0.0.1"
+          $env:ORGANON_PORT = "18765"
+
+          $proc = Start-Process -FilePath $exe -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($proc.HasExited) {
+                throw "Organon.exe exited prematurely with code $($proc.ExitCode) before /api/about became ready"
+              }
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/about" -TimeoutSec 2
+                if ($resp.name -eq "Organon") {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $ready) {
+              throw "Timed out waiting for http://127.0.0.1:18765/api/about"
+            }
+
+            # Keep alive briefly after backend start to catch pywebview/pythonnet window-init crashes
+            Start-Sleep -Seconds 5
+            if ($proc.HasExited) {
+              throw "Organon.exe crashed during window initialization with exit code $($proc.ExitCode)"
+            }
+
+            $homeResp = Invoke-WebRequest -Uri "http://127.0.0.1:18765/" -UseBasicParsing -TimeoutSec 5
+            if ($homeResp.StatusCode -ne 200) {
+              throw "Homepage returned unexpected status $($homeResp.StatusCode)"
+            }
+            Write-Host "Windows smoke test passed: /api/about and / returned 200 and process remained alive."
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Organon-${{ matrix.platform_label }}
+          path: dist/Organon-v*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/Organon-v*.zip
